@@ -64,3 +64,33 @@ test("a live (non-test) key cannot be reset by keygen --force, and unmanaged sig
   assert.throws(() => LmsKeystore.generate(dir, { force: true }), /refusing to reset/);
   assert.throws(() => live.signUnmanaged(0, m1), /only allowed for test-only keys/);
 });
+
+test("every state change is appended to an fsynced log, and a rolled-back state.json is refused until restored", () => {
+  const k = fresh();
+  const q0 = k.reserve();
+  k.sign(q0, m1);
+  const backup = readFileSync(join(k.dir, "state.json"), "utf8");
+  const q1 = k.reserve();
+  k.sign(q1, m2);
+  const log = readFileSync(join(k.dir, "state.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(log.map((e) => e.next), [1, 1, 2, 2]);
+  writeFileSync(join(k.dir, "state.json"), backup);
+  assert.throws(() => k.reserve(), /state rollback detected/);
+  assert.throws(() => k.sign(q1, m1), /state rollback detected/);
+  assert.deepEqual(k.restoreFromLog(), { next: 2, signed: 2 });
+  assert.throws(() => k.sign(q1, m1), /already signed a different message/);
+  assert.equal(k.reserve(), 2);
+});
+
+test("the mirror log in LMS_STATE_BACKUP_DIR also blocks a rollback when the local log is lost", () => {
+  const mirror = mkdtempSync(join(tmpdir(), "lms-mirror-"));
+  process.env.LMS_STATE_BACKUP_DIR = mirror;
+  try {
+    const k = fresh();
+    const backup = readFileSync(join(k.dir, "state.json"), "utf8");
+    k.reserve(); k.reserve();
+    writeFileSync(join(k.dir, "state.json"), backup);
+    writeFileSync(join(k.dir, "state.log"), "");
+    assert.throws(() => k.reserve(), /state rollback detected/);
+  } finally { delete process.env.LMS_STATE_BACKUP_DIR; }
+});

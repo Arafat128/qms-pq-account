@@ -35,6 +35,7 @@ switch (cmd) {
     break;
   }
   case "status": out(JSON.stringify(LmsKeystore.open(dir).status()) + "\n"); break;
+  case "restore-state": out(JSON.stringify(LmsKeystore.open(dir).restoreFromLog()) + "\n"); break;
   case "reserve": out(`${LmsKeystore.open(dir).reserve()}\n`); break;
   case "sign": out(`0x${LmsKeystore.open(dir).sign(Number(values.q), msgBytes(), grind).toString("hex")}`); break;
   case "sign-next": {
@@ -44,6 +45,6 @@ switch (cmd) {
   }
   case "test-sign": out(`0x${LmsKeystore.open(dir).signUnmanaged(Number(values.q), msgBytes(), grind ?? 1).toString("hex")}`); break;
   default:
-    process.stderr.write("usage: cli.ts <keygen|pubkey|status|reserve|sign|sign-next|test-sign> --dir <keydir> [--q n] [--msg 0x..] [--grind n] [--test --label s]\n");
+    process.stderr.write("usage: cli.ts <keygen|pubkey|status|restore-state|reserve|sign|sign-next|test-sign> --dir <keydir> [--q n] [--msg 0x..] [--grind n] [--test --label s]\n");
     process.exit(2);
 }

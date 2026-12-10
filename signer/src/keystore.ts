@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import {
@@ -14,6 +14,19 @@ function writeAtomic(path: string, data: string | Buffer, mode = 0o600): void {
   const fd = openSync(tmp, "w", mode);
   try { writeSync(fd, typeof data === "string" ? Buffer.from(data) : data); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(tmp, path);
+}
+
+interface LogEntry { at: string; next: number; leaf?: number; msg?: string }
+
+/** Append one line and fsync it. The log is never rewritten, so it survives a restored or rolled-back state.json. */
+function appendDurable(path: string, line: string): void {
+  const fd = openSync(path, "a", 0o600);
+  try { writeSync(fd, line); fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function readLog(path: string): LogEntry[] {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as LogEntry);
 }
 
 function withLock<T>(dir: string, fn: () => T): T {
@@ -70,12 +83,46 @@ export class LmsKeystore {
   get capacity(): number { return 1 << LMS[this.key.lmsType].h; }
   get testOnly(): boolean { return this.key.testOnly; }
 
+  private logPaths(): string[] {
+    const paths = [join(this.dir, "state.log")];
+    const mirror = process.env.LMS_STATE_BACKUP_DIR;
+    if (mirror) { mkdirSync(mirror, { recursive: true }); paths.push(join(mirror, `${this.key.root.slice(0, 16)}.state.log`)); }
+    return paths;
+  }
+
+  /** Highest leaf counter ever recorded in any append-only log (local or mirror). */
+  logHighWater(): number {
+    return Math.max(0, ...this.logPaths().flatMap((p) => readLog(p).map((e) => e.next)));
+  }
+
   private readState(): StateFile {
     const s: StateFile = JSON.parse(readFileSync(join(this.dir, "state.json"), "utf8"));
     if (s.root !== this.key.root) throw new Error("state.json belongs to a different key");
+    const high = this.logHighWater();
+    if (s.next < high) {
+      throw new Error(`state rollback detected: state.json says next leaf ${s.next}, but the append-only log reached ${high}. Run restore-state before signing.`);
+    }
     return s;
   }
-  private writeState(s: StateFile): void { writeAtomic(join(this.dir, "state.json"), JSON.stringify(s, null, 1)); }
+
+  private writeState(s: StateFile, entry: Omit<LogEntry, "at" | "next"> = {}): void {
+    const line = JSON.stringify({ at: new Date().toISOString(), next: s.next, ...entry }) + "\n";
+    for (const p of this.logPaths()) appendDurable(p, line);
+    writeAtomic(join(this.dir, "state.json"), JSON.stringify(s, null, 1));
+  }
+
+  /** Rebuild state.json from the append-only logs after a rollback (e.g. a restored backup). */
+  restoreFromLog(): { next: number; signed: number } {
+    return withLock(this.dir, () => {
+      const entries = this.logPaths().flatMap((p) => readLog(p));
+      const p = join(this.dir, "state.json");
+      const cur: StateFile = existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : { version: 1, root: this.key.root, next: 0, signed: {} };
+      const s: StateFile = { version: 1, root: this.key.root, next: Math.max(cur.next, ...entries.map((e) => e.next)), signed: { ...cur.signed } };
+      for (const e of entries) if (e.leaf !== undefined && e.msg) s.signed[e.leaf] = e.msg;
+      writeAtomic(p, JSON.stringify(s, null, 1));
+      return { next: s.next, signed: Object.keys(s.signed).length };
+    });
+  }
 
   status(): { next: number; remaining: number; capacity: number } {
     const s = this.readState();
@@ -88,7 +135,7 @@ export class LmsKeystore {
       if (s.next >= this.capacity) throw new Error("LMS key exhausted: all one-time leaves are used; rotate the account key");
       const q = s.next;
       s.next = q + 1;
-      this.writeState(s);
+      this.writeState(s, { leaf: q });
       return q;
     });
   }
@@ -100,7 +147,7 @@ export class LmsKeystore {
       if (!Number.isInteger(q) || q < 0 || q >= s.next) throw new Error(`leaf ${q} was not reserved`);
       const prev = s.signed[q];
       if (prev !== undefined && prev !== msgHex) throw new Error(`leaf ${q} already signed a different message; refusing to reuse a one-time key`);
-      if (prev === undefined) { s.signed[q] = msgHex; this.writeState(s); }
+      if (prev === undefined) { s.signed[q] = msgHex; this.writeState(s, { leaf: q, msg: msgHex }); }
     });
     return this.compute(q, msg, grind);
   }
