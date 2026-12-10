@@ -87,5 +87,57 @@
     "accountBalanceWei": "8500000000000000",
     "depositWei": "19825053487753745",
     "deployerBalanceWei": "9970908124658568729"
+  },
+  "bundlerOps": [
+    {
+      "label": "no-op call",
+      "via": "bundler",
+      "leaf": 3,
+      "userOpHash": "0xbc6fc9a59d75c12f07aa45fe97e94038ec8dfd7a640e8836d3047df237ddd7fa",
+      "tx": "0x90e0e1089709ef800fe2b916001f54f805c98a7425b8eee6d2c0389f82548ecd",
+      "block": 90169,
+      "receiptGasUsed": 251750,
+      "userOpActualGasUsed": 269556,
+      "actualGasCostWei": "26955601886892",
+      "success": true,
+      "at": "2026-12-10T16:36:47.161Z"
+    },
+    {
+      "label": "transfer 0.001 QMS",
+      "via": "bundler",
+      "leaf": 4,
+      "userOpHash": "0x643019caec4c6f3e8b21624427e7e88b6b1c4558665aa3fd6818e8a52f0da791",
+      "tx": "0x3fd0a6027e2e5ad20ca11fa689f3df207600bc3a0d321074c6d4c9f504050953",
+      "block": 90175,
+      "receiptGasUsed": 264970,
+      "userOpActualGasUsed": 281860,
+      "actualGasCostWei": "28186001973020",
+      "success": true,
+      "at": "2026-12-10T16:36:57.452Z"
+    },
+    {
+      "label": "no-op call",
+      "via": "bundler",
+      "leaf": 5,
+      "userOpHash": "0x750c9c482413f18b88ebb8a9132a0e8bfbf4ac6222aa0e593939ceaae9de915c",
+      "tx": "0x3ed2f6f2ce858114c4fc97bf4bead1ec527032cbb0d0a9dc7d82911c9d392275",
+      "block": 90185,
+      "receiptGasUsed": 255635,
+      "userOpActualGasUsed": 273561,
+      "actualGasCostWei": "27356101914927",
+      "success": true,
+      "at": "2026-12-10T16:38:26.974Z"
+    }
+  ],
+  "bundler": {
+    "software": "Pimlico Alto 0.0.21",
+    "mode": "unsafe (safe-mode false): QMS RPC has no debug_traceCall",
+    "verificationGasLimit": 300000,
+    "executor": "0x5B9Bf79e966Df938255cCC263A89Dd9b65D37a99",
+    "executorFundingTx": "0xee5d2e9ce3094a8cb400d7c8ddbba0b98010df49ff40a3db46f2e17701b084df",
+    "simulationContracts": {
+      "entryPointSimulationsV7": "0xF9eF0B236f3B3152eBB1E303b8665ffCE3109174",
+      "pimlicoSimulations": "0xB27a55727307Fd15F356a6C21b1836DDed12cF62"
+    }
   }
 }
