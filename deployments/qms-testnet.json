@@ -1,0 +1,91 @@
+{
+  "chainId": 19480,
+  "contracts": {
+    "EntryPoint": {
+      "address": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+      "tx": "0x238665e6987b616b48761f08e5ac95cdf0e57bd2b9e1f4b598eb3ea3ec4940a9",
+      "gasUsed": 3650209,
+      "via": "CREATE2 deployer, canonical salt and init code"
+    },
+    "LMSVerifierHarness": {
+      "address": "0x935f540305094f125078bc0d2dbf5681e67b0eda",
+      "tx": "0xdb6cd8dec2880a35e27422763c2ebdbb855ee980aac713132002d4c7889b14d0",
+      "gasUsed": 938552
+    },
+    "PQAccountFactory": {
+      "address": "0x63bc2009bf6bc07fdc1aeeae04ffbf827104d374",
+      "tx": "0x0731046f6c0e32a65b0cdadcd0c73f793515d8c595fc6d9fad2400d612064b54",
+      "gasUsed": 1276487
+    },
+    "PQAccount": {
+      "address": "0x250f68dB767E643884949c5E68d30f145f2E8356",
+      "factory": "0x63bc2009bf6bc07fdc1aeeae04ffbf827104d374",
+      "salt": "0",
+      "deployTx": "0x19a6c44d84348b6362cdd8f532f9be8da5f5c7a897310d720483102df5a7c6c1"
+    }
+  },
+  "userOps": [
+    {
+      "label": "1 deploy account + transfer 0.001 QMS",
+      "leaf": 0,
+      "nonce": "0x0",
+      "userOpHash": "0x8651959e76fb12bdd2a71352b8bd0447078395aa9496e1bbd63a3af654e0c9bd",
+      "tx": "0x19a6c44d84348b6362cdd8f532f9be8da5f5c7a897310d720483102df5a7c6c1",
+      "block": 89522,
+      "deployedAccount": true,
+      "receiptGasUsed": 1206358,
+      "userOpActualGasUsed": 1210181,
+      "actualGasCostWei": "121018108471267",
+      "harnessVerifyEstimateGas": 195876
+    },
+    {
+      "label": "2 no-op call",
+      "leaf": 1,
+      "nonce": "0x10000000000000000",
+      "userOpHash": "0x424e39fa58a8aaf5047142fa3761b94a8567c2b7c73e73e683e7291b2d66638a",
+      "tx": "0x2f2e9b5f7dd13c3eb822f48da20d93049a21cf2bb9e128a12921dabac187d49f",
+      "block": 89524,
+      "deployedAccount": false,
+      "receiptGasUsed": 259667,
+      "userOpActualGasUsed": 265608,
+      "actualGasCostWei": "26560801859256",
+      "harnessVerifyEstimateGas": 199915
+    },
+    {
+      "label": "3 batch: transfer 0.0005 QMS + no-op",
+      "leaf": 2,
+      "nonce": "0x20000000000000000",
+      "userOpHash": "0x2027ee6e4cd8cd08806e3027c7dd403fdb62cdd37dd043439619243917dd5007",
+      "tx": "0x329f2db6f078c52e1cdcf285ca65cd03fdff709aad4afa20b8bac27345a9524d",
+      "block": 89525,
+      "deployedAccount": false,
+      "receiptGasUsed": 270346,
+      "userOpActualGasUsed": 273676,
+      "actualGasCostWei": "27367601915732",
+      "harnessVerifyEstimateGas": 199867
+    }
+  ],
+  "lmsPublicKey": {
+    "I": "0x252758867730385c482de84860f66051",
+    "root": "0xf9b58ffc84ab7c344d10c37570d9f6fa70ab52b3130665bdc9b25148b76ba407",
+    "publicKey": "0x0000000600000003252758867730385c482de84860f66051f9b58ffc84ab7c344d10c37570d9f6fa70ab52b3130665bdc9b25148b76ba407"
+  },
+  "funding": {
+    "depositTx": "0xc04efcf5f796a8ea3a29291515ed1b3bf4c3df560af0e63fb75d244068f0f80b",
+    "deposit": "0.02",
+    "balanceTx": "0x7cd847150a00be7e557f23eaeba3fce7b012cbeb6d9f237190060a4e36f8449f",
+    "balance": "0.01"
+  },
+  "reuseChecks": {
+    "replaySameOp": "rejected on-chain (eth_call): AA25 invalid account nonce",
+    "sameLeafBumpedSequence": "rejected on-chain (eth_call): AA24 signature error",
+    "signerReuse": "signer refused: leaf 1 already signed a different message; refusing to reuse a one-time key"
+  },
+  "state": {
+    "keyEpoch": 0,
+    "leavesUsed": 3,
+    "accountBalanceWei": "8500000000000000",
+    "depositWei": "19825053487753745",
+    "deployerBalanceWei": "9970908124658568729"
+  }
+}
