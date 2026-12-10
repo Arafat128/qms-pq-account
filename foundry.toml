@@ -10,7 +10,11 @@ optimizer = true
 optimizer_runs = 1000000
 via_ir = false
 ffi = true
+remappings = ["account-abstraction/=lib/account-abstraction/contracts/", "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/", "forge-std/=lib/forge-std/src/"]
 fs_permissions = [{ access = "read", path = "./test/fixtures" }, { access = "read-write", path = "./gas-report" }]
 
 [rpc_endpoints]
 qms_testnet = "https://rpc.testnet.qms.finance"
+
+[lint]
+lint_on_build = false
