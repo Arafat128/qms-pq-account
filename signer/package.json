@@ -11,7 +11,8 @@
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "cli": "node src/cli.ts",
-    "bench": "node bench/bench.ts"
+    "bench": "node bench/bench.ts",
+    "service": "node service/server.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
