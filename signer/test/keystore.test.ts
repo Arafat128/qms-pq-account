@@ -1,0 +1,66 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LmsKeystore, testSeed } from "../src/keystore.ts";
+import { lmsVerify } from "../src/lms.ts";
+
+const fresh = () => {
+  const dir = mkdtempSync(join(tmpdir(), "lms-ks-"));
+  return LmsKeystore.generate(dir, { seed: testSeed("ks"), I: testSeed("ks/I").subarray(0, 16), testOnly: true });
+};
+const ks = fresh();
+const m1 = Buffer.alloc(32, 1), m2 = Buffer.alloc(32, 2);
+
+test("reserve advances and persists the index before any signature exists", () => {
+  const q = ks.reserve();
+  assert.equal(q, 0);
+  const onDisk = JSON.parse(readFileSync(join(ks.dir, "state.json"), "utf8"));
+  assert.equal(onDisk.next, 1);
+  assert.equal(LmsKeystore.open(ks.dir).reserve(), 1);
+});
+
+test("sign records the message on disk and the signature verifies", () => {
+  const sig = ks.sign(0, m1);
+  assert.equal(lmsVerify(ks.publicKey, m1, sig), true);
+  assert.equal(JSON.parse(readFileSync(join(ks.dir, "state.json"), "utf8")).signed["0"], m1.toString("hex"));
+});
+
+test("a used index is never re-signed for a different message (even after reopen)", () => {
+  assert.throws(() => ks.sign(0, m2), /already signed a different message/);
+  assert.throws(() => LmsKeystore.open(ks.dir).sign(0, m2), /already signed a different message/);
+});
+
+test("re-requesting the identical message on the same index returns the identical signature", () => {
+  assert.deepEqual(ks.sign(0, m1), ks.sign(0, m1));
+});
+
+test("an index that was not reserved cannot be signed", () => {
+  assert.throws(() => ks.sign(5, m1), /not reserved/);
+});
+
+test("signNext uses a fresh index each time", () => {
+  const a = ks.signNext(m2), b = ks.signNext(m2);
+  assert.notEqual(a.q, b.q);
+  assert.equal(lmsVerify(ks.publicKey, m2, a.sig) && lmsVerify(ks.publicKey, m2, b.sig), true);
+});
+
+test("a concurrent signer is refused while the lock is held", () => {
+  writeFileSync(join(ks.dir, "signer.lock"), "");
+  assert.throws(() => ks.reserve(), /locked/);
+});
+
+test("exhausted key refuses to sign", () => {
+  const k = fresh();
+  const p = join(k.dir, "state.json");
+  const s = JSON.parse(readFileSync(p, "utf8")); s.next = 1024; writeFileSync(p, JSON.stringify(s));
+  assert.throws(() => k.reserve(), /exhausted/);
+});
+
+test("a live (non-test) key cannot be reset by keygen --force, and unmanaged signing is refused", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lms-live-"));
+  const live = LmsKeystore.generate(dir);
+  assert.throws(() => LmsKeystore.generate(dir, { force: true }), /refusing to reset/);
+  assert.throws(() => live.signUnmanaged(0, m1), /only allowed for test-only keys/);
+});

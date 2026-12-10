@@ -1,0 +1,17 @@
+{
+  "name": "qms-pq-signer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stateful LMS (RFC 8554, LMS_SHA256_M32_H10 + LMOTS_SHA256_N32_W4) signer for the QMS post-quantum smart account",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "cli": "node src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
