@@ -4,9 +4,51 @@ A post-quantum-only ERC-4337 smart account for **QMS Testnet 2** (chain id 19480
 owner at all: every UserOperation is authorized by an **LMS hash-based signature** (RFC 8554 / NIST SP 800-208,
 `LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4`). Security rests only on SHA-256.
 
-Status: **phase 1 (feasibility) complete.** Signer, verifier, account, tests and gas benchmarks work locally and the
-verifier's gas has been measured against the live QMS Testnet 2 RPC. Validation stays well under the ERC-7562
+Status: **phase 1 complete and live on QMS Testnet 2.** EntryPoint v0.7 sits at its canonical address, the account
+is deployed counterfactually through a factory, and LMS-signed UserOperations execute on chain. Validation stays well under the ERC-7562
 `MAX_VERIFICATION_GAS` limit of 500,000, so a standard shared-mempool bundler can carry these operations.
+
+## Live on QMS Testnet 2
+
+All contracts are verified on the explorer. Full record: `deployments/qms-testnet.json`.
+
+| Contract | Address |
+|---|---|
+| EntryPoint v0.7 (canonical) | [`0x0000000071727De22E5E9d8BAf0edAc6f37da032`](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
+| PQAccountFactory | [`0x63bc2009bf6bc07fdc1aeeae04ffbf827104d374`](https://testnet.qmsscan.io/address/0x63bc2009bf6bc07fdc1aeeae04ffbf827104d374) |
+| PQAccount | [`0x250f68dB767E643884949c5E68d30f145f2E8356`](https://testnet.qmsscan.io/address/0x250f68dB767E643884949c5E68d30f145f2E8356) |
+| LMSVerifierHarness | [`0x935f540305094f125078bc0d2dbf5681e67b0eda`](https://testnet.qmsscan.io/address/0x935f540305094f125078bc0d2dbf5681e67b0eda) |
+
+* **EntryPoint** was deployed through the deterministic CREATE2 deployer (`0x4e59b448…`) with the canonical salt and
+  the exact init code of the Ethereum mainnet deployment, so it has the same address as on every other chain. Its
+  source verifies as a full match from eth-infinitism `account-abstraction` v0.7.0 (solc 0.8.23, via-IR, 1,000,000
+  runs, `paris`); the compiler input is in `deployments/canonical/`.
+* **PQAccount** uses a dedicated LMS key generated for testnet (public key in the deployment record). Its keystore is
+  kept outside version control.
+
+### Live UserOperations
+
+Sent through `EntryPoint.handleOps`, with the deployer acting as the bundler. Each is signed with a fresh LMS leaf.
+
+| # | Operation | Leaf | Transaction | Receipt gas | UserOp `actualGasUsed` |
+|---|---|---|---|---|---|
+| 1 | Deploy account via `initCode` + transfer 0.001 QMS | 0 | [`0x19a6c44d…`](https://testnet.qmsscan.io/tx/0x19a6c44d84348b6362cdd8f532f9be8da5f5c7a897310d720483102df5a7c6c1) | 1,206,358 | 1,210,181 |
+| 2 | No-op call | 1 | [`0x2f2e9b5f…`](https://testnet.qmsscan.io/tx/0x2f2e9b5f7dd13c3eb822f48da20d93049a21cf2bb9e128a12921dabac187d49f) | 259,667 | 265,608 |
+| 3 | Batch: transfer 0.0005 QMS + no-op | 2 | [`0x329f2db6…`](https://testnet.qmsscan.io/tx/0x329f2db6f078c52e1cdcf285ca65cd03fdff709aad4afa20b8bac27345a9524d) | 270,346 | 273,676 |
+
+* Operation 1 includes deploying the account (about 0.95M gas). A regular LMS-signed operation on an existing account
+  costs about **260–270k gas for the whole transaction**, including the 2.5 KB signature's calldata.
+* `eth_estimateGas` for a standalone verifier call on QMS with the same signatures: 195,876 / 199,915 / 199,867 for the
+  whole transaction (21k intrinsic and ~40k calldata included), consistent with the ~135k verifier execution above.
+* **Leaf reuse is rejected** (checked with `eth_call`, no gas spent): replaying operation 2 fails with
+  `AA25 invalid account nonce`; reusing leaf 1 with a bumped nonce sequence fails with `AA24 signature error`; and the
+  signer refuses to sign leaf 1 again for a different message.
+
+Reproduce (needs a funded testnet key in `.env`):
+
+```bash
+forge build && cd signer && node scripts/qms-live.ts
+```
 
 ## Contents
 
@@ -15,10 +57,13 @@ verifier's gas has been measured against the live QMS Testnet 2 RPC. Validation 
 | `src/LMSVerifier.sol` | Gas-optimized RFC 8554 verifier (SHA-256 precompile, in-place hash chains) |
 | `src/LMSVerifierRef.sol` | Readable reference verifier; the "before" baseline, differential-tested against the optimized one |
 | `src/PQAccount.sol` | ERC-4337 account (EntryPoint v0.7) validated only by LMS |
+| `src/PQAccountFactory.sol` | CREATE2 factory for counterfactual deployment via `initCode` |
 | `src/LMSVerifierHarness.sol` | External wrapper used for benchmarks |
 | `script/GasProbe.sol` | Read-only gas probe for live nodes (works through `eth_call`) |
 | `signer/` | TypeScript LMS keygen, signer and stateful keystore, plus the node benchmark |
 | `test/` | Foundry tests (signatures come from the real TypeScript signer via `ffi`) |
+| `signer/scripts/qms-live.ts` | Idempotent testnet deployment and live UserOperation run |
+| `deployments/` | Deployed addresses and transactions, plus the canonical EntryPoint init code and compiler input |
 
 ## Design
 
@@ -169,7 +214,7 @@ Deployer keys go in `.env` (see `.env.example`; the real file is gitignored). Us
 
 ## Next steps
 
-1. Fund the deployer from the faucet, deploy `LMSVerifierHarness` and `PQAccount`, and verify them on the explorer.
-2. Deploy EntryPoint v0.7 at its canonical address through the CREATE2 deployer, plus a CREATE2 account factory.
-3. Run an open-source ERC-4337 bundler against QMS with a 300k verification limit and send a live operation.
-4. A small demo UI that keeps the LMS signer on the user's machine.
+1. Run an open-source ERC-4337 bundler (Alto or Rundler) against QMS with a 300k verification limit, so operations
+   flow through a public mempool instead of a self-bundled `handleOps`.
+2. A small demo UI that keeps the LMS signer on the user's machine and shows each operation's leaf and gas.
+3. Key lifecycle: rotation before the 1,024 leaves run out, and an append-only backup of signer state.
