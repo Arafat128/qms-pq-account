@@ -1,0 +1,14 @@
+{
+  "entrypoints": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+  "rpc-url": "https://rpc.testnet.qms.finance",
+  "port": 4337,
+  "safe-mode": false,
+  "block-time": 10000,
+  "refilling-wallets": false,
+  "deploy-simulations-contract": true,
+  "code-override-support": true,
+  "max-gas-per-user-op": "3000000",
+  "mempool-max-parallel-ops": 16,
+  "log-level": "info",
+  "public-client-log-level": "warn"
+}
