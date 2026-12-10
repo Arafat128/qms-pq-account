@@ -4,9 +4,10 @@ A post-quantum-only ERC-4337 smart account for **QMS Testnet 2** (chain id 19480
 owner at all: every UserOperation is authorized by an **LMS hash-based signature** (RFC 8554 / NIST SP 800-208,
 `LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4`). Security rests only on SHA-256.
 
-Status: **phase 1 complete and live on QMS Testnet 2.** EntryPoint v0.7 sits at its canonical address, the account
-is deployed counterfactually through a factory, and LMS-signed UserOperations execute on chain. Validation stays well under the ERC-7562
-`MAX_VERIFICATION_GAS` limit of 500,000, so a standard shared-mempool bundler can carry these operations.
+Status: **live on QMS Testnet 2, with a real bundler and a demo app.** EntryPoint v0.7 sits at its canonical
+address, the account is deployed counterfactually through a factory, and LMS-signed UserOperations flow through an
+open-source ERC-4337 bundler (Pimlico Alto) via `eth_sendUserOperation`. Validation stays well under the ERC-7562
+`MAX_VERIFICATION_GAS` limit of 500,000; the bundler runs with a 300k verification gas limit per operation.
 
 ## Live on QMS Testnet 2
 
@@ -28,7 +29,7 @@ All contracts are verified on the explorer. Full record: `deployments/qms-testne
 
 ### Live UserOperations
 
-Sent through `EntryPoint.handleOps`, with the deployer acting as the bundler. Each is signed with a fresh LMS leaf.
+The first three were sent directly through `EntryPoint.handleOps`, with the deployer acting as the bundler. Each is signed with a fresh LMS leaf.
 
 | # | Operation | Leaf | Transaction | Receipt gas | UserOp `actualGasUsed` |
 |---|---|---|---|---|---|
@@ -50,6 +51,98 @@ Reproduce (needs a funded testnet key in `.env`):
 forge build && cd signer && node scripts/qms-live.ts
 ```
 
+## Bundler (Pimlico Alto)
+
+[Pimlico Alto](https://github.com/pimlico/alto) 0.0.21 (open source, GPL-3.0) runs locally against the public QMS RPC
+with EntryPoint v0.7. Configuration is in `bundler/alto.config.json`.
+
+* **Unsafe mode, stated plainly.** The public QMS RPC does not offer `debug_traceCall`, so Alto cannot run the
+  ERC-7562 opcode and storage-access tracing that a safe shared-mempool bundler performs. It runs with
+  `safe-mode: false`: operations are still fully simulated (`eth_call` with state overrides) and gas-checked, but the
+  validation rules are not enforced by tracing. This is fine for a single-operator testnet bundler and is not a
+  substitute for a tracing bundler on a public mempool. `PQAccount.validateUserOp` itself stays within ERC-7562 (it only
+  reads the account's own storage and calls the SHA-256 precompile).
+* **Executor key.** A separate, testnet-only executor key pays for bundle transactions and is refunded by the
+  EntryPoint. It is read from the project's environment file at start and never logged. It was funded with 0.2 QMS.
+* **Simulation contracts.** On first start Alto deployed its helper contracts through the deterministic deployer
+  (`deploy-simulations-contract: true`), for about 0.0018 QMS. The EntryPoint v0.7 simulation contract is at
+  [`0xF9eF0B23…9174`](https://testnet.qmsscan.io/address/0xF9eF0B236f3B3152eBB1E303b8665ffCE3109174) and the Pimlico
+  simulation contract at [`0xB27a5572…cF62`](https://testnet.qmsscan.io/address/0xB27a55727307Fd15F356a6C21b1836DDed12cF62).
+* **Network exposure.** Alto 0.0.21 always listens on all interfaces (port 4337). Keep that port closed to other
+  machines with the host firewall; the demo service only talks to it over `127.0.0.1`.
+
+### UserOperations through the bundler
+
+Each was submitted with `eth_sendUserOperation` and confirmed with `eth_getUserOperationReceipt`. Verification gas
+limit: 300,000. Call gas and pre-verification gas come from `eth_estimateUserOperationGas`, fees from
+`pimlico_getUserOperationGasPrice`.
+
+| # | Operation | Leaf | UserOp hash | Transaction | Receipt gas | UserOp `actualGasUsed` |
+|---|---|---|---|---|---|---|
+| 4 | No-op call (CLI) | 3 | `0xbc6fc9a5…d7fa` | [`0x90e0e108…`](https://testnet.qmsscan.io/tx/0x90e0e1089709ef800fe2b916001f54f805c98a7425b8eee6d2c0389f82548ecd) | 251,750 | 269,556 |
+| 5 | Transfer 0.001 QMS (CLI) | 4 | `0x643019ca…a791` | [`0x3fd0a602…`](https://testnet.qmsscan.io/tx/0x3fd0a6027e2e5ad20ca11fa689f3df207600bc3a0d321074c6d4c9f504050953) | 264,970 | 281,860 |
+| 6 | No-op call (demo UI, headless browser) | 5 | `0x750c9c48…915c` | [`0x3ed2f6f2…`](https://testnet.qmsscan.io/tx/0x3ed2f6f2ce858114c4fc97bf4bead1ec527032cbb0d0a9dc7d82911c9d392275) | 255,635 | 273,561 |
+
+Full hashes are in `deployments/qms-testnet.json` under `bundlerOps`. `actualGasUsed` is the EntryPoint's own
+accounting (full pre-verification gas plus its charge on unused call gas), so it sits slightly above the receipt gas.
+
+Run it:
+
+```powershell
+# Windows (PowerShell). Needs BUNDLER_EXECUTOR_PRIVATE_KEY in the environment file (see .env.example).
+powershell -ExecutionPolicy Bypass -File scripts/bundler.ps1
+```
+
+```bash
+# Linux / macOS / WSL
+./scripts/bundler.sh
+```
+
+Then send from the command line:
+
+```bash
+cd signer
+node scripts/send-userop.ts noop
+node scripts/send-userop.ts transfer 0x<recipient> 0.001     # capped at 0.01 QMS per operation
+```
+
+## Demo app
+
+A small Vite + React app (`web/`) served by a local signer service (`signer/service/server.ts`). It shows the account,
+its balance and EntryPoint deposit, one-time signatures used out of 1,024, and every past operation with its gas and an
+explorer link. It can send a QMS transfer or a no-op: the browser only posts the request; the service reserves a leaf,
+signs the `userOpHash` with LMS and submits it to the local bundler. The LMS key stays on disk on the host and is never
+part of the browser bundle.
+
+The service binds to `127.0.0.1:8790` only, accepts sends only from its own page (or the local dev server), limits request size and caps
+transfers at 0.01 QMS.
+
+```powershell
+# Start the bundler first (see above), then:
+powershell -ExecutionPolicy Bypass -File scripts/demo.ps1        # builds web/ and serves http://127.0.0.1:8790
+```
+
+For UI development, run the service and `cd web && npm run dev` (http://127.0.0.1:5173, proxied to the service).
+`node web/scripts/screenshot.mjs --send` is the headless end-to-end check: it opens the app in an installed Edge or
+Chrome, sends a no-op from the UI, waits for inclusion and saves screenshots to `docs/`.
+
+![Demo after a send](docs/demo-after-send.png)
+
+## Key-state safety and rotation
+
+* **Append-only state log.** Every leaf reservation and every signed message is appended (and fsynced) to
+  `state.log` next to the key before `state.json` is updated. Set `LMS_STATE_BACKUP_DIR` to mirror the same log to a
+  second location, such as another drive.
+* **Rollback detection.** If `state.json` is ever older than the log (for example after restoring an old backup), the
+  keystore refuses to load instead of reusing leaves. `node src/cli.ts restore-state --dir <key>` rebuilds the state
+  from the log's high-water mark.
+* **Rotation.** `node scripts/rotate-key.ts` generates the next key (`<key>-e<epoch>`), simulates
+  `rotateKey(I, root)` from the account and prints the plan without sending anything. `--execute` sends the rotation
+  as an LMS-signed operation through the bundler (one leaf of the current key), checks the new root on chain and makes
+  the new key active. The live key has **not** been rotated; the plan was simulated successfully on QMS Testnet 2
+  (6/1,024 leaves used), and the full rotation, including a first operation signed by the new key, was exercised on a
+  local node.
+
 ## Contents
 
 | Path | What it is |
@@ -63,6 +156,13 @@ forge build && cd signer && node scripts/qms-live.ts
 | `signer/` | TypeScript LMS keygen, signer and stateful keystore, plus the node benchmark |
 | `test/` | Foundry tests (signatures come from the real TypeScript signer via `ffi`) |
 | `signer/scripts/qms-live.ts` | Idempotent testnet deployment and live UserOperation run |
+| `bundler/` | Pimlico Alto configuration for QMS Testnet 2 |
+| `scripts/` | Start scripts for the bundler and the demo |
+| `signer/src/aa.ts` | Bundler client: builds, signs and submits UserOperations, tracks history |
+| `signer/scripts/send-userop.ts` | Send a no-op or a transfer through the bundler |
+| `signer/scripts/rotate-key.ts` | Key rotation plan and execution |
+| `signer/service/` | Local signer service behind the demo app |
+| `web/` | Demo app (Vite + React) |
 | `deployments/` | Deployed addresses and transactions, plus the canonical EntryPoint init code and compiler input |
 
 ## Design
@@ -119,7 +219,7 @@ where `q` is the leaf index inside the signature. Consequences:
 * **RFC 8554 test vectors** (Appendix F, both test cases): HSS signatures verify, Appendix A key generation
   reproduces both published public keys (including the H10/W4 top-level tree), and signing with the RFC's `C` at
   `q = 3` reproduces the published LMOTS signature byte for byte.
-* **Signer tests:** 17 passing (vectors plus keystore state rules).
+* **Signer tests:** 19 passing (vectors, keystore state rules, state-log rollback detection and mirroring).
 * **Verifier tests:** valid signatures pass at the first, middle and last leaves; tampered signature bytes, tampered
   hash, wrong type codes, wrong length, out-of-range leaf and wrong key all fail; a fuzz test checks that random
   signatures never verify. The optimized and reference verifiers must agree on every case.
@@ -185,8 +285,8 @@ The ZKNOX verifiers were not run locally, so these are quoted as published, not 
 ## Trade-offs
 
 * **Stateful keys.** Safety depends on never reusing a leaf. The signer enforces it on disk and the account enforces
-  it on chain, but a restored backup of an old `state.json` could still lead to reuse. Back up keys only together
-  with an append-only state log.
+  it on chain. Restoring an old `state.json` is caught by the append-only state log; losing both the state and every
+  copy of the log is still unsafe, so keep the log mirrored.
 * **1,024 signatures per key.** Rotate before exhaustion with `rotateKey`. Larger trees (H15, H20) or a two-level HSS
   key raise the limit at the cost of larger signatures.
 * **Signature size.** 2.5 KB per operation, which is the main cost on the calldata side.
@@ -214,7 +314,6 @@ Deployer keys go in `.env` (see `.env.example`; the real file is gitignored). Us
 
 ## Next steps
 
-1. Run an open-source ERC-4337 bundler (Alto or Rundler) against QMS with a 300k verification limit, so operations
-   flow through a public mempool instead of a self-bundled `handleOps`.
-2. A small demo UI that keeps the LMS signer on the user's machine and shows each operation's leaf and gas.
-3. Key lifecycle: rotation before the 1,024 leaves run out, and an append-only backup of signer state.
+1. Run a tracing bundler (safe mode) once a QMS RPC with `debug_traceCall` is available.
+2. A two-level HSS key, to raise the operation limit beyond 1,024 without a rotation transaction.
+3. A paymaster, so a fresh account does not need to hold QMS for gas.
