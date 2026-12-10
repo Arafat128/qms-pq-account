@@ -1,0 +1,100 @@
+{
+ "node": "anvil/v1.7.1",
+ "n": 32,
+ "grind_1": {
+  "verifier_asm": {
+   "n": 32,
+   "mean": 159219,
+   "min": 129927,
+   "max": 181982,
+   "p95": 174002
+  },
+  "verifier_ref": {
+   "n": 32,
+   "mean": 484667,
+   "min": 404530,
+   "max": 547336,
+   "p95": 525258
+  },
+  "validateUserOp_frame": {
+   "n": 32,
+   "mean": 164610,
+   "min": 135318,
+   "max": 187373,
+   "p95": 179393
+  },
+  "handleOps_tx_gasUsed": {
+   "n": 32,
+   "mean": 301346,
+   "min": 271428,
+   "max": 329474,
+   "p95": 323435
+  },
+  "probe_call_overhead": 5202
+ },
+ "target_qms_grind_1": {
+  "verifier_asm": {
+   "n": 8,
+   "mean": 158478,
+   "min": 145957,
+   "max": 182022,
+   "p95": 182022
+  },
+  "validateUserOp_frame_est": {
+   "n": 8,
+   "mean": 163869,
+   "min": 151348,
+   "max": 187413,
+   "p95": 187413
+  },
+  "method": "eth_call with state override (no deployment)"
+ },
+ "grind_256": {
+  "verifier_asm": {
+   "n": 32,
+   "mean": 130057,
+   "min": 117922,
+   "max": 133952,
+   "p95": 133952
+  },
+  "verifier_ref": {
+   "n": 32,
+   "mean": 404879,
+   "min": 371868,
+   "max": 415457,
+   "p95": 415457
+  },
+  "validateUserOp_frame": {
+   "n": 32,
+   "mean": 135448,
+   "min": 123313,
+   "max": 139343,
+   "p95": 139343
+  },
+  "handleOps_tx_gasUsed": {
+   "n": 32,
+   "mean": 275487,
+   "min": 263316,
+   "max": 283389,
+   "p95": 283375
+  },
+  "probe_call_overhead": 5202
+ },
+ "target_qms_grind_256": {
+  "verifier_asm": {
+   "n": 8,
+   "mean": 130443,
+   "min": 125932,
+   "max": 133952,
+   "p95": 133952
+  },
+  "validateUserOp_frame_est": {
+   "n": 8,
+   "mean": 135834,
+   "min": 131323,
+   "max": 139343,
+   "p95": 139343
+  },
+  "method": "eth_call with state override (no deployment)"
+ }
+}
