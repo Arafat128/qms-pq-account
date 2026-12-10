@@ -1,0 +1,13 @@
+# secrets
+.env
+.env.*
+!.env.example
+signer/keys/
+*.tmp-*
+signer.lock
+
+# build output
+out/
+cache/
+broadcast/
+node_modules/
