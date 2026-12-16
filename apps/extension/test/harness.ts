@@ -35,20 +35,27 @@ export interface Hooks {
   landedReadError: Error | null;
 }
 
-export async function boot(opts: { jitter?: boolean } = {}) {
+/** restart: boot again over the same chain and local storage, with session storage and memory wiped (browser restart). */
+export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; local: ReturnType<typeof area> } } = {}) {
   vi.resetModules();
-  const net = new FakeNet();
+  const net = opts.restart?.net ?? new FakeNet();
   const hooks: Hooks = { leafScanError: null, accountReadError: null, landedReadError: null };
-  const listeners = { message: [] as Listener[], alarm: [] as Listener[], button: [] as Listener[], click: [] as Listener[] };
+  const listeners = { message: [] as Listener[], alarm: [] as Listener[], button: [] as Listener[], click: [] as Listener[], startup: [] as Listener[], installed: [] as Listener[], connect: [] as Listener[] };
+  const alarms = new Map<string, { name: string; periodInMinutes?: number; delayInMinutes?: number }>();
+  const badge = { text: "", color: "", title: "" };
   const notifications: { id: string; title: string; message: string }[] = [];
   const cleared: string[] = [];
-  const local = area(), session = area();
+  const local = opts.restart?.local ?? area(), session = area();
   const ev = (arr: Listener[]) => ({ addListener: (f: Listener) => arr.push(f) });
   const noop = { addListener: () => undefined };
   (globalThis as any).chrome = {
     storage: { local, session },
-    runtime: { id: "extid", getURL: (p: string) => "chrome-extension://extid/" + p, onConnect: noop, onMessage: ev(listeners.message), onInstalled: noop, onStartup: noop },
-    alarms: { create: async () => undefined, onAlarm: ev(listeners.alarm) },
+    runtime: { id: "extid", getURL: (p: string) => "chrome-extension://extid/" + p, onConnect: ev(listeners.connect), onMessage: ev(listeners.message), onInstalled: ev(listeners.installed), onStartup: ev(listeners.startup) },
+    alarms: {
+      create: async (name: string, o: any) => { alarms.set(name, { name, ...o }); },
+      get: async (name: string) => alarms.get(name),
+      onAlarm: ev(listeners.alarm),
+    },
     notifications: {
       create: async (id: string, o: any) => { notifications.push({ id, title: o.title, message: o.message }); return id; },
       clear: async (id: string) => { cleared.push(id); return true; },
@@ -56,7 +63,12 @@ export async function boot(opts: { jitter?: boolean } = {}) {
     },
     permissions: { contains: async () => true },
     tabs: { create: async () => undefined },
-    action: { openPopup: async () => undefined },
+    action: {
+      openPopup: async () => undefined,
+      setBadgeText: async (o: { text: string }) => { badge.text = o.text; },
+      setBadgeBackgroundColor: async (o: { color: string }) => { badge.color = o.color; },
+      setTitle: async (o: { title: string }) => { badge.title = o.title; },
+    },
   };
   let core!: WalletCore;
   vi.doMock("../src/core/index.ts", async (orig) => {
@@ -172,5 +184,5 @@ export async function boot(opts: { jitter?: boolean } = {}) {
     await ok({ type: "confirmBackup" });
     return ok<any>({ type: "executeRotation" });
   };
-  return { thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
+  return { alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
 }

@@ -67,14 +67,15 @@ function answer(req) {
 }
 
 const b = process.env.EXT_BROWSER ?? "chromium";
-const ctx = await chromium.launchPersistentContext(join(TMP, "profile"), {
+const launch = () => chromium.launchPersistentContext(join(TMP, "profile"), {
   ...(["msedge", "chrome", "chromium"].includes(b) ? { channel: b } : { executablePath: b }),
   headless: true, acceptDownloads: true,
   args: ["--disable-extensions-except=" + EXT, "--load-extension=" + EXT, "--no-first-run"],
 });
 let hits = 0; const log = [];
-await ctx.addInitScript(() => { const w = console.warn; console.warn = (...a) => { try { (globalThis.__wl ??= []).push(a.map(String).join(" ")); } catch {} w(...a); }; });
-await ctx.route((u) => u.hostname === "rpc.testnet.qms.finance", async (route) => {
+let ctx = await launch();
+const wire = async () => ctx.addInitScript(() => { const w = console.warn; console.warn = (...a) => { try { (globalThis.__wl ??= []).push(a.map(String).join(" ")); } catch {} w(...a); }; });
+const wireRoute = async () => ctx.route((u) => u.hostname === "rpc.testnet.qms.finance", async (route) => {
   hits += 1;
   if (!fake.on) return route.continue();
   log.push((route.request().postData() ?? "").slice(0, 1500));
@@ -84,9 +85,10 @@ await ctx.route((u) => u.hostname === "rpc.testnet.qms.finance", async (route) =
   await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answer(body)) });
 });
 const logs = [];
-ctx.on("console", () => undefined);
-let [sw] = ctx.serviceWorkers();
-if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 20000 });
+await wireRoute();
+await wire();
+const getSw = async () => { let [s] = ctx.serviceWorkers(); if (!s) s = await ctx.waitForEvent("serviceworker", { timeout: 20000 }); return s; };
+let sw = await getSw();
 
 ctx.on("weberror", (e) => logs.push("ERR " + e.error().message.slice(0, 300)));
 await sw.evaluate(() => { globalThis.__wl = []; for (const k of ["warn", "error"]) { const o = console[k]; console[k] = (...a) => { globalThis.__wl.push(a.map((x) => String(x?.stack ?? x)).join(" ")); o(...a); }; } });
@@ -163,7 +165,11 @@ try {
   check("locked wallet shows the foreign-proposal alert found in the background", lockedAlert);
   const sess = await pop.evaluate(async () => JSON.stringify(await chrome.storage.session.get(null)));
   const local = await pop.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)));
-  check("watch snapshot kept in session storage only", sess.includes("watchSnapshot") && !local.includes("watchSnapshot"));
+  check("watch snapshot kept in session storage", sess.includes("watchSnapshot"));
+  const disk = await pop.evaluate(async () => (await chrome.storage.local.get("ext:watchPersist"))["ext:watchPersist"] ?? null);
+  const diskText = JSON.stringify(disk ?? null);
+  check("R5: label-free restart copy on disk (addresses, never labels)", !!disk && disk.accounts?.length === 1 && !diskText.includes("Main") && !/"label":"[^"]/.test(diskText) && disk.accounts[0].address?.startsWith("0x"), diskText.slice(0, 120));
+  check("R5: disk copy holds no passphrases", !diskText.includes(PASS) && !diskText.includes(BACKUP));
   await tid(pop, "unlock-pass").fill(PASS);
   await tid(pop, "unlock").click();
   await tid(pop, "balance").waitFor({ timeout: 30000 });
@@ -195,6 +201,39 @@ try {
   await send(pop, { type: "checkSecurity" });
   await tid(pop, "alert-foreign").waitFor({ state: "detached", timeout: 12000 }).catch(() => {});
   check("half-pending alert clears once the proposal is gone", (await tid(pop, "alert-foreign").count()) === 0);
+
+  // R5: the locked watch survives a browser restart.
+  fake.pending = null;
+  await send(pop, { type: "checkSecurity" });
+  await send(pop, { type: "lock" });
+  await ctx.close();
+  ctx = await launch();
+  await wireRoute();
+  await wire();
+  sw = await getSw();
+  const sess2 = await sw.evaluate(async () => JSON.stringify(await chrome.storage.session.get(null)));
+  check("R5: session storage is empty after the browser restart", !sess2.includes("watchSnapshot"));
+  const pop2 = await ctx.newPage();
+  await pop2.setViewportSize({ width: 360, height: 640 });
+  await pop2.goto(url("popup.html"));
+  await tid(pop2, "unlock-pass").waitFor({ timeout: 30000 });
+  const st2 = await send(pop2, { type: "getState" });
+  check("R5: wallet is locked after the restart", st2?.data?.locked === true, JSON.stringify(st2 ?? null).slice(0, 120));
+  fake.pending = { I: "a".repeat(32), root: "7".repeat(64), executeAfter: fake.time + 30 * 3600 };
+  await sw.evaluate(() => chrome.alarms.create("qms-security-watch", { when: Date.now() + 100 }));
+  let notes3 = {};
+  for (let i = 0; i < 40; i++) {
+    notes3 = await sw.evaluate(() => chrome.notifications.getAll());
+    if (Object.keys(notes3).some((k) => k.includes("foreign-rotation"))) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  check("R5: fast alarm after the restart raises a notification for a foreign proposal while locked", Object.keys(notes3).some((k) => k.includes("foreign-rotation")), Object.keys(notes3).join(","));
+  const badge = await sw.evaluate(async () => chrome.action.getBadgeText({}));
+  check("R5: toolbar badge shows the alert after the restart", badge === "!", JSON.stringify(badge));
+  const shown2 = await tid(pop2, "alert-foreign").waitFor({ timeout: 15000 }).then(() => true, () => false);
+  check("R5: locked popup shows the alert found after the restart", shown2);
+  const sess3 = await pop2.evaluate(async () => JSON.stringify(await chrome.storage.session.get(null)));
+  check("R5: watch rebuilt in session storage from the disk copy", sess3.includes("watchSnapshot"));
 } catch (e) {
   check("watch e2e completed", false, String(e?.message ?? e).split("\n")[0]);
 }

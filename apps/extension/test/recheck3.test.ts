@@ -139,6 +139,7 @@ describe("B-04 key change", () => {
     // Forget the stored watch state, as after a restore or a lost sidecar.
     for (const k of [...h.local.m.keys()]) if (String(k).includes("qms-pq/app/watch")) h.local.m.delete(k);
     await h.session.remove("watchSnapshot");
+    await h.local.remove("ext:watchPersist");
     h.acct().epoch = 1n;
     h.acct().root = FOREIGN.root;
     h.acct().I = FOREIGN.I;

@@ -202,9 +202,17 @@ try {
   await tid(pop, "rename-input").press("Enter");
   await tid(pop, "accounts").getByText("Vault two").waitFor();
   await shot(pop, "popup-accounts");
-  const raw1 = JSON.stringify(await dump(pop));
-  const leaks = [firstAddress, accts[1].address].flatMap((a) => [a, a.toLowerCase(), a.slice(2).toLowerCase()]).concat(["Vault two", "Savings", RECIPIENT, RECIPIENT.toLowerCase()]).filter((s) => raw1.includes(s));
-  check("QMS-05: no labels, addresses or recipients in plaintext storage", leaks.length === 0, leaks.length + " leaks");
+  await send(pop, { type: "checkSecurity" });
+  const all1 = await dump(pop);
+  const { "ext:watchPersist": persisted, ...rest1 } = all1;
+  const rawRest = JSON.stringify(rest1);
+  const rawAll = JSON.stringify(all1);
+  // R5: with "keep watching after a restart" on (default) the restart copy holds account addresses, nothing else private.
+  const addrLeaks = [firstAddress, accts[1].address].flatMap((a) => [a, a.toLowerCase(), a.slice(2).toLowerCase()]).filter((s) => rawRest.includes(s));
+  const otherLeaks = ["Vault two", "Savings", "Main", RECIPIENT, RECIPIENT.toLowerCase(), RECIPIENT.slice(2).toLowerCase(), PASS, BACKUP_PASS].filter((s) => rawAll.includes(s));
+  check("QMS-05: no addresses in plaintext storage outside the restart copy; no labels, recipients or passphrases anywhere", addrLeaks.length + otherLeaks.length === 0, addrLeaks.length + otherLeaks.length + " leaks");
+  const pText = JSON.stringify(persisted ?? null);
+  check("R5: restart copy holds account addresses only, with no labels, recipients, amounts or secrets", !!persisted && [firstAddress, accts[1].address].every((a) => pText.toLowerCase().includes(a.slice(2).toLowerCase())) && !/label/i.test(pText) && Object.keys(persisted).sort().join(",") === "accounts,checkedAt,foreignSeen,notified,state,v", pText.slice(0, 160));
 
   // ---- QMS-04: adding a backup is blocked while this wallet's backup is stale ----
   const ob2 = await fullPage(A.ctx, A.url, "#restore");

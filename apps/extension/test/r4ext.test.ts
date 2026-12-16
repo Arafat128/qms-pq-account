@@ -22,6 +22,7 @@ function takeover(h: H, key = FOREIGN) {
 async function wipeWatch(h: H) {
   await h.core().putAppData("watch", "{}");
   h.session.m.delete("watchSnapshot");
+  h.local.m.delete("ext:watchPersist");
 }
 async function toReady(h: H) {
   const p = await h.propose();
