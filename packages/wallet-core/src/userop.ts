@@ -2,7 +2,7 @@ import {
   concat, encodeAbiParameters, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./generated/pqaccount-creation-code.ts";
+import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
 import { WALLET_SIG_LEN } from "./lms.ts";
 
 export const ACCOUNT_ABI = [

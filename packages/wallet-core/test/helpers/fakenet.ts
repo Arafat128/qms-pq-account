@@ -107,7 +107,7 @@ export class FakeNet implements ChainReader, BundlerClient {
       if (this.now < acct.pending.executeAfter) throw new CoreError("BUNDLER", "AA22 not due");
       signer = acct.pending;
     } else throw new CoreError("BUNDLER", "AA24 wrong epoch");
-    // PQAccountV2.1: without a paymaster, maxFeePerGas must be non-zero (the core never attaches a paymaster).
+    // maxFeePerGas must be non-zero. Checked unconditionally (with or without a paymaster), matching the stricter rule.
     if (op.maxFeePerGas === 0n) throw new CoreError("BUNDLER", "AA23 reverted: zero maxFeePerGas");
     const gas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas;
     if (gas > acct.gasCapWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");

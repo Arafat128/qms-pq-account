@@ -526,7 +526,8 @@ export class WalletCore {
     const initial = a.keys.find((k) => k.epoch === 0)!;
     const deploy = !cs.deployed;
     const price = await this.bundler.gasPrice();
-    // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster (the core never uses one), so never build such an op.
+    // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster, and a later deployment may reject it even with one.
+    // The core never attaches a paymaster, and refuses a zero fee unconditionally, so the guard holds either way.
     const fee = (v: unknown, what: string): bigint => {
       if (typeof v === "bigint") return v;
       try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }

@@ -4,12 +4,11 @@ export const QMS_TESTNET_CHAIN_ID = 19480;
 export const DEFAULT_RPC_URL = "https://rpc.testnet.qms.finance";
 export const DEFAULT_BUNDLER_URL = "http://127.0.0.1:4337";
 export const ENTRYPOINT_V07: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032";
-/** PQAccountV2Factory V2.1 (QMS-01 fix: no emergency rotation, zero-fee UserOps rejected) on QMS Testnet 2. */
-export const PQ_ACCOUNT_FACTORY: Address = "0xE20D32B19767642988a5994EC2c72aC6C98d5D8a";
+// Factory address and reserved-leaf boundary are deployment pins: see deployment.ts (re-exported below).
+export { PQ_ACCOUNT_FACTORY, NORMAL_LEAVES } from "./deployment.ts";
+import { NORMAL_LEAVES } from "./deployment.ts";
 
 export const TOTAL_LEAVES = 1024;
-/** PQAccountV2.NORMAL_LEAVES: leaves 1008..1023 can only propose or cancel a key rotation. */
-export const NORMAL_LEAVES = 1008;
 export const RESERVED_LEAVES = TOTAL_LEAVES - NORMAL_LEAVES;
 /** Warn (and plan a rotation) once 90% of the one-time leaves are consumed. */
 export const WARN_AT = Math.ceil(TOTAL_LEAVES * 0.9);

@@ -7,8 +7,8 @@ export type CoreErrorCode =
  * Every failure the core raises. BAD_PASSPHRASE: the vault passphrase is wrong or the vault was modified.
  * BAD_BACKUP: the backup's passphrase is wrong, or it is tampered, truncated or not a backup. KEYS_EXHAUSTED: the
  * key's ordinary leaves are used up (only the rotation reserve, or nothing, is left); rotate the key.
- * ZERO_FEE: the bundler quoted maxFeePerGas 0 (or a fee that is not a valid integer); PQAccountV2.1 rejects such
- * UserOps when there is no paymaster, so nothing was signed or sent.
+ * ZERO_FEE: the bundler quoted maxFeePerGas 0 (or a fee that is not a valid integer). The core refuses it whether or
+ * not a paymaster is involved (it never uses one), so nothing was signed or sent.
  */
 export class CoreError extends Error {
   readonly code: CoreErrorCode;

@@ -11,5 +11,6 @@ export type { ChainReader, BundlerClient, AccountChainState, GasEstimate, GasPri
 export { userOpHash, packUserOp, toRpcUserOp, nonceForLeaf, predictAccountAddress } from "./userop.ts";
 export type { UserOperationV07, PackedUserOperation } from "./userop.ts";
 export * from "./constants.ts";
+export { PQ_ACCOUNT_DEPLOYMENT, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
 export { KDF_DEFAULT, KDF_LIMITS } from "./envelope.ts";
 export type { KdfProgress } from "./envelope.ts";
