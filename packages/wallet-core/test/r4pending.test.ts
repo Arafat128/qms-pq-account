@@ -88,11 +88,13 @@ describe("R4-06 through WalletCore: gateway errors after signing never invite a 
       expect(net.sent.length).toBe(before);
     });
   }
-  it("another BundlerClient: an error with an AAxx reason is a rejection (no charge); one without is pending", async () => {
+  it("another BundlerClient: an error with an AAxx reason is a rejection (no charge) once the chain refuses too; one without is pending", async () => {
     const { net, w, a } = await setup();
     net.send = async () => { throw new CoreError("BUNDLER", "AA25 invalid account nonce"); };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA25 invalid account nonce" });
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect(await w.pendingSends(a.id)).toEqual([]);
+    delete (net as any).simulateHandleOps;
     net.send = async () => { throw new Error("socket hang up"); };
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
     expect(await w.pendingSends(a.id)).toHaveLength(1);
@@ -102,8 +104,22 @@ describe("R4-06 through WalletCore: gateway errors after signing never invite a 
     const { net, w, a } = await setup();
     const err = await sendError(REJECTED[0][1]);
     net.send = async () => { throw err; };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA23 reverted" });
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect(await w.pendingSends(a.id)).toEqual([]);
+  });
+
+  it("R5 review (HIGH-2): a rejection the chain does not confirm keeps the op pending and its charge held", async () => {
+    const { net, w, a } = await setup();
+    const err = await sendError(REJECTED[0][1]);
+    net.send = async () => { throw err; };
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("pending");
+    expect(r.warning).toMatch(/Do not send it again/);
+    expect(await w.pendingSends(a.id)).toHaveLength(1);
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "max fee per gas less than block base fee" });
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
+    expect(await w.pendingSends(a.id)).toHaveLength(2);
   });
 });
 

@@ -74,16 +74,20 @@ class CrashOnSignedRotop extends MemoryStorage {
 }
 
 describe("R5 integration: pending reconciliation uses the ours / foreign / unverified attribution", () => {
-  it("unreadable logs: the landed send's charge is released as unverified, nothing is flagged and ordinary sends go on", async () => {
+  it("unreadable logs: the charge is released as unverified, not foreign; sends pause (LEAF_UNVERIFIED) until the logs confirm it", async () => {
     const { net, w, a, p } = await dropped();
     await net.send(net.sent[net.sent.length - 1]);
+    const realLogs = net.landedUserOps.bind(net);
     net.landedUserOps = async () => { throw new LogScanError("couldn't read the account's transaction logs: rate limiting", -1n); };
     const r = await w.reconcilePendingSends(a.id);
     expect(r.cleared).toEqual([{ userOpHash: p.userOpHash, leaf: p.leaf, epoch: 0, reason: "unverified" }]);
     expect(r.held).toBe(0);
     expect(r.warning).toMatch(new RegExp("^Couldn't verify who used key slot " + p.leaf + " .*rate limiting"));
     expect(r.warning).not.toMatch(/WARNING|someone else/i);
-    expect((await w.getForeignLeafAlert(a.id)).flagged).toEqual([]);
+    expect((await w.getForeignLeafAlert(a.id))).toMatchObject({ flagged: [], unverified: [p.leaf] });
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("LEAF_UNVERIFIED");
+    net.landedUserOps = realLogs;
+    expect((await w.getForeignLeafAlert(a.id))).toMatchObject({ flagged: [], unverified: [] });
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() })).status).toBe("included");
   });
 
@@ -94,7 +98,9 @@ describe("R5 integration: pending reconciliation uses the ours / foreign / unver
     const r = await w.reconcilePendingSends(a.id);
     expect(r.cleared.map((c) => c.reason)).toEqual(["unverified"]);
     expect(r.warning).toMatch(/no transaction log was found for used key slot/);
-    expect((await w.getForeignLeafAlert(a.id)).flagged).toEqual([]);
+    expect((await w.getForeignLeafAlert(a.id))).toMatchObject({ flagged: [], unverified: [p.leaf] });
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("LEAF_UNVERIFIED");
+    expect(await w.acknowledgeForeignLeaves(a.id)).toBe(1);
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("ok");
   });
 

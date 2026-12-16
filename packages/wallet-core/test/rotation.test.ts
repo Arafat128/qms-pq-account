@@ -4,6 +4,8 @@ import { ACCOUNT_ABI } from "../src/userop.ts";
 import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, TOTAL_LEAVES, WARN_AT } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+// R5 review: proposals walk free propose leaves in a per-install order, like cancels.
+const expectProposeLeaf = (q: number) => { expect(q).toBeGreaterThanOrEqual(NORMAL_LEAVES); expect(q).toBeLessThan(CANCEL_ONLY_LEAVES_START); };
 
 let ctr = 1n;
 const v = () => ctr++;
@@ -39,7 +41,7 @@ describe("PQAccountV2 delayed rotation", () => {
     const prop = await w.executeRotation(a.id);
     expect(prop.phase).toBe("proposed");
     expect(prop.txHash).toMatch(/^0x[0-9a-f]{64}$/);
-    expect(prop.send!.leaf).toBe(NORMAL_LEAVES);
+    expectProposeLeaf(prop.send!.leaf);
     expect(prop.executeAfter).toBe(net.now + 172800);
     expect((await w.planRotation(a.id)).phase).toBe("proposed");
     expect((await w.executeRotation(a.id)).phase).toBe("waiting");

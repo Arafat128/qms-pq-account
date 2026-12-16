@@ -6,6 +6,8 @@ import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
 import { CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PROPOSE_LEAVES } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+// R5 review: proposals walk free propose leaves in a per-install order, like cancels.
+const expectProposeLeaf = (q: number) => { expect(q).toBeGreaterThanOrEqual(NORMAL_LEAVES); expect(q).toBeLessThan(CANCEL_ONLY_LEAVES_START); };
 
 const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? String(e); } };
 const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
@@ -53,7 +55,7 @@ describe("PQAccountV2.2 leaf classes and allocation", () => {
     const { net, w, a, root } = await setup(3);
     const r = await w.executeRotation(a.id);
     expect(r.phase).toBe("proposed");
-    expect(r.send!.leaf).toBe(NORMAL_LEAVES);
+    expectProposeLeaf(r.send!.leaf);
     const op = net.sent.at(-1)!;
     expect(op.callData.slice(0, 10)).toBe(proposeData().slice(0, 10));
     expect((op.callData.length - 2) / 2).toBe(68);

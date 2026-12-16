@@ -24,7 +24,7 @@ export type LeafLoad =
   | { status: "missing"; state: null; detail: string }
   | { status: "unclear"; state: LeafState | null; detail: string };
 
-interface Rec { kind: "qms-pq-leaf"; v: 1; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
+interface Rec { kind: "qms-pq-leaf"; v: 1 | 2; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
 
 const isHex64 = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
 
@@ -72,7 +72,7 @@ export class LeafStore {
     if (raw === null || raw === undefined) return null;
     let r: Rec;
     try { r = JSON.parse(raw); } catch { return "invalid"; }
-    if (!r || r.kind !== "qms-pq-leaf" || r.v !== 1 || r.root !== root || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return "invalid";
+    if (!r || r.kind !== "qms-pq-leaf" || (r.v !== 1 && r.v !== 2) || r.root !== root || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return "invalid";
     const { mac, ...body } = r;
     if (!ctEqual(hexToBytes(mac), hexToBytes(this.mac(body)))) return "invalid";
     if (!Number.isInteger(r.next) || r.next < 0 || r.next > TOTAL_LEAVES) return "invalid";
@@ -117,7 +117,9 @@ export class LeafStore {
     if (!Number.isInteger(s.next) || s.next < 0 || s.next > TOTAL_LEAVES) fail("LEAF_STATE", "invalid leaf counter");
     const signed: Record<string, string> = {};
     for (const [k, v] of Object.entries(s.signed)) signed[k] = v;
-    const body: Omit<Rec, "mac"> = { kind: "qms-pq-leaf", v: 1, root: s.root, epoch: s.epoch, next: s.next, seq: s.seq, signed, writer: bytesToHex(randomBytes(8)) };
+    // v2 (R5): records may bind propose leaves above the counter. Pre-R5 builds cannot open an R5 vault at all (vault
+    // payload v2), so they never see these records and cannot rebuild them from scratch.
+    const body: Omit<Rec, "mac"> = { kind: "qms-pq-leaf", v: 2, root: s.root, epoch: s.epoch, next: s.next, seq: s.seq, signed, writer: bytesToHex(randomBytes(8)) };
     const raw = JSON.stringify({ ...body, mac: this.mac(body) });
     await this.storage.set(STORAGE_KEYS.leafA(s.root), raw);
     await this.storage.set(STORAGE_KEYS.leafB(s.root), raw);
@@ -231,7 +233,9 @@ export class LeafStore {
         const q = Number(k);
         if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
         signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
-        if (q < NORMAL_LEAVES) floor = Math.max(floor, q + 1);
+        // Propose leaves may stay bound above the counter (B-08); every other bound leaf must sit below it, or the
+        // record would not parse back.
+        if (!isProposeLeaf(q)) floor = Math.max(floor, q + 1);
       }
       const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
       const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };

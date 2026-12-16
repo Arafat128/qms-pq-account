@@ -108,7 +108,10 @@ export const isUnsigned = (o: StoredRotationOp): boolean => o.op.signature === "
 export function mergeRotationOps(mine: StoredRotationOp[], theirs: StoredRotationOp[], signed: Record<number, string>): StoredRotationOp[] {
   const byLeaf = new Map<number, StoredRotationOp>();
   for (const o of [...mine, ...theirs]) {
-    if (signed[o.leaf] !== o.hash.slice(2)) continue;
+    // R5 review: callers bind every stored op's leaf before merging (importBackup), so an entry is dropped only if its
+    // leaf is bound to another message; a CONFLICT leaf keeps its ops as evidence (it can never be signed again).
+    const b = signed[o.leaf];
+    if (b !== o.hash.slice(2) && b !== "conflict") continue;
     const cur = byLeaf.get(o.leaf);
     if (!cur || (isUnsigned(cur) && !isUnsigned(o))) byLeaf.set(o.leaf, o);
   }

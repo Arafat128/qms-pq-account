@@ -93,6 +93,11 @@ export interface EoaSelfBundlerOptions {
   entryPoint?: Address;
   /** Upper bound on the transaction gas limit. Default 8 000 000. */
   maxGas?: bigint;
+  /**
+   * R5 review: upper bound on the transaction's gas price (wei). The price used is never above the op's own
+   * maxFeePerGas either, so the op's refund to the EOA (beneficiary) covers it. Default: the op's maxFeePerGas.
+   */
+  maxGasPriceWei?: bigint;
   fetch?: (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<any>;
   receiptTimeoutMs?: number;
   receiptPollMs?: number;
@@ -124,9 +129,12 @@ export class EoaSelfBundler implements SelfBundler {
     const maxGas = this.o.maxGas ?? 8_000_000n;
     const gas = (BigInt(est.result) * 12n) / 10n;
     if (gas > maxGas) throw new BundlerRejection("self-bundle needs " + gas + " gas, above the " + maxGas + " cap; nothing was sent");
+    const price = BigInt(await this.rpc.call<Hex>("eth_gasPrice", []));
+    const cap = this.o.maxGasPriceWei !== undefined && this.o.maxGasPriceWei < op.maxFeePerGas ? this.o.maxGasPriceWei : op.maxFeePerGas;
+    if (price <= 0n || price > cap) throw new BundlerRejection("self-bundle refused: the network gas price " + price + " wei is above the cap " + cap + " wei (the op's own maxFeePerGas or the configured limit); nothing was sent");
     const chain = defineChain({ id, name: "QMS Testnet 2", nativeCurrency: { name: "QMS", symbol: "QMS", decimals: 18 }, rpcUrls: { default: { http: [this.o.rpcUrl] } } });
     const wallet = createWalletClient({ account: this.o.account, chain, transport: http(this.o.rpcUrl) });
-    const txHash = await wallet.sendTransaction({ account: this.o.account, chain, to: ep, data, gas });
+    const txHash = await wallet.sendTransaction({ account: this.o.account, chain, to: ep, data, gas, gasPrice: price });
     const deadline = Date.now() + (this.o.receiptTimeoutMs ?? 180_000);
     while (Date.now() < deadline) {
       const r = await this.rpc.call<{ status?: Hex; blockNumber?: Hex } | null>("eth_getTransactionReceipt", [txHash]).catch(() => null);

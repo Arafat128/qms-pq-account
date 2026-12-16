@@ -130,13 +130,34 @@ describe("R4-01: a cancel that lost a race or is pending is resent, not replaced
     expect(net.reuse).toEqual([]);
   });
 
-  it("a stored cancel that pays less than the current price is not resent; a new one is signed on another leaf with a note", async () => {
+  it("R5 review (LOW-9): a stored cancel that pays less than the current price is resent unchanged, never replaced on its own", async () => {
     const { net, w, a, acct } = await setup();
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     net.dropNext = 1;
     const r1 = await w.cancelRotation(a.id);
     net.maxFee *= 2n;
-    const r2 = await w.cancelRotation(a.id);
+    const real = net.send.bind(net);
+    const { BundlerRejection } = await import("../src/errors.ts");
+    const sent = net.sent.length;
+    // An unclear refusal: the stored op stays pending, nothing new is signed.
+    net.send = async (op) => { if (op.maxFeePerGas < net.maxFee) throw new Error("maxFeePerGas too low: underpriced"); return real(op); };
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "pending", leaf: r1.leaf, userOpHash: r1.userOpHash, rebroadcast: true });
+    // A definite fee refusal: FEE_CHANGED, still nothing new signed.
+    net.send = async (op) => { if (op.maxFeePerGas < net.maxFee) throw new BundlerRejection("maxFeePerGas too low: underpriced", -32602); return real(op); };
+    expect(await code(w.cancelRotation(a.id))).toBe("FEE_CHANGED");
+    expect(net.sent.length).toBe(sent);
+    net.send = real;
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: r1.leaf, userOpHash: r1.userOpHash, rebroadcast: true });
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("with the owner's consent (allowNewLeaf) an underpriced stored cancel is replaced on another leaf with a note", async () => {
+    const { net, w, a, acct } = await setup();
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    net.dropNext = 1;
+    const r1 = await w.cancelRotation(a.id);
+    net.maxFee *= 2n;
+    const r2 = await w.cancelRotation(a.id, { allowNewLeaf: true });
     expect(r2.status).toBe("included");
     expect(r2.leaf).not.toBe(r1.leaf);
     expect(r2.warning).toMatch(/pays less than the bundler's current price/);

@@ -48,6 +48,12 @@ export interface VaultData {
   pendops?: Record<string, unknown[]>;
   /** R5 integration: held pending-send charges per account address (ledger items). Only inside backups (format 2). */
   pending?: Record<string, unknown[]>;
+  /**
+   * R5 review: install ids of other devices that held this vault's keys (the device a backup came from, and its own
+   * peers). Their first choice of a free propose or cancel-only leaf is avoided, so a restored device never picks the
+   * leaf the old device most likely signed for a rotation op that has not landed yet.
+   */
+  peers?: string[];
   /** R5-1: random id of this install (vault only, never copied into a backup, so every restore gets a fresh one). */
   installId?: string;
 }
@@ -71,7 +77,8 @@ export function validLabel(label: unknown): string {
 export function encodeVault(d: VaultData): Uint8Array {
   const secrets: Uint8Array[] = [];
   const json = {
-    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
+    // v2 (R5): pre-R5 builds refuse this payload instead of unlocking and rebuilding one-time-key state they cannot read.
+    v: 2, keysChangedAt: d.keysChangedAt, peers: d.peers, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -95,7 +102,7 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
   if (sec.length % 32 !== 0) fail("CORRUPTED", "bad secret section");
   const nSecrets = sec.length / 32;
   const used = new Set<number>();
-  if (!j || j.v !== 1 || !Array.isArray(j.accounts)) fail("CORRUPTED", "bad vault structure");
+  if (!j || (j.v !== 1 && j.v !== 2) || !Array.isArray(j.accounts)) fail("CORRUPTED", "bad vault structure");
   if (j.keysChangedAt !== null && !isIso(j.keysChangedAt)) fail("CORRUPTED", "bad keysChangedAt");
   if (j.lastBackupAt !== null && !isIso(j.lastBackupAt)) fail("CORRUPTED", "bad lastBackupAt");
   const ids = new Set<string>(), addrs = new Set<string>(), roots = new Set<string>();
@@ -164,8 +171,9 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
   };
   const pendops = section("pending op", j.pendops, (k) => ROOT_RE.test(k));
   const pending = section("pending send", j.pending, (k) => isAddress(k, { strict: false }));
+  if (j.peers !== undefined && (!Array.isArray(j.peers) || j.peers.length > 64 || !j.peers.every((p: unknown) => typeof p === "string" && /^[0-9a-f]{32}$/.test(p)))) fail("CORRUPTED", "bad peer list");
   if (j.installId !== undefined && (opts.allowLeaves || typeof j.installId !== "string" || !/^[0-9a-f]{32}$/.test(j.installId))) fail("CORRUPTED", "bad install id");
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}) };
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {

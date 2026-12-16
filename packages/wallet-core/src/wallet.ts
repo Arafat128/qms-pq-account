@@ -15,7 +15,7 @@ import {
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
-import { LeafStore, type LeafState } from "./leafstate.ts";
+import { CONFLICT, LeafStore, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
 import { withLock } from "./lock.ts";
 import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
@@ -252,7 +252,11 @@ export interface PendingReconcileReport {
  * signed by this install or the backups it restored). flagged blocks ordinary sends until acknowledgeForeignLeaves;
  * rotation (propose, cancel, finalize) stays allowed, since it is the fix when someone else holds the key.
  */
-export interface ForeignLeafAlert { accountId: string; address: Address; epoch: number; flagged: number[]; acknowledged: number[] }
+export interface ForeignLeafAlert {
+  accountId: string; address: Address; epoch: number; flagged: number[]; acknowledged: number[];
+  /** R5 review: used leaves whose user could not be confirmed; they pause ordinary sends (LEAF_UNVERIFIED) until rechecked or acknowledged. */
+  unverified: number[];
+}
 
 /** Result of the prefund check estimate() runs; send refuses with code and message when ok is false. */
 export type PrefundStatus =
@@ -745,45 +749,139 @@ export class WalletCore {
     const root = rootKey(k);
     const l = await s.leaves.load(root);
     if (l.status === "ok" && s.synced.has(root)) return l.state;
+    // R5 review (HIGH-1): missing or unauthenticated records may have held bindings of propose or cancel-only leaves
+    // whose ops have not landed; rebuilding them silently could sign such a leaf a second time. Fail closed.
+    if (l.status !== "ok") {
+      fail("LEAF_STATE", "this key's one-time-key records are " + l.status + " (" + l.detail + "); nothing was signed. Run recoverLeafState to rebuild them from this device's stored signed operations and the chain before signing again.");
+    }
     const usage = await this.scanUsage(a.address, k.epoch);
     // B-08: only ordinary leaves say whether this device's ordinary-leaf state is behind. A used propose or cancel leaf
     // (ours, a sibling's or a thief's) must not push the counter past the remaining ordinary leaves: propose and
     // cancel leaves are picked by their own chain scan (pickProposeLeaf, pickCancelLeaf), not by the counter.
     const maxUsed = normalMaxUsed(usage);
     let target: number | null = null;
-    if (l.status !== "ok") target = Math.max(l.state?.next ?? 0, maxUsed + 1) + this.margin;
-    else if (maxUsed >= l.state.next) target = maxUsed + 1 + this.margin;
+    if (maxUsed >= l.state!.next) target = maxUsed + 1 + this.margin;
     if (target !== null) target = this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage);
-    const st = target === null ? l.state! : await s.leaves.fastForward(root, k.epoch, target);
+    // R5 review: every stored signed or write-ahead op binds its leaf, even if the journal lost that binding.
+    const extra = this.unboundStored(await this.storedBindings(root, k.epoch, a.address), l.state!.signed);
+    const st = target === null && !Object.keys(extra).length ? l.state! : await s.leaves.fastForward(root, k.epoch, target ?? 0, extra);
     await this.flagForeign(a.address, k.epoch, usage, st.signed);
     s.synced.add(root);
     return st;
   }
 
+  /** R5 review: leaf -> userOpHash (hex, no 0x) of every stored rotation op and unsettled ordinary op of one key. */
+  private async storedBindings(root: string, epoch: number, sender: Address): Promise<Record<number, string>> {
+    const out: Record<number, string> = {};
+    const add = (q: number, h: string) => { out[q] = out[q] === undefined || out[q] === h ? h : CONFLICT; };
+    for (const o of await loadRotationOps(this.storage, root)) if (o.epoch === epoch && eqHex(o.op.sender, sender)) add(o.leaf, o.hash.slice(2));
+    for (const o of await loadPendingOps(this.storage, root)) if (o.epoch === epoch && eqHex(o.op.sender, sender)) add(o.leaf, o.hash.slice(2));
+    return out;
+  }
+
+  /** Bindings in extra that the journal lacks or contradicts (fastForward turns a contradiction into CONFLICT). */
+  private unboundStored(extra: Record<number, string>, signed: Record<number, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, h] of Object.entries(extra)) if (signed[Number(k)] !== h && signed[Number(k)] !== CONFLICT) out[k] = h;
+    return out;
+  }
+
+  /**
+   * R5 review (HIGH-1): explicit recovery for a key whose leaf records are missing or failed authentication. Bindings
+   * are rebuilt from every surviving source: the readable part of the records, stored rotation ops (signed and
+   * write-ahead) and stored ordinary ops. The ordinary counter moves past every used ordinary leaf plus the margin.
+   * A propose leaf that is unused on chain and not bound by any of those sources may still carry a proposal this device
+   * signed that has not landed, so by default it is blocked (CONFLICT, never signable); keepUnprovenProposeLeaves leaves
+   * them free (then a proposal may reuse such a leaf). Cancel-only leaves stay usable so a thief's proposal can always be
+   * cancelled; they are picked in the per-install order and a collision there could only ever carry a cancel.
+   */
+  async recoverLeafState(id: string, opts: { keepUnprovenProposeLeaves?: boolean } = {}): Promise<{ accountId: string; keys: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[] }[]; warning?: string }> {
+    const a = this.acct(id);
+    const s = this.session();
+    return withLock("account:" + a.address, async () => {
+      await this.checkChain();
+      const out: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[] }[] = [];
+      for (const k of a.keys) {
+        if (!k.seed || k.status === "retired") continue;
+        const root = rootKey(k);
+        const l = await s.leaves.load(root);
+        if (l.status === "ok") continue;
+        const usage = await this.scanUsage(a.address, k.epoch);
+        const stored = await this.storedBindings(root, k.epoch, a.address);
+        const merge: Record<string, string> = { ...this.unboundStored(stored, l.state?.signed ?? {}) };
+        const blocked: number[] = [];
+        if (!opts.keepUnprovenProposeLeaves) {
+          for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) {
+            if (!usage[q] && stored[q] === undefined && l.state?.signed[q] === undefined) { merge[q] = CONFLICT; blocked.push(q); }
+          }
+        }
+        const base = Math.max(l.state?.next ?? 0, normalMaxUsed(usage) + 1) + this.margin;
+        const target = this.keepCancelLeaves(base + randomSkip(this.resyncJitterSpan, base), usage);
+        const st = await s.leaves.fastForward(root, k.epoch, target, merge);
+        await this.flagForeign(a.address, k.epoch, usage, st.signed);
+        s.synced.add(root);
+        out.push({ epoch: k.epoch, next: st.next, rebound: Object.keys(stored).map(Number).sort((x, y) => x - y), blockedProposeLeaves: blocked });
+      }
+      const blockedAny = out.some((x) => x.blockedProposeLeaves.length);
+      return { accountId: a.id, keys: out, ...(blockedAny ? { warning: "Proposal key slots that this device may have signed before its records were lost are blocked, so they can never be signed twice. Cancelling stays available. If no proposal slot is left, move funds to a new account while ordinary sends remain." } : {}) };
+    });
+  }
+
   // ---------------------------------------------------------------- R5-1: foreign leaf use
 
-  private async readForeign(address: Address, epoch: number): Promise<{ acked: number[]; flagged: number[] }> {
+  private async readForeign(address: Address, epoch: number): Promise<{ acked: number[]; flagged: number[]; unverified: number[] }> {
     const n = foreignRecordName(address, epoch);
     const raw = await this.storage.get(STORAGE_KEYS.app(n));
-    const empty = { acked: [] as number[], flagged: [] as number[] };
+    const empty = { acked: [] as number[], flagged: [] as number[], unverified: [] as number[] };
     if (!raw) return empty;
     // A record that fails authentication loses its acknowledgements, never its flags: everything unexplained is
     // flagged again by the next check, so tampering or rollback can only make the wallet stricter.
     try {
-      const j = JSON.parse(await openAppData(this.session().dek, n, raw)) as { v?: unknown; acked?: unknown; flagged?: unknown };
+      const j = JSON.parse(await openAppData(this.session().dek, n, raw)) as { v?: unknown; acked?: unknown; flagged?: unknown; unverified?: unknown };
       const ok = (x: unknown): x is number[] => Array.isArray(x) && x.every((q) => Number.isInteger(q) && q >= 0 && q < TOTAL_LEAVES);
-      if (j?.v !== 1 || !ok(j.acked) || !ok(j.flagged)) return empty;
-      return { acked: j.acked, flagged: j.flagged };
+      if (j?.v !== 1 || !ok(j.acked) || !ok(j.flagged) || (j.unverified !== undefined && !ok(j.unverified))) return empty;
+      return { acked: j.acked, flagged: j.flagged, unverified: (j.unverified as number[] | undefined) ?? [] };
     } catch (e) {
       if (e instanceof CoreError && e.code === "LOCKED") throw e;
       return empty;
     }
   }
 
-  private async writeForeign(address: Address, epoch: number, rec: { acked: number[]; flagged: number[] }): Promise<void> {
+  private async writeForeign(address: Address, epoch: number, rec: { acked: number[]; flagged: number[]; unverified: number[] }): Promise<void> {
     const n = foreignRecordName(address, epoch);
     const sort = (x: Iterable<number>) => [...new Set(x)].sort((p, q) => p - q);
-    await this.storage.set(STORAGE_KEYS.app(n), await sealAppData(this.session().dek, n, JSON.stringify({ v: 1, acked: sort(rec.acked), flagged: sort(rec.flagged) })));
+    await this.storage.set(STORAGE_KEYS.app(n), await sealAppData(this.session().dek, n, JSON.stringify({ v: 1, acked: sort(rec.acked), flagged: sort(rec.flagged), unverified: sort(rec.unverified) })));
+  }
+
+  /**
+   * R5 review (LOW-7): records used leaves whose user could not be confirmed (unverified). They pause ordinary sends with
+   * LEAF_UNVERIFIED (softer than FOREIGN_SIGNER) until recheckUnverified sees this wallet's own op on them, or the owner
+   * acknowledges them.
+   */
+  private async markUnverified(address: Address, epoch: number, leaves: number[]): Promise<void> {
+    if (!leaves.length) return;
+    await withLock("foreign:" + address + ":" + epoch, async () => {
+      const rec = await this.readForeign(address, epoch);
+      const acked = new Set(rec.acked);
+      for (const q of leaves) acked.delete(q);
+      await this.writeForeign(address, epoch, { acked: [...acked], flagged: rec.flagged, unverified: [...rec.unverified, ...leaves] });
+    });
+  }
+
+  /** Re-reads the logs for unverified leaves: this wallet's own op clears one, another op makes it foreign. */
+  private async recheckUnverified(a: AccountRecord, key: KeyRecord, deployed: boolean): Promise<void> {
+    const rec = await this.readForeign(a.address, key.epoch);
+    const open = rec.unverified.filter((q) => !rec.acked.includes(q));
+    if (!open.length) return;
+    const l = await this.session().leaves.load(rootKey(key));
+    if (l.status !== "ok") return;
+    const att = await this.attribute(a.address, key.epoch, open, l.state.signed, deployed, undefined, true);
+    if (!att.ours.length && !att.foreign.length) return;
+    await withLock("foreign:" + a.address + ":" + key.epoch, async () => {
+      const cur = await this.readForeign(a.address, key.epoch);
+      const done = new Set([...att.ours, ...att.foreign]);
+      await this.writeForeign(a.address, key.epoch, { acked: cur.acked, flagged: [...cur.flagged, ...att.foreign], unverified: cur.unverified.filter((q) => !done.has(q)) });
+    });
   }
 
   /**
@@ -798,7 +896,7 @@ export class WalletCore {
       const before = flagged.size;
       usage.forEach((u, q) => { if (u && signed[q] === undefined && !acked.has(q)) flagged.add(q); });
       for (const q of extra) { flagged.add(q); acked.delete(q); }
-      if (flagged.size !== before || extra.length) await this.writeForeign(address, epoch, { acked: [...acked], flagged: [...flagged] });
+      if (flagged.size !== before || extra.length) await this.writeForeign(address, epoch, { acked: [...acked], flagged: [...flagged], unverified: rec.unverified });
       return [...flagged].sort((p, q) => p - q);
     });
   }
@@ -806,9 +904,10 @@ export class WalletCore {
   /** R5-1: unexplained on-chain uses of the account's chain-trusted key, flagged and acknowledged. Reads, never signs. */
   async getForeignLeafAlert(id: string): Promise<ForeignLeafAlert> {
     const a = this.acct(id);
-    const { key } = await this.reconcile(a);
+    const { key, cs } = await this.reconcile(a);
+    await this.recheckUnverified(a, key, cs.deployed).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; });
     const rec = await this.readForeign(a.address, key.epoch);
-    return { accountId: a.id, address: a.address, epoch: key.epoch, flagged: rec.flagged.filter((q) => !rec.acked.includes(q)), acknowledged: rec.acked };
+    return { accountId: a.id, address: a.address, epoch: key.epoch, flagged: rec.flagged.filter((q) => !rec.acked.includes(q)), acknowledged: rec.acked, unverified: rec.unverified.filter((q) => !rec.acked.includes(q)) };
   }
 
   /**
@@ -822,9 +921,9 @@ export class WalletCore {
     return withLock("foreign:" + a.address + ":" + key.epoch, async () => {
       const rec = await this.readForeign(a.address, key.epoch);
       const pick = leaves ? new Set(leaves) : null;
-      const clear = rec.flagged.filter((q) => !pick || pick.has(q));
+      const clear = [...new Set([...rec.flagged, ...rec.unverified])].filter((q) => !rec.acked.includes(q) && (!pick || pick.has(q)));
       if (!clear.length) return 0;
-      await this.writeForeign(a.address, key.epoch, { acked: [...rec.acked, ...clear], flagged: rec.flagged.filter((q) => !clear.includes(q)) });
+      await this.writeForeign(a.address, key.epoch, { acked: [...rec.acked, ...clear], flagged: rec.flagged.filter((q) => !clear.includes(q)), unverified: rec.unverified.filter((q) => !clear.includes(q)) });
       return clear.length;
     });
   }
@@ -836,6 +935,11 @@ export class WalletCore {
     if (open.length) {
       fail("FOREIGN_SIGNER", FOREIGN_WARNING(open) + " Ordinary sends are paused so two signers cannot reuse a one-time leaf; nothing was signed. " +
         "If that was another device of yours, stop using it (wipe it), then acknowledge with acknowledgeForeignLeaves. If not, rotate the key now (executeRotation / cancelRotation stay available).");
+    }
+    const unv = rec.unverified.filter((q) => !rec.acked.includes(q));
+    if (unv.length) {
+      fail("LEAF_UNVERIFIED", "Couldn't verify who used key slot " + unv.join(", ") + ". This is not proof of a problem, but it is not confirmed safe either, so ordinary sends are paused and nothing was signed. " +
+        "Check again later or add another RPC (reconcilePendingSends / getForeignLeafAlert re-check it); if you know it was your own send, acknowledge it with acknowledgeForeignLeaves.");
     }
   }
 
@@ -849,13 +953,26 @@ export class WalletCore {
     const qs = Array.from({ length: CANCEL_ONLY_LEAVES }, (_, i) => CANCEL_ONLY_LEAVES_START + i);
     const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
-    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined);
+    const stored = await this.storedBindings(st.root, epoch, address);
+    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined && stored[x] === undefined);
     if (!free.length) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
-    // R5-1 (R4-09): each install walks the cancel-only leaves in its own fixed order (HMAC of its install id), so two
-    // installs holding the same key start on different leaves, and one install never jumps around between retries.
-    const id = hexToBytes(await this.installId());
-    const rank = new Map(free.map((x) => [x, bytesToHex(hmac(sha256, id, utf8(st.root + ":" + x)))] as const));
-    return free.sort((x, y) => (rank.get(x)! < rank.get(y)! ? -1 : 1))[0];
+    return this.orderedPick(free, st.root);
+  }
+
+  /**
+   * R5-1 (R4-09) and R5 review: each install walks free propose and cancel-only leaves in its own fixed order (HMAC of
+   * its install id), so two installs holding the same key start on different leaves. The first choice of every known
+   * peer install (the device a backup came from) is skipped while another leaf is free, because that is the leaf the
+   * peer most likely signed for an op that has not landed.
+   */
+  private async orderedPick(free: number[], root: string): Promise<number> {
+    const order = (id: string) => [...free].sort((x, y) => {
+      const rx = bytesToHex(hmac(sha256, hexToBytes(id), utf8(root + ":" + x))), ry = bytesToHex(hmac(sha256, hexToBytes(id), utf8(root + ":" + y)));
+      return rx < ry ? -1 : 1;
+    });
+    const avoid = new Set((this.session().data.peers ?? []).map((p) => order(p)[0]));
+    const mine = order(await this.installId());
+    return mine.find((x) => !avoid.has(x)) ?? mine[0];
   }
 
   /**
@@ -868,12 +985,12 @@ export class WalletCore {
     const qs = Array.from({ length: PROPOSE_LEAVES }, (_, i) => NORMAL_LEAVES + i);
     const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
-    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined);
+    const stored = await this.storedBindings(st.root, epoch, address);
+    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined && stored[x] === undefined);
     if (!free.length) {
-      fail("KEYS_EXHAUSTED", "all 8 proposal leaves (1008-1015) of this key are used on chain or already signed by this wallet; this key cannot propose a rotation any more. Move funds to a new account while ordinary leaves remain");
+      fail("KEYS_EXHAUSTED", "all 8 proposal slots (1008-1015) of this key are used on chain or already signed by this wallet; this key cannot propose a rotation any more. Move funds to a new account while ordinary leaves remain");
     }
-    const ahead = free.filter((x) => x >= st.next);
-    return ahead.length ? ahead[0] : free[randomBelow(free.length)];
+    return this.orderedPick(free, st.root);
   }
 
   /** Cap for ordinary sends: the lower of this wallet's and the account's gasCostCap. */
@@ -1190,9 +1307,10 @@ export class WalletCore {
     const notes: string[] = [];
     if (foreign.length) notes.push(FOREIGN_WARNING(foreign.map((c) => c.p.leaf)) + " The pending send held on " + (foreign.length === 1 ? "that leaf" : "those leaves") + " can never land and was released.");
     const unk = cleared.filter((c) => c.reason === "unverified");
+    for (const c of unk) await this.markUnverified(account, Number(c.p.epoch), [c.p.leaf]);
     if (unk.length) {
       notes.push("Couldn't verify who used key slot " + unk.map((c) => c.p.leaf).join(", ") + (gaps.size ? " (" + [...gaps].join("; ") + ")" : "")
-        + ". The pending send held there can no longer land and was released. This is not proof of a problem, but it is not confirmed safe either; check the account activity or add another RPC.");
+        + ". The pending send held there can no longer land and was released. This is not proof of a problem, but it is not confirmed safe either, so ordinary sends pause until a later check confirms it or you acknowledge it; check the account activity or add another RPC.");
     }
     return { keep, cleared, ...(notes.length ? { warning: notes.join(" ") } : {}) };
   }
@@ -1208,6 +1326,8 @@ export class WalletCore {
       await this.checkChain();
       const cs = await this.chain.accountState(a.address);
       const r = await this.settlePending(a.address, cs.deployed ? cs.epoch : undefined);
+      // Best effort: re-check unverified leaf uses of the key the chain trusts (skipped when it is not one we hold).
+      await this.reconcile(a).then(({ key }) => this.recheckUnverified(a, key, cs.deployed)).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; });
       return {
         accountId: a.id, address: a.address, held: r.keep.length,
         cleared: r.cleared.map(({ p, reason }) => ({ userOpHash: p.hash, leaf: p.leaf, epoch: Number(p.epoch), reason })),
@@ -1336,12 +1456,12 @@ export class WalletCore {
     });
   }
 
-  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
+  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
       let note: string | undefined;
       if (mode !== "normal") {
-        const re = await this.rebroadcastStored(a, mode, callData);
+        const re = await this.rebroadcastStored(a, mode, callData, allowNewLeaf);
         if (re.result) return re.result;
         note = re.note;
         if (note && mode === "cancel" && !(await this.reconcile(a)).cs.pending) {
@@ -1426,6 +1546,8 @@ export class WalletCore {
     if (added) await this.writePending(a.address, [...held, { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
     const settled = async () => { const l = await this.readPending(a.address); await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
     let submitError: unknown;
+    let unprovenReject = false;
+    let receiptNote: string | undefined;
     const cens: CensorState = { since: null, polls: 0, sincePoll: 0, tried: new Set<number>(), selfTried: false, done: false, notes: [] };
     const fb = this.bundler instanceof FailoverBundler ? this.bundler : null;
     try {
@@ -1438,7 +1560,14 @@ export class WalletCore {
       // could pay twice. A definite rejection is rethrown. A resent op the bundler already holds is fine. A rejected
       // resend keeps a ledger entry it did not create: an earlier submission of the same op may still be held.
       if (!(rebroadcast && alreadyKnown(e))) {
-        if (submitRejected(e)) { if (added) await settled(); if (!rebroadcast) await deletePendingOp(this.storage, rootKey(key), [signed.hash]); throw e; }
+        // R5 review (HIGH-2): a bundler's word that it refused the op is not proof it can never land (it may still hold
+        // and include it). The charge and stored op are dropped only when the chain refuses the op too.
+        if (submitRejected(e) && (rebroadcast || await this.chainRefuses(a, key, signed))) {
+          if (added) await settled();
+          if (!rebroadcast) await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
+          throw e;
+        }
+        if (submitRejected(e)) unprovenReject = true;
         submitError = e;
       }
     }
@@ -1448,10 +1577,27 @@ export class WalletCore {
     while (Date.now() < deadline) {
       const r = await this.bundler.receipt(signed.hash).catch(() => null);
       if (r) {
-        await settled();
-        await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
-        const w = noted();
-        return { ...base, ...(w !== undefined ? { warning: w } : {}), status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+        // R5 review (MED-1): a receipt is a bundler's claim. Only the chain settles the op: its leaf must be used and a
+        // UserOperationEvent with this userOpHash must be in the logs.
+        const c = await this.confirmOnChain(a, key, signed).catch(() => ({ owner: "unread" as const }));
+        if (c.owner === "ours") {
+          await settled();
+          await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
+          const w = noted();
+          return { ...base, ...(w !== undefined ? { warning: w } : {}), status: c.success ? "included" : "reverted", txHash: r.txHash, blockNumber: c.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+        }
+        if (c.owner === "foreign") {
+          await settled();
+          await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
+          await this.flagForeign(a.address, key.epoch, [], {}, [signed.q]);
+          fail("FOREIGN_SIGNER", FOREIGN_WARNING([signed.q]) + " This UserOp can never land; its held funds were released. Ordinary sends are paused until you acknowledge it (acknowledgeForeignLeaves) or rotate the key.");
+        }
+        if (c.owner === "unverified") {
+          await this.markUnverified(a.address, key.epoch, [signed.q]);
+          const w = [noted(), "A bundler reported this UserOp included and its key slot is used on chain, but the chain logs could not confirm it was this UserOp (" + c.why + "). Its funds stay held until a later check (reconcilePendingSends) confirms it; ordinary sends pause until then."].filter(Boolean).join(" ");
+          return { ...base, status: "pending", warning: w } satisfies SendResult;
+        }
+        receiptNote ??= "A bundler reported a receipt for this UserOp that the chain does not confirm (its key slot is still unused); it was ignored.";
       }
       // R5: censorship / stuck-op escalation, always with this same signed op (never a new leaf).
       const esc = await this.censorshipStep(a, key, signed, cens).catch((e) => { cens.notes.push("censorship check failed (" + (e instanceof Error ? e.message : String(e)) + ")"); return null; });
@@ -1463,8 +1609,11 @@ export class WalletCore {
       }
       await sleep(this.receiptPollMs);
     }
-    warning = noted();
-    if (submitError !== undefined) {
+    warning = [noted(), receiptNote].filter(Boolean).join(" ") || undefined;
+    if (unprovenReject) {
+      const why = submitError instanceof Error ? submitError.message : String(submitError);
+      warning = [warning, "The bundler said it refused this UserOp (" + why + "), but the chain could not confirm it can never land, so it is kept as pending and its funds stay held. Do not send it again: retry it unchanged with resendPending, or release it with releasePendingSends only once you are sure it is gone."].filter(Boolean).join(" ");
+    } else if (submitError !== undefined) {
       const why = submitError instanceof Error ? submitError.message : String(submitError);
       warning = [warning, "the bundler did not confirm receiving this UserOp (" + why + "); it was signed and may still land. Check its status (userOpHash " + signed.hash + ") before sending again."].filter(Boolean).join(" ");
     }
@@ -1473,12 +1622,52 @@ export class WalletCore {
 
 
   /**
+   * R5 review (HIGH-2): true only when the chain proves the op can never land: its leaf is still unused and
+   * simulateHandleOps refuses it for a reason that is not about fees. Anything else (no simulator, a fee or gas-price
+   * reason, a read error, a used leaf) is not proof, and the op stays pending.
+   */
+  private async chainRefuses(a: AccountRecord, key: KeyRecord, signed: { op: UserOperationV07; q: number; hash: Hex }): Promise<boolean> {
+    if (!this.chain.simulateHandleOps) return false;
+    try {
+      const [used] = await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]);
+      if (used) return false;
+      const sim = await this.chain.simulateHandleOps(signed.op);
+      return !sim.ok && !/fee|gas ?price|underpriced|base ?fee/i.test(sim.reason);
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      return false;
+    }
+  }
+
+  /** R5 review (MED-1 / MED-6): who used this op's leaf, by the chain alone (leaf nonce plus UserOperationEvent logs). */
+  private async confirmOnChain(a: AccountRecord, key: KeyRecord, signed: { q: number; hash: Hex }): Promise<
+    { owner: "unused" } | { owner: "ours"; success: boolean; blockNumber: bigint } | { owner: "foreign" } | { owner: "unverified"; why: string }> {
+    const [used] = await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]);
+    if (!used) return { owner: "unused" };
+    let landed: LandedUserOp[] | null = null, err: string | undefined;
+    if (!this.chain.landedUserOps) err = "this chain reader cannot read transaction logs";
+    else {
+      try { landed = await this.chain.landedUserOps(a.address); } catch (e) {
+        if (e instanceof CoreError && e.code === "LOCKED") throw e;
+        err = e instanceof LogScanError || e instanceof CoreError ? e.message : "log read failed";
+      }
+    }
+    const att = attributeLeaves({ epoch: key.epoch, usedOnChain: [signed.q], signed: { [signed.q]: signed.hash.slice(2) }, landed, landedError: err, subset: true });
+    if (att.foreign.length) return { owner: "foreign" };
+    if (att.ours.length) {
+      const ev = landed!.find((l) => l.userOpHash.toLowerCase() === signed.hash);
+      return { owner: "ours", success: !!ev?.success, blockNumber: ev?.blockNumber ?? 0n };
+    }
+    return { owner: "unverified", why: att.gaps.join("; ") || "no matching event" };
+  }
+
+  /**
    * R4-01 / C7: before a new rotation op is signed, resend this wallet's stored op of the same kind and call data,
    * byte for byte (no new signature), while its leaf is still unused on chain. A cancel that lost a race to a thief's
    * cancel becomes valid again once the thief re-proposes, so it costs the owner no further leaf. Stored ops whose leaf
    * is used on chain are dropped. Returns result null when nothing was resent; note says why a new op is needed.
    */
-  private async rebroadcastStored(a: AccountRecord, mode: Exclude<SendMode, "normal">, callData: Hex): Promise<{ result: SendResult | null; note?: string }> {
+  private async rebroadcastStored(a: AccountRecord, mode: Exclude<SendMode, "normal">, callData: Hex, allowNewLeaf = false): Promise<{ result: SendResult | null; note?: string }> {
     const { key: active, cs } = await this.reconcile(a);
     let key = active;
     if (mode === "finalize") {
@@ -1512,8 +1701,8 @@ export class WalletCore {
       if (r.result) return { result: { ...r.result, warning: [foreignNote, r.result.warning].filter(Boolean).join(" ") } };
       return { result: null, note: [foreignNote, r.note].filter(Boolean).join(" ") };
     };
-    const l = await this.session().leaves.load(root);
-    if (l.status !== "ok") return withNote({ result: null });
+    // R5 review: sync first, so a stored op whose binding the journal lost is re-bound before it is matched.
+    const l = { state: await this.ensureLeafState(a, key, cs) };
     const pk = { lmsType: WALLET_LMS.type, lmotsType: WALLET_LMOTS.type, I: hexToBytes(key.I.slice(2)), root: hexToBytes(key.root.slice(2)) };
     const matches = (o: (typeof live)[number]) => {
       if (o.mode !== mode || o.epoch !== key.epoch || o.op.callData.toLowerCase() !== callData.toLowerCase()) return false;
@@ -1540,9 +1729,11 @@ export class WalletCore {
     // R5: with several bundlers the lowest quote counts, so one bundler quoting high cannot force a new signature.
     const price = this.bundler.lowestGasPrice ? await this.bundler.lowestGasPrice() : await this.bundler.gasPrice();
     const nowFee = fee(price?.maxFeePerGas, "maxFeePerGas"), nowTip = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
-    if (nowFee > o.op.maxFeePerGas || nowTip > o.op.maxPriorityFeePerGas) {
-      return withNote({ result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed; the earlier one may still land." });
+    const underpriced = nowFee > o.op.maxFeePerGas || nowTip > o.op.maxPriorityFeePerGas;
+    if (underpriced && allowNewLeaf) {
+      return withNote({ result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed as you allowed; the earlier one may still land." });
     }
+    // R5 review (LOW-9): a higher quote alone never costs a new rotation leaf; the stored op is resent unchanged first.
     // The resent op's own ledger entry (if any) is left in place and excluded here, so its charge is counted once.
     const funds = await this.checkPrefund(a.address, o.op.callGasLimit + o.op.verificationGasLimit + o.op.preVerificationGas, o.op.maxFeePerGas, 0n, cs.epoch, o.hash);
     const charge = { prefund: funds.prefund, value: funds.value };
@@ -1556,6 +1747,9 @@ export class WalletCore {
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
         if (!retry) {
+          if (underpriced) {
+            fail("FEE_CHANGED", "the earlier signed " + mode + " on leaf " + o.leaf + " pays " + o.op.maxFeePerGas + " wei maxFeePerGas, below the bundler's current " + nowFee + ", and the bundler did not take it (" + why + "). Nothing new was signed. Retry later, or confirm signing a new one on another one-time key slot (allowNewLeaf); the earlier one may still land.");
+          }
           // R5: a refusal is accepted as genuine only if the chain refuses the op too; otherwise no new leaf is signed.
           const c = await this.censorCheck(a, key, { op: o.op, q: o.leaf, hash: o.hash }, e, mode);
           if (c.result) return withNote({ result: c.result });
@@ -1613,10 +1807,19 @@ export class WalletCore {
     if (!this.selfBundler) return fail("BUNDLER", "no self-bundle account is set");
     if ((await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]))[0]) fail("BUNDLER", "leaf " + signed.q + " is already used on chain; nothing was self-bundled");
     const tx = await this.selfBundler.submit(signed.op);
-    const landed = this.chain.landedUserOps ? await this.chain.landedUserOps(a.address).catch(() => null) : null;
-    const ev = landed?.find((l) => l.userOpHash.toLowerCase() === signed.hash);
-    if (ev) return { status: ev.success ? "included" : "reverted", txHash: tx.txHash, blockNumber: ev.blockNumber };
-    if ((await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]))[0]) return { status: "included", txHash: tx.txHash, blockNumber: tx.blockNumber };
+    // R5 review (MED-6): included only when this wallet's own transaction succeeded and the chain shows this exact
+    // userOpHash on the leaf. Anything else is reported, never assumed.
+    const c = await this.confirmOnChain(a, key, signed);
+    if (c.owner === "ours" && tx.success) return { status: c.success ? "included" : "reverted", txHash: tx.txHash, blockNumber: c.blockNumber };
+    if (c.owner === "ours") return { status: c.success ? "included" : "reverted", blockNumber: c.blockNumber };
+    if (c.owner === "foreign") {
+      await this.flagForeign(a.address, key.epoch, [], {}, [signed.q]);
+      return fail("FOREIGN_SIGNER", "self-bundle transaction " + tx.txHash + " " + (tx.success ? "landed" : "reverted") + ", and " + FOREIGN_WARNING([signed.q]));
+    }
+    if (c.owner === "unverified") {
+      await this.markUnverified(a.address, key.epoch, [signed.q]);
+      return fail("BUNDLER", "self-bundle transaction " + tx.txHash + " " + (tx.success ? "landed" : "reverted") + " and the key slot is used, but the chain logs could not confirm it was this UserOp (" + c.why + "); it is kept pending and ordinary sends pause until it is confirmed");
+    }
     return fail("BUNDLER", "self-bundle transaction " + tx.txHash + " " + (tx.success ? "landed" : "reverted") + " but the UserOp's leaf is still unused");
   }
 
@@ -1748,7 +1951,7 @@ export class WalletCore {
    * (PQAccountV2.1 removed rotateKeyEmergency). Refuses while the newest backup predates the new key, because
    * after the rotation an older backup can no longer control the account (allowStaleBackup overrides).
    */
-  async executeRotation(id: string, opts: { allowStaleBackup?: boolean } = {}): Promise<RotationResult> {
+  async executeRotation(id: string, opts: { allowStaleBackup?: boolean; allowNewLeaf?: boolean } = {}): Promise<RotationResult> {
     const a = this.acct(id);
     if (opts && typeof opts === "object" && "emergency" in opts) fail("INVALID_INPUT", "emergency rotation no longer exists (removed in PQAccountV2.1); every rotation is delayed: propose, wait, finalize");
     const plan = await this.planRotation(id);
@@ -1767,7 +1970,7 @@ export class WalletCore {
     if (plan.phase === "half-pending") return out("half-pending", undefined, 0);
     if (plan.phase === "not-proposed") {
       const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });
-      const sentRaw = await this.sendCall(a, data, "propose");
+      const sentRaw = await this.sendCall(a, data, "propose", undefined, !!opts.allowNewLeaf);
       if (sentRaw.status === "pending") {
         return { ...out("propose-pending", sentRaw), message: "the proposal was submitted but no receipt arrived yet; it is not confirmed on chain. Call executeRotation again later: it resends the same signed proposal while it can still land, instead of using another proposal leaf." };
       }
@@ -1786,7 +1989,7 @@ export class WalletCore {
     // N-01: a finalize is always sent alone, as its own single-op submission; this core never batches UserOps.
     // A cancel by the current key anywhere in the same bundle clears the proposal before the finalize executes,
     // so the finalize reverts and its leaf of the new key is spent.
-    const sent = await this.sendCall(a, data, "finalize");
+    const sent = await this.sendCall(a, data, "finalize", undefined, !!opts.allowNewLeaf);
     if (sent.status === "pending") {
       return { ...out("finalize-pending", sent, plan.executeAfter), message: "the finalize was submitted but no receipt arrived yet; the new key is not confirmed active. Check again later." };
     }
@@ -1836,11 +2039,11 @@ export class WalletCore {
    * unused on chain and not signed by this wallet, even below the counter (D-01). Also cancels half-pending
    * proposals. Keeps this wallet's planned key for a re-proposal.
    */
-  async cancelRotation(id: string): Promise<SendResult> {
+  async cancelRotation(id: string, opts: { allowNewLeaf?: boolean } = {}): Promise<SendResult> {
     const a = this.acct(id);
     const { cs } = await this.reconcile(a);
     if (!cs.pending) fail("INVALID_INPUT", "no rotation is pending on chain");
-    return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "cancel");
+    return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "cancel", undefined, !!opts?.allowNewLeaf);
   }
 
   // ---------------------------------------------------------------- backup
@@ -1857,6 +2060,8 @@ export class WalletCore {
     for (const a of s.data.accounts) for (const k of a.keys) {
       if (k.status === "retired") continue;
       const l = await s.leaves.load(rootKey(k));
+      // R5 review (MED-5): a backup of damaged records would restore without bindings; refuse instead.
+      if (l.status !== "ok") fail("LEAF_STATE", "the one-time-key records of a key are " + l.status + " (" + l.detail + "); run recoverLeafState before exporting a backup");
       const signed: Record<string, string> = {};
       for (const [q, m] of Object.entries(l.state?.signed ?? {})) signed[q] = m;
       leaves[k.root] = { next: l.state?.next ?? 0, signed };
@@ -1877,6 +2082,7 @@ export class WalletCore {
     const data: VaultData = {
       v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves, bv: BACKUP_FORMAT, ...(Object.keys(rotops).length ? { rotops } : {}),
       ...(Object.keys(pendops).length ? { pendops } : {}), ...(Object.keys(pending).length ? { pending } : {}),
+      peers: [await this.installId(), ...(s.data.peers ?? [])].slice(0, 16),
       accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0).map((k) => ({ ...k })) })),
     };
     const pt = encodeVault(data);
@@ -1988,14 +2194,20 @@ export class WalletCore {
         const base = Math.max(snap?.next ?? 0, local.state?.next ?? 0, chainMax + 1) + this.margin;
         let want = base + randomSkip(this.restoreSkipSpan, base);
         if (want > CANCEL_ONLY_LEAVES_START && k.epoch === p.active.epoch && chainUsage && anyMax >= 0) want = this.keepCancelLeaves(want, chainUsage);
-        const ff = await s.leaves.fastForward(root, k.epoch, want, snap?.signed);
+        // R5 review (HIGH-1): every stored op (the backup's and this device's) binds its leaf, so a leaf whose op has not
+        // landed is never treated as free; two different hashes for one leaf make it CONFLICT.
+        const theirRot = rotationOpsFromJson(backup.rotops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
+        const theirPend = pendingOpsFromJson(backup.pendops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
+        const merge: Record<string, string> = { ...(snap?.signed ?? {}) };
+        const bindOp = (q: number, h: string) => { merge[q] = merge[q] === undefined || merge[q] === h ? h : CONFLICT; };
+        for (const o of [...theirRot, ...theirPend]) bindOp(o.leaf, o.hash.slice(2));
+        for (const [q, h] of Object.entries(await this.storedBindings(root, k.epoch, rec.address))) bindOp(Number(q), h);
+        const ff = await s.leaves.fastForward(root, k.epoch, want, merge);
         signedByEpoch.set(k.epoch, ff.signed);
         // R5 integration: the backup's unsettled ordinary ops, only those the merged journal binds.
-        const theirOps = pendingOpsFromJson(backup.pendops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
-        if (theirOps.length) await withLock("account:" + rec.address, () => mergeStoredPendingOps(this.storage, root, theirOps, ff.signed));
+        if (theirPend.length) await withLock("account:" + rec.address, () => mergeStoredPendingOps(this.storage, root, theirPend, ff.signed));
         // R5-2: merge the backup's stored rotation ops (union per leaf, only those the merged journal binds).
-        const theirs = rotationOpsFromJson(backup.rotops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
-        if (theirs.length) await updateRotationOps(this.storage, root, (mine) => mergeRotationOps(mine, theirs, ff.signed));
+        if (theirRot.length) await updateRotationOps(this.storage, root, (mine) => mergeRotationOps(mine, theirRot, ff.signed));
         // R5-1: leaves used on chain that neither this install nor the backup bound were signed elsewhere (for example
         // the old device after this backup was made): flag them, so ordinary sends wait for the owner to confirm.
         const usage = p.usages.get(k.root);
@@ -2018,6 +2230,9 @@ export class WalletCore {
       imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
     }
     if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
+    const own = await this.installId();
+    const peers = [...new Set([...(backup.peers ?? []), ...(s.data.peers ?? [])])].filter((p) => p !== own).slice(0, 16);
+    if (peers.length) s.data.peers = peers;
     await this.persistVault();
     for (const a of backup.accounts) if (!plans.some((p) => p.a === a)) for (const k of a.keys) zeroize(k.seed);
     return {

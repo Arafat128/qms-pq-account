@@ -8,6 +8,8 @@ import {
 } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+// R5 review: proposals walk free propose leaves in a per-install order, like cancels.
+const expectProposeLeaf = (q: number) => { expect(q).toBeGreaterThanOrEqual(NORMAL_LEAVES); expect(q).toBeLessThan(CANCEL_ONLY_LEAVES_START); };
 
 const GWEI = 1_000_000_000n;
 const FLOOR_CAP = 10n ** 15n; // 0.001 QMS, the lowest gasCostCapGwei PQAccountV2 allows
@@ -60,7 +62,7 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     net.maxFee = 80n * GWEI;
     const p = await w.executeRotation(a.id);
     expect(p.phase).toBe("proposed");
-    expect(p.send!.leaf).toBe(NORMAL_LEAVES);
+    expectProposeLeaf(p.send!.leaf);
     net.maxFee = 100n * GWEI;
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
     expect(acct.pending).toBeNull();
@@ -170,12 +172,13 @@ describe("R5 EIP-7623 (active on QMS Testnet 2)", () => {
 describe("R5 B-08: the owner can always propose while a propose leaf is free on chain", () => {
   it("own propose, own cancel, propose again: the cancel takes a cancel-only leaf, the 2nd proposal another propose leaf", async () => {
     const { net, w, a, acct } = await setup(NORMAL_LEAVES);
-    expect((await w.executeRotation(a.id)).send!.leaf).toBe(NORMAL_LEAVES);
+    const p0 = (await w.executeRotation(a.id)).send!.leaf;
+    expectProposeLeaf(p0);
     { const c0 = await w.cancelRotation(a.id); expect(c0.status).toBe("included"); expect(c0.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START); } // R5-1: per-install cancel-only order
     const p = await w.executeRotation(a.id);
     expect(p.phase).toBe("proposed");
-    expect(p.send!.leaf).toBeGreaterThan(NORMAL_LEAVES);
-    expect(p.send!.leaf).toBeLessThan(CANCEL_ONLY_LEAVES_START);
+    expectProposeLeaf(p.send!.leaf);
+    expect(p.send!.leaf).not.toBe(p0);
     expect(acct.pending).not.toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -187,7 +190,8 @@ describe("R5 B-08: the owner can always propose while a propose leaf is free on 
     expect(acct.pending).toBeNull();
     const p = await w.executeRotation(a.id);
     expect(p.phase).toBe("proposed");
-    expect(p.send!.leaf).toBe(NORMAL_LEAVES);
+    expectProposeLeaf(p.send!.leaf);
+    expect(p.send!.leaf).not.toBe(CANCEL_ONLY_LEAVES_START - 1);
     expect(net.reuse).toEqual([]);
   });
 
@@ -205,7 +209,8 @@ describe("R5 B-08: the owner can always propose while a propose leaf is free on 
     expect(await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).toMatchObject({ status: "included", leaf: 500 });
     expect(await nextOf(w2, root)).toBe(501);
     const p = await w2.executeRotation(a.id);
-    expect(p.send!.leaf).toBe(NORMAL_LEAVES + 1);
+    expectProposeLeaf(p.send!.leaf);
+    expect(p.send!.leaf).not.toBe(NORMAL_LEAVES);
     expect(await nextOf(w2, root)).toBe(501);
   });
 
@@ -214,23 +219,26 @@ describe("R5 B-08: the owner can always propose while a propose leaf is free on 
     await (w as any).s.leaves.fastForward(root, 0, 0, { [NORMAL_LEAVES]: "ab".repeat(32) });
     expect(await nextOf(w, root)).toBe(5);
     const p = await w.executeRotation(a.id);
-    expect(p.send!.leaf).toBe(NORMAL_LEAVES + 1);
+    expectProposeLeaf(p.send!.leaf);
+    expect(p.send!.leaf).not.toBe(NORMAL_LEAVES);
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 5 });
     const p2 = await w.executeRotation(a.id);
-    expect(p2.send!.leaf).toBe(NORMAL_LEAVES + 2);
+    expectProposeLeaf(p2.send!.leaf);
+    expect([NORMAL_LEAVES, p.send!.leaf]).not.toContain(p2.send!.leaf);
     expect(await nextOf(w, root)).toBe(6);
     expect(net.reuse).toEqual([]);
   });
 
   it("a relaunch keeps propose-leaf bindings above the counter (the stored state stays valid)", async () => {
     const { net, storage, w, a, root } = await setup(5);
-    expect((await w.executeRotation(a.id)).send!.leaf).toBe(NORMAL_LEAVES);
+    const q = (await w.executeRotation(a.id)).send!.leaf;
+    expectProposeLeaf(q);
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     const l = await (w2 as any).s.leaves.load(root);
     expect(l.status).toBe("ok");
     expect(l.state.next).toBe(5);
-    expect(l.state.signed[NORMAL_LEAVES]).toMatch(/^[0-9a-f]{64}$/);
+    expect(l.state.signed[q]).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("warns from leaf 900 and says ROTATE NOW from leaf 960", async () => {

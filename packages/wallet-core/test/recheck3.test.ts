@@ -120,7 +120,8 @@ describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves"
       if (op.callData === cancelData() && reject) throw new Error("bundler rejected the UserOp: AA24 signature error");
       return realSend(op);
     };
-    for (let i = 0; i < 2; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
+    // R5 review: without a chain simulator a refusal is not proof, so each new cancel stays pending (charge held).
+    for (let i = 0; i < 2; i++) await code(w2.cancelRotation(a.id));
     // call 1 signs one leaf; call 2 resends it (refused again, retried while the rotation is pending), then signs one
     // more leaf: 2 bound leaves.
     const distinct = [...new Set(signedLeaves)];
@@ -457,6 +458,7 @@ describe("D-05: a submit failure after signing says the op may still land", () =
     const { BundlerRejection } = await import("../src/errors.ts");
     const { net, w, a } = await setup();
     net.send = async () => { throw new BundlerRejection("eth_sendUserOperation: AA21 didn't pay prefund", -32500); };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA21 didn't pay prefund" });
     const before = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);

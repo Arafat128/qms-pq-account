@@ -104,6 +104,11 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     expect((await w2.getLeafStatus(a.id)).state).toBe("missing");
+    // R5 review: lost records fail closed; recovery rebinds stored ops (the dropped send) and re-syncs from the chain.
+    expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("LEAF_STATE");
+    const rec1 = await w2.recoverLeafState(a.id);
+    expect(rec1.keys[0].rebound).toEqual([pending.leaf]);
+    expect(rec1.keys[0].blockedProposeLeaves).toEqual([1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015]);
     expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
     expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(3);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
@@ -115,6 +120,8 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     const w3 = newWallet(storage, net);
     await w3.unlock(PASS);
     expect((await w3.getLeafStatus(a.id)).state).toBe("unclear");
+    expect(await code(w3.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("LEAF_STATE");
+    await w3.recoverLeafState(a.id, { keepUnprovenProposeLeaves: true });
     const r3 = await w3.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(r3.leaf).toBe(20 + 16);
     expect(net.reuse).toEqual([]);
