@@ -20,9 +20,8 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      signed by the new key itself (nonce epoch = current + 1, callData = finalizeKeyRotation(root)). That UserOp
 ///      is returned with validAfter = executeAfter, so the EntryPoint refuses it before the delay ends, and the
 ///      finalize call re-checks the time. Until then the current key keeps full control and can cancel.
-///      Leaves NORMAL_LEAVES..1023 are reserved for key management (propose, cancel, emergency rotation), so the
-///      current key can always replace itself. Emergency rotation is immediate but only once EMERGENCY_MIN_LEAVES_USED
-///      leaves of the current key have been consumed on chain.
+///      Leaves NORMAL_LEAVES..1023 are reserved for key management (propose, cancel), so the current key can always
+///      replace itself. There is no immediate rotation: every key change waits securityDelay and can be cancelled.
 ///
 ///      Loosening changes (raise the daily limit, raise the gas cost cap, add to the allowlist, shorten the delay)
 ///      take effect securityDelay after they are proposed. Tightening changes take effect at once and drop any
@@ -31,7 +30,6 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver {
     uint256 public constant LEAVES = 1024;
     uint256 public constant NORMAL_LEAVES = 1008;
-    uint256 public constant EMERGENCY_MIN_LEAVES_USED = 896;
     uint32 public constant DEFAULT_SECURITY_DELAY = 48 hours;
     uint32 public constant MIN_SECURITY_DELAY = 1 hours;
     uint32 public constant MAX_SECURITY_DELAY = 30 days;
@@ -77,7 +75,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     event AccountInitialized(IEntryPoint indexed entryPoint, bytes16 I, bytes32 root, uint128 dailyLimit);
     event KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, bytes32 root, uint48 executeAfter);
     event KeyRotationCancelled(uint64 indexed newEpoch, bytes16 I, bytes32 root);
-    event KeyRotated(uint64 indexed epoch, bytes16 I, bytes32 root, bool emergency);
+    event KeyRotated(uint64 indexed epoch, bytes16 I, bytes32 root);
     event DailyLimitChanged(uint128 oldLimit, uint128 newLimit);
     event DailyLimitIncreaseProposed(uint128 newLimit, uint48 executeAfter);
     event DailyLimitIncreaseCancelled(uint128 newLimit);
@@ -101,7 +99,6 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     error NoPendingRotation();
     error RotationNotReady(uint48 executeAfter);
     error RootMismatch();
-    error EmergencyRotationLocked(uint256 leavesUsed);
     error DailyLimitExceeded(uint256 limit, uint256 wouldSpend);
     error InvalidDelay(uint32 delay);
     error InvalidGasCostCap(uint48 capGwei);
@@ -127,7 +124,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         _securityDelay = DEFAULT_SECURITY_DELAY;
         _dailyLimit = dailyLimit_;
         emit AccountInitialized(entryPoint_, I, root, dailyLimit_);
-        emit KeyRotated(0, I, root, false);
+        emit KeyRotated(0, I, root);
     }
 
     receive() external payable {}
@@ -199,16 +196,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         delete _pendingRoot;
         delete _pendingKeyAfter;
         // The finalize UserOp itself consumed one leaf of the new key.
-        _activateKey(I, root, 1, false);
-    }
-
-    /// @notice Immediate rotation, allowed only when the current key is nearly exhausted on chain.
-    function rotateKeyEmergency(bytes16 I, bytes32 root) external onlySelfOrEntryPoint {
-        uint256 used = leavesUsed;
-        if (used < EMERGENCY_MIN_LEAVES_USED) revert EmergencyRotationLocked(used);
-        _checkNewKey(I, root);
-        if (_pendingKeyAfter != 0) _clearPendingKey();
-        _activateKey(I, root, 0, true);
+        _activateKey(I, root, 1);
     }
 
     function pendingKeyRotation() external view returns (bytes16 I, bytes32 root, uint48 executeAfter) {
@@ -434,8 +422,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     }
 
     function _isKeyManagement(bytes4 selector) internal pure returns (bool) {
-        return selector == this.proposeKeyRotation.selector || selector == this.cancelKeyRotation.selector
-            || selector == this.rotateKeyEmergency.selector;
+        return selector == this.proposeKeyRotation.selector || selector == this.cancelKeyRotation.selector;
     }
 
     /// @dev Bounds what one UserOp can pay in gas, so a stolen key plus a hostile bundler cannot drain the account
@@ -486,14 +473,14 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         if (root == lmsRoot || retiredRoot[root]) revert KeyRetired(root);
     }
 
-    function _activateKey(bytes16 I, bytes32 root, uint16 used, bool emergency) internal {
+    function _activateKey(bytes16 I, bytes32 root, uint16 used) internal {
         retiredRoot[lmsRoot] = true;
         uint64 epoch = keyEpoch + 1;
         keyEpoch = epoch;
         lmsI = I;
         lmsRoot = root;
         leavesUsed = used;
-        emit KeyRotated(epoch, I, root, emergency);
+        emit KeyRotated(epoch, I, root);
     }
 
     function _clearPendingKey() internal {

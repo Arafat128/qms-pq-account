@@ -72,19 +72,18 @@ contract PQAccountV2Test is V2TestBase {
         vm.expectRevert(PQAccountV2.NotEntryPoint.selector);
         account.validateUserOp(op, bytes32(0), 0);
 
-        bytes[] memory calls = new bytes[](12);
+        bytes[] memory calls = new bytes[](11);
         calls[0] = abi.encodeCall(PQAccountV2.proposeKeyRotation, (B_I, B_ROOT));
         calls[1] = abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
-        calls[2] = abi.encodeCall(PQAccountV2.rotateKeyEmergency, (B_I, B_ROOT));
-        calls[3] = abi.encodeCall(PQAccountV2.setDailyLimit, (0));
-        calls[4] = abi.encodeCall(PQAccountV2.cancelDailyLimitIncrease, ());
-        calls[5] = abi.encodeCall(PQAccountV2.setGasCostCap, (2_000_000));
-        calls[6] = abi.encodeCall(PQAccountV2.cancelGasCostCapIncrease, ());
-        calls[7] = abi.encodeCall(PQAccountV2.setSecurityDelay, (3 days));
-        calls[8] = abi.encodeCall(PQAccountV2.cancelSecurityDelayDecrease, ());
-        calls[9] = abi.encodeCall(PQAccountV2.setAllowlisted, (recipient, true));
-        calls[10] = abi.encodeCall(PQAccountV2.addDeposit, (1));
-        calls[11] = abi.encodeCall(PQAccountV2.withdrawDepositTo, (payable(recipient), 1));
+        calls[2] = abi.encodeCall(PQAccountV2.setDailyLimit, (0));
+        calls[3] = abi.encodeCall(PQAccountV2.cancelDailyLimitIncrease, ());
+        calls[4] = abi.encodeCall(PQAccountV2.setGasCostCap, (2_000_000));
+        calls[5] = abi.encodeCall(PQAccountV2.cancelGasCostCapIncrease, ());
+        calls[6] = abi.encodeCall(PQAccountV2.setSecurityDelay, (3 days));
+        calls[7] = abi.encodeCall(PQAccountV2.cancelSecurityDelayDecrease, ());
+        calls[8] = abi.encodeCall(PQAccountV2.setAllowlisted, (recipient, true));
+        calls[9] = abi.encodeCall(PQAccountV2.addDeposit, (1));
+        calls[10] = abi.encodeCall(PQAccountV2.withdrawDepositTo, (payable(recipient), 1));
         for (uint256 i = 0; i < calls.length; i++) {
             vm.prank(other);
             (bool ok, bytes memory ret) = address(account).call(calls[i]);
@@ -371,7 +370,7 @@ contract PQAccountV2Test is V2TestBase {
 
         vm.warp(executeAfter);
         vm.expectEmit(address(account));
-        emit PQAccountV2.KeyRotated(1, B_I, B_ROOT, false);
+        emit PQAccountV2.KeyRotated(1, B_I, B_ROOT);
         submit(fin);
         assertEq(account.keyEpoch(), 1);
         assertEq(account.lmsRoot(), B_ROOT);
@@ -469,43 +468,49 @@ contract PQAccountV2Test is V2TestBase {
     }
 
     function test_retiredKeyCannotReturn() public {
-        setLeavesUsed(account, 900);
         asEP();
-        account.rotateKeyEmergency(B_I, B_ROOT);
+        account.proposeKeyRotation(B_I, B_ROOT);
+        vm.warp(block.timestamp + 48 hours);
+        asEP();
+        account.finalizeKeyRotation(B_ROOT);
         asEP();
         vm.expectRevert(abi.encodeWithSelector(PQAccountV2.KeyRetired.selector, TEST_ROOT));
         account.proposeKeyRotation(TEST_I, TEST_ROOT);
-        setLeavesUsed(account, 1000);
         asEP();
-        vm.expectRevert(abi.encodeWithSelector(PQAccountV2.KeyRetired.selector, TEST_ROOT));
-        account.rotateKeyEmergency(TEST_I, TEST_ROOT);
+        vm.expectRevert(abi.encodeWithSelector(PQAccountV2.KeyRetired.selector, B_ROOT));
+        account.proposeKeyRotation(B_I, B_ROOT);
     }
 
-    function test_emergencyRotationLockedUntilNearlyExhausted() public {
+    function test_noImmediateRotationEvenWhenExhausted() public {
+        setLeavesUsed(account, 1023);
+        vm.prank(address(ep));
+        (bool ok,) = address(account).call(abi.encodeWithSignature("rotateKeyEmergency(bytes16,bytes32)", B_I, B_ROOT));
+        assertFalse(ok);
         asEP();
-        vm.expectRevert(abi.encodeWithSelector(PQAccountV2.EmergencyRotationLocked.selector, 0));
-        account.rotateKeyEmergency(B_I, B_ROOT);
-        setLeavesUsed(account, 895);
+        account.proposeKeyRotation(B_I, B_ROOT);
+        vm.warp(block.timestamp + 48 hours - 1);
         asEP();
-        vm.expectRevert(abi.encodeWithSelector(PQAccountV2.EmergencyRotationLocked.selector, 895));
-        account.rotateKeyEmergency(B_I, B_ROOT);
+        vm.expectRevert(abi.encodeWithSelector(PQAccountV2.RotationNotReady.selector, uint48(T0 + 48 hours)));
+        account.finalizeKeyRotation(B_ROOT);
+        assertEq(account.lmsRoot(), TEST_ROOT);
     }
 
-    function test_emergencyRotationViaReservedLeaf() public {
+    function test_nearlyExhaustedKeyRotatesViaReservedLeaves() public {
         asEP();
-        account.proposeKeyRotation(C_I, C_ROOT); // a pending rotation is dropped by the emergency path
-        setLeavesUsed(account, 895); // this UserOp's own leaf makes it 896
+        account.proposeKeyRotation(C_I, C_ROOT);
+        setLeavesUsed(account, 1007);
         vm.expectEmit(address(account));
         emit PQAccountV2.KeyRotationCancelled(1, C_I, C_ROOT);
+        submit(signedOp(1020, abi.encodeCall(PQAccountV2.cancelKeyRotation, ())));
+        submit(signedOp(1021, abi.encodeCall(PQAccountV2.proposeKeyRotation, (B_I, B_ROOT))));
+        vm.warp(block.timestamp + 48 hours);
         vm.expectEmit(address(account));
-        emit PQAccountV2.KeyRotated(1, B_I, B_ROOT, true);
-        submit(signedOp(1020, abi.encodeCall(PQAccountV2.rotateKeyEmergency, (B_I, B_ROOT))));
+        emit PQAccountV2.KeyRotated(1, B_I, B_ROOT);
+        submit(signedOpDir(KEY_B, 1, 0, abi.encodeCall(PQAccountV2.finalizeKeyRotation, (B_ROOT))));
         assertEq(account.keyEpoch(), 1);
         assertEq(account.lmsRoot(), B_ROOT);
-        assertEq(account.leavesUsed(), 0);
-        (,, uint48 executeAfter) = account.pendingKeyRotation();
-        assertEq(executeAfter, 0);
-        submit(signedOpDir(KEY_B, 1, 0, transferCall(recipient, 1)));
+        assertEq(account.leavesUsed(), 1);
+        submit(signedOpDir(KEY_B, 1, 1, transferCall(recipient, 1)));
         assertEq(recipient.balance, 1);
     }
 

@@ -192,23 +192,18 @@ contract V2Handler is Test {
         }
     }
 
-    function emergency(uint256 ks, bool bump) external {
+    /// @dev QMS-01: there is no immediate rotation, however many leaves are used. Optionally jumps the counter close to
+    ///      exhaustion first (the model follows), then tries the removed selector.
+    function immediateRotation(uint256 ks, uint16 used) external {
         uint8 k = uint8(ks % 3);
-        if (bump && mUsed < 896) {
-            uint256 v = uint256(vm.load(address(account), bytes32(0)));
-            v = (v & ~(uint256(0xffff) << 192)) | (uint256(896) << 192);
-            vm.store(address(account), bytes32(0), bytes32(v));
-            mUsed = 896;
-        }
-        bool expectOk = mUsed >= 896 && !mRetired[k] && k != mActive;
-        try account.rotateKeyEmergency(keyI[k], keyRoot[k]) {
-            if (!expectOk) violate("emergency rotation accepted when locked");
-            mRetired[mActive] = true;
-            (mActive, mEpoch, mUsed, mPending, mPendingAfter) = (k, mEpoch + 1, 0, 0, 0);
-            successfulRotations++;
-        } catch {
-            if (expectOk) violate("emergency rotation rejected when allowed");
-        }
+        if (mUsed < 1023) used = uint16(bound(used, mUsed, 1023));
+        else used = mUsed;
+        uint256 v = uint256(vm.load(address(account), bytes32(0)));
+        v = (v & ~(uint256(0xffff) << 192)) | (uint256(used) << 192);
+        vm.store(address(account), bytes32(0), bytes32(v));
+        mUsed = used;
+        (bool ok,) = address(account).call(abi.encodeWithSignature("rotateKeyEmergency(bytes16,bytes32)", keyI[k], keyRoot[k]));
+        if (ok) violate("immediate rotation accepted");
     }
 
     /// @dev Signature from key k at a normal or reserved leaf over hash hi, presented with hash hUsed, at an epoch
@@ -282,7 +277,7 @@ contract PQAccountV2InvariantTest is V2TestBase {
         selectors[5] = V2Handler.propose.selector;
         selectors[6] = V2Handler.cancel.selector;
         selectors[7] = V2Handler.finalize.selector;
-        selectors[8] = V2Handler.emergency.selector;
+        selectors[8] = V2Handler.immediateRotation.selector;
         selectors[9] = V2Handler.validateOp.selector;
         selectors[10] = V2Handler.validateOp.selector;
         selectors[11] = V2Handler.validateOp.selector;
