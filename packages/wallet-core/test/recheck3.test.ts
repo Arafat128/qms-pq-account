@@ -353,3 +353,31 @@ describe("A-06: the bundler fee floor is re-checked right before the leaf is res
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
   });
 });
+
+describe("D-04: large calldata and the EIP-7623 floor", () => {
+  const op = (dataBytes: number, fill = "ab"): UserOperationV07 => ({
+    sender: "0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a", nonce: nonceForLeaf(0n, 1),
+    callData: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [RECIPIENT, 0n, ("0x" + fill.repeat(dataBytes)) as Hex] }),
+    callGasLimit: 50_000n + BigInt(dataBytes) * 20n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n,
+    maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, signature: "0x" + "5a".repeat(2508) as Hex,
+  });
+
+  it("leaves ordinary and 16 KB sends unchanged and refuses large-calldata ops whose EIP-7623 floor exceeds Alto's bundle gas limit", () => {
+    const flat = (n: number) => ({ ...op(n), callGasLimit: 50_000n });
+    expect(bundlerTxGasBound(op(0), BUNDLER_EXECUTOR_GAS_MULTIPLIER) < MAX_GAS_PER_OP).toBe(true);
+    expect(bundlerTxGasBound(op(16_000), BUNDLER_EXECUTOR_GAS_MULTIPLIER) < MAX_GAS_PER_OP).toBe(true);
+    expect(bundlerTxGasBound(flat(80_000), BUNDLER_EXECUTOR_GAS_MULTIPLIER) > MAX_GAS_PER_OP).toBe(true);
+    // A large callGasLimit (a callee that copies or hashes the data) lifts Alto's limit above the floor: allowed.
+    expect(bundlerTxGasBound(op(40_000), BUNDLER_EXECUTOR_GAS_MULTIPLIER) < MAX_GAS_PER_OP).toBe(true);
+  });
+
+  it("refuses a large-calldata send with GAS_LIMIT before signing", async () => {
+    const { net, w, a } = await setup();
+    net.estimate = async (o: UserOperationV07) => ({ callGasLimit: 50_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n + BigInt((o.callData.length - 2) / 2) * 16n });
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex }))).toBe("GAS_LIMIT");
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(4_000)) as Hex })).status).toBe("included");
+  });
+});
