@@ -22,8 +22,6 @@ export const MIN_SAFETY_MARGIN = 8;
 export const RESTORE_SKIP_SPAN = 128;
 /** Random extra skip in [0, RESYNC_JITTER_SPAN) whenever the chain shows leaves this device did not sign. */
 export const RESYNC_JITTER_SPAN = 32;
-/** A-03: how long a send that returned "pending" is still counted against the account's funds (30 minutes). */
-export const PENDING_CHARGE_TTL_MS = 30 * 60_000;
 /** Leaves at and above the reserved one that must be unused on chain before a signature is produced. */
 export const GUARD_WINDOW = 32;
 export const SIGN_GRIND = 256;
