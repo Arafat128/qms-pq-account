@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+# Binary files: never convert line endings.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.bundle binary
+*.bin binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.wasm binary
