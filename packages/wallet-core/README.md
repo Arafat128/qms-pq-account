@@ -98,6 +98,8 @@ every used leaf.
 If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
 it cannot be finalized, and cancel + propose again recovers. `getPendingRotation(id)` reads the on-chain pending
 rotation without writing, and flags a proposal to a key this wallet does not hold (`foreign-pending`, `foreign-half-pending`).
+`getLeafUsage(id)` compares the leaves used on chain with the leaves this wallet bound and returns `foreign`: leaves
+someone else signed. A resync moving the counter past them does not make them this wallet's own.
 `executeRotation` refuses while the newest backup predates the new key (an older backup cannot control the account
 afterwards). There is no emergency rotation: PQAccountV2.1 removed `rotateKeyEmergency` (QMS-01), so every key
 change waits the security delay; passing the old `{ emergency }` option fails with `INVALID_INPUT`. Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)

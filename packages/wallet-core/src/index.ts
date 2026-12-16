@@ -1,5 +1,5 @@
 export { WalletCore } from "./wallet.ts";
-export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus } from "./wallet.ts";
+export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport } from "./wallet.ts";
 export { MemoryStorage, chromeStorageAdapter, STORAGE_KEYS } from "./storage.ts";
 export type { StorageAdapter, ChromeStorageArea } from "./storage.ts";
 export { CoreError, WalletError } from "./errors.ts";

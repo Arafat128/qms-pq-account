@@ -115,3 +115,32 @@ describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves"
     expect(net.reuse).toEqual([]);
   });
 });
+
+describe("B-02: leaves a thief used stay foreign after a resync", () => {
+  it("getLeafUsage reports thief leaves as foreign even after the counter jumped past them; the owner's leaves are not", async () => {
+    const { net, storage, a, key, backup } = await setup();
+    const exec = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [RECIPIENT, 1n, "0x"] });
+    await thief(net, key, a, 5, exec, { verificationGasLimit: 400_000n });
+    await thief(net, key, a, 6, exec, { verificationGasLimit: 400_000n });
+    const w2 = newWallet(storage, net);
+    await w2.unlock(PASS);
+    const mine = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(mine.status).toBe("included");
+    const u = await w2.getLeafUsage(a.id);
+    expect(u.localNext > 6).toBe(true);
+    expect(u.foreign).toEqual([5, 6]);
+    expect(u.signedHere).toEqual([0, mine.leaf]);
+    expect(u.usedOnChain).toEqual([0, 5, 6, mine.leaf]);
+    // A device restored from a backup made after leaf 0 knows leaf 0 is its own, but not the later send from the other device.
+    const w3 = newWallet(new MemoryStorage(), net);
+    await w3.importBackup(backup, PASS2);
+    expect((await w3.getLeafUsage(w3.listAccounts()[0].id)).foreign).toEqual([5, 6, mine.leaf]);
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("fails KEY_MISMATCH instead of guessing when the chain trusts a key this wallet does not hold", async () => {
+    const { net, w, a, acct } = await setup();
+    acct.root = FOREIGN.root; acct.I = FOREIGN.I; acct.epoch = 1n;
+    expect(await code(w.getLeafUsage(a.id))).toBe("KEY_MISMATCH");
+  });
+});

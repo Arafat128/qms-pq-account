@@ -78,6 +78,24 @@ export interface LeafStatus {
   state: "ok" | "missing" | "unclear";
 }
 
+/**
+ * B-02: signed-set accounting of one key's leaves, read-only. foreign lists leaves used on chain that this wallet never
+ * bound to a message, i.e. signed by someone else holding the key (or by another device restored from the same
+ * backup). A resync moving localNext past them does not make them ours: alert on foreign, not on counter progress.
+ */
+export interface LeafUsageReport {
+  accountId: string; address: Address; deployed: boolean;
+  /** Epoch of the key the chain trusts (the initial key while undeployed). */
+  epoch: number;
+  /** This wallet's leaf counter for that key (every leaf below it is consumed locally). */
+  localNext: number;
+  usedOnChain: number[];
+  /** Leaves this wallet bound to a message (signed, or reserved for signing). */
+  signedHere: number[];
+  /** usedOnChain minus signedHere. */
+  foreign: number[];
+}
+
 export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
 
 export interface SendResult {
@@ -426,6 +444,25 @@ export class WalletCore {
       used, total: TOTAL_LEAVES, warn: used >= WARN_AT, remaining: Math.max(0, NORMAL_LEAVES - used), normalLimit: NORMAL_LEAVES, reservedLeaves: RESERVED_LEAVES,
       mustRotate: used >= NORMAL_LEAVES, epoch: k.epoch, pendingRotation: a.keys.some((x) => x.status === "pending"),
       backupStale: this.backupStale(), state: l.status,
+    };
+  }
+
+  /** B-02: which on-chain leaves of the chain-trusted key this wallet did not sign. Never writes, never signs. */
+  async getLeafUsage(id: string): Promise<LeafUsageReport> {
+    const s = this.session();
+    const a = this.acct(id);
+    await this.checkChain();
+    const cs = await this.chain.accountState(a.address);
+    const k = !cs.deployed ? a.keys.find((x) => x.epoch === 0)
+      : a.keys.find((x) => eqHex(x.root, cs.root) && eqHex(x.I, cs.I) && BigInt(x.epoch) === cs.epoch);
+    if (!k) return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; every leaf it uses is foreign");
+    const usage = await this.scanUsage(a.address, k.epoch);
+    const l = await s.leaves.load(rootKey(k));
+    const bound = new Set(Object.keys(l.state?.signed ?? {}).map(Number));
+    const usedOnChain = usage.flatMap((u, q) => (u ? [q] : []));
+    return {
+      accountId: a.id, address: a.address, deployed: cs.deployed, epoch: k.epoch, localNext: l.state?.next ?? 0,
+      usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: usedOnChain.filter((q) => !bound.has(q)),
     };
   }
 
