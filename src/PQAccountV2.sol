@@ -54,6 +54,11 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     /// @notice Floor of the cap for propose, cancel and finalize, whatever the normal cap: 0.05 QMS per UserOp.
     uint48 public constant ROTATION_GAS_COST_CAP_GWEI = 50_000_000;
     string public constant VERSION = "2.3";
+    /// @notice Per-field gas ceilings for propose, cancel and finalize UserOps. The wallet sends fixed limits
+    ///         (cancel 320k/60k/60k, propose 400k/100k/70k; verification, call, preVerification), so these leave margin.
+    uint256 public constant ROTATION_MAX_VERIFICATION_GAS = 600_000;
+    uint256 public constant ROTATION_MAX_CALL_GAS = 200_000;
+    uint256 public constant ROTATION_MAX_PRE_VERIFICATION_GAS = 150_000;
     uint256 public constant SPEND_PERIOD = 1 days;
 
     IEntryPoint private immutable _entryPoint;
@@ -68,6 +73,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     // slots 2-3
     bytes16 internal _pendingI;
     uint48 internal _pendingKeyAfter;
+    // set in validation by the first finalize of the pending proposal; cleared with the proposal
+    bool internal _finalizeTried;
     bytes32 internal _pendingRoot;
     // slot 4
     uint128 internal _dailyLimit;
@@ -214,6 +221,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         delete _pendingI;
         delete _pendingRoot;
         delete _pendingKeyAfter;
+        _finalizeTried = false;
         // The finalize UserOp itself consumed one leaf of the new key.
         _activateKey(I, root, 1);
     }
@@ -443,6 +451,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
             bytes32 root = bytes32(callData[36:68]);
             _pendingI = I;
             _pendingRoot = root;
+            _finalizeTried = false;
             emit KeyRotationRecorded(keyEpoch + 1, I, root);
         } else if (isCancel) {
             _clearPendingKey();
@@ -451,9 +460,12 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     }
 
     /// @dev The only thing a pending key can sign is its own activation, valid from executeAfter on.
-    function _validatePendingKey(PackedUserOperation calldata userOp, bytes32 userOpHash) internal view returns (uint256) {
+    function _validatePendingKey(PackedUserOperation calldata userOp, bytes32 userOpHash) internal returns (uint256) {
         uint48 executeAfter = _pendingKeyAfter;
         if (executeAfter == 0) return SIG_VALIDATION_FAILED;
+        // One included finalize per proposal: the pending key has 1024 leaves, so without this a bundle of many
+        // finalizes ahead of a cancel would make each of them revert in execution yet still be paid by the account.
+        if (_finalizeTried) return SIG_VALIDATION_FAILED;
         bytes32 root = _pendingRoot;
         bytes calldata callData = userOp.callData;
         if (
@@ -463,6 +475,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp, true);
         if (!gasOk) return SIG_VALIDATION_FAILED;
         if (!LMSVerifier.verify(_pendingI, root, userOpHash, userOp.signature)) return SIG_VALIDATION_FAILED;
+        _finalizeTried = true;
         return _packValidationData(false, 0, gasAfter > executeAfter ? gasAfter : executeAfter);
     }
 
@@ -478,8 +491,16 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     function _checkGasCost(PackedUserOperation calldata userOp, bool rotationOp) internal view returns (bool ok, uint48 validAfter) {
         uint256 maxFee = uint128(uint256(userOp.gasFees));
         if (maxFee == 0) return (false, 0);
-        if (userOp.paymasterAndData.length != 0) return (true, 0);
         uint256 limits = uint256(userOp.accountGasLimits);
+        // Rotation ops: hard per-field ceilings, also with a paymaster, so a rotation op cannot declare far more gas
+        // than it uses (for example an inflated preVerificationGas, which is charged in full) and push its paid cost
+        // up to the 0.05 QMS rotation cap.
+        if (
+            rotationOp
+                && ((limits >> 128) > ROTATION_MAX_VERIFICATION_GAS || uint128(limits) > ROTATION_MAX_CALL_GAS
+                    || userOp.preVerificationGas > ROTATION_MAX_PRE_VERIFICATION_GAS)
+        ) return (false, 0);
+        if (userOp.paymasterAndData.length != 0) return (true, 0);
         uint256 pvg = userOp.preVerificationGas;
         if (pvg > type(uint128).max) return (false, 0);
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
@@ -536,6 +557,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         delete _pendingI;
         delete _pendingRoot;
         delete _pendingKeyAfter;
+        _finalizeTried = false;
     }
 
     function _settleLimit() internal {
