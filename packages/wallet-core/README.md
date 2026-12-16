@@ -204,10 +204,14 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   deployment verification gas) is refused with `INVALID_INPUT`: deploy the account first.
 - **Unmined-signature gap.** Every recovery (backup restore or merge, `recoverLeafState`, rollback detection) moves the
   ordinary counter to at least `RECOVERY_LEAF_GAP` (32) past the highest ordinary leaf with evidence of use (chain,
-  stored ops, backup bindings), and blocks every propose or cancel-only slot that no surviving record binds. The
-  results report how many leaves were skipped (`skippedLeaves`) and which slots were blocked. Cost: a restore can leave
-  a key unable to propose or, once ordinary leaves are gone, to cancel from that device; funds can still be moved with
-  ordinary sends. More than 32 unmined ordinary ops signed after the last backup would not be covered.
+  stored ops, backup bindings), and blocks every propose slot (1008-1015) that no surviving record binds, because a
+  forged proposal is the dangerous reuse. Cancel-only slots (1016-1023) stay usable: PQAccountV2.2 and V2.3 accept
+  nothing but `cancelKeyRotation` on them, so a reuse there can at worst cancel a pending rotation, and the owner must
+  always be able to cancel a thief's proposal. Cancels prefer unbound slots in the per-install order, avoid peers'
+  first choices, and never reuse a slot bound by a stored op. The results report how many leaves were skipped
+  (`skippedLeaves`) and which propose slots were blocked (`blockedCancelLeaves` is always empty). Cost: a restore can
+  leave a key unable to propose from that device; funds can still be moved with ordinary sends. More than 32 unmined
+  ordinary ops signed after the last backup would not be covered.
 - **RPC cross-check.** With `rpcFallbackUrls`, the scans behind sync, recovery, restore and rotation slot picks read
   every endpoint. Any disagreement (logs missing on one side, heads differing, an endpoint unreachable) pauses ordinary
   sends with `LEAF_UNVERIFIED` until the RPCs agree or the owner acknowledges. Without a fallback RPC a dropped-log

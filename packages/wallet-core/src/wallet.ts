@@ -219,6 +219,7 @@ export interface RotationResult {
 }
 
 export interface ImportResult {
+  /** blockedCancelLeaves is always empty: cancel-only slots stay usable after recovery. */
   imported: { id: string; label: string; address: Address; epoch: number; nextLeaf: number; onchainMaxUsed: number; backupNext: number; skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }[];
   skipped: { address: Address; reason: string }[];
   warning: string;
@@ -849,9 +850,14 @@ export class WalletCore {
    * bound by any surviving record may still carry an op this or another device signed that never landed. It is blocked
    * (CONFLICT, never signable). A stored op keeps its slot, so it can still be resent unchanged.
    */
+  /**
+   * Only propose slots (1008-1015) are blocked: a forged proposal is the dangerous reuse. Cancel-only slots
+   * (1016-1023) stay usable, because PQAccountV2.2/V2.3 accept nothing but cancelKeyRotation on them, so a reuse there
+   * can at worst cancel a pending rotation, and the owner must always be able to cancel a thief's proposal.
+   */
   private blockUnprovenSpecial(merge: Record<string, string>, usage: boolean[] | null, prior: Record<number, string>): number[] {
     const blocked: number[] = [];
-    for (let q = NORMAL_LEAVES; q < TOTAL_LEAVES; q++) {
+    for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) {
       if (usage?.[q] || merge[q] !== undefined || prior[q] !== undefined) continue;
       merge[q] = CONFLICT;
       blocked.push(q);
@@ -891,7 +897,7 @@ export class WalletCore {
         const merge: Record<string, string> = { ...this.unboundStored(stored, l.state?.signed ?? {}) };
         let blocked: number[] = [];
         if (!opts.keepUnprovenProposeLeaves) blocked = this.blockUnprovenSpecial(merge, usage, { ...(l.state?.signed ?? {}), ...stored });
-        else blocked = this.blockUnprovenSpecial(merge, usage, { ...(l.state?.signed ?? {}), ...stored }).filter((q) => q >= CANCEL_ONLY_LEAVES_START);
+        else blocked = [];
         const hi = this.highestOrdinarySeen(usage, l.state?.next ?? 0, { ...(l.state?.signed ?? {}), ...stored });
         const base = Math.max(l.state?.next ?? 0, hi + 1 + RECOVERY_LEAF_GAP, normalMaxUsed(usage) + 1 + this.margin);
         const target = this.keepCancelLeaves(base + randomSkip(this.resyncJitterSpan, base), usage);
@@ -906,7 +912,7 @@ export class WalletCore {
       const bp = out.reduce((n, x) => n + x.blockedProposeLeaves.length, 0), bc = out.reduce((n, x) => n + x.blockedCancelLeaves.length, 0);
       const parts = [skipped + " ordinary key slot(s) were skipped and will never be signed with, in case an operation signed before the records were lost never reached the chain."];
       if (bp || bc) parts.push(bp + " proposal slot(s) and " + bc + " cancel-only slot(s) that may have been signed before the records were lost are blocked, so they can never be signed twice.");
-      if (bc) parts.push("Cancels then use the ordinary slots that remain; if none remain either, move funds to a new account with the ordinary sends left, because a pending proposal could no longer be cancelled from this device.");
+      parts.push("Cancel-only slots (1016-1023) stay usable, so a pending proposal can always be cancelled from this device.");
       if (bp) parts.push("If no proposal slot is left, move funds to a new account while ordinary sends remain.");
       return { accountId: a.id, keys: out, ...(out.length ? { warning: parts.join(" ") } : {}) };
     });
@@ -2410,7 +2416,7 @@ export class WalletCore {
     return {
       imported, skipped,
       warning: "Never keep signing from another device that holds the same backup: two signers sharing one LMS key can reuse a one-time leaf."
-        + imported.map((x) => " " + x.label + ": " + x.skippedLeaves + " ordinary key slot(s) skipped and never signed with; " + x.blockedProposeLeaves.length + " proposal and " + x.blockedCancelLeaves.length + " cancel-only slot(s) blocked because nothing proves they were never signed.").join(""),
+        + imported.map((x) => " " + x.label + ": " + x.skippedLeaves + " ordinary key slot(s) skipped and never signed with; " + x.blockedProposeLeaves.length + " proposal slot(s) blocked because nothing proves they were never signed; cancel-only slots stay usable so a pending proposal can always be cancelled.").join(""),
     };
   }
 }
