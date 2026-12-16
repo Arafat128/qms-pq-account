@@ -137,6 +137,12 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
   account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
 - **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
+- **B-08: a resync can block proposing.** When local leaf state is resynced after a leaf above the counter was used on
+  chain (for example a thief spent leaf 1015, or leaf 1023), the counter moves to the highest used leaf + 1 + margin,
+  capped at the first unused cancel-only leaf above every used leaf. If that lands on 1016 or later, or past 1024,
+  `executeRotation` can no longer propose (KEYS_EXHAUSTED), even though propose leaves may be free. Cancelling still works
+  (D-01). Signing skipped propose or normal leaves below the counter is not done, because a lost local binding could
+  make such a leaf reusable; changing that policy is a separate decision.
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.
