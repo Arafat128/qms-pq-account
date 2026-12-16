@@ -4,6 +4,9 @@ import { MemoryStorage, STORAGE_KEYS } from "../src/storage.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { CrashError, CrashingStorage, PASS, RECIPIENT, newWallet } from "./helpers/util.ts";
 
+// Production skip spans, so the property also covers the random restore/resync skips.
+const JITTER = { restoreSkipSpan: 128, resyncJitterSpan: 32 };
+
 let ctr = 1n;
 const v = () => ctr++;
 const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? (e instanceof CrashError ? "CRASH" : String(e)); } };
@@ -161,7 +164,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
       ), { minLength: 3, maxLength: 9 }),
       async (steps) => {
         const storage = new CrashingStorage(), net = new FakeNet();
-        let w = newWallet(storage, net);
+        let w = newWallet(storage, net, JITTER);
         await w.createVault(PASS);
         const a = await w.createAccount("P");
         const snaps: Map<string, string>[] = [];
@@ -187,7 +190,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
               for (const [k, v] of snap) storage.inner.data.set(k, v);
               storage.inner.data.set(STORAGE_KEYS.vault, vault);
             }
-            w = newWallet(storage, net);
+            w = newWallet(storage, net, JITTER);
             await w.unlock(PASS);
           }
           expect(net.reuse).toEqual([]);

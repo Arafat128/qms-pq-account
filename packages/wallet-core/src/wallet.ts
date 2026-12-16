@@ -7,9 +7,9 @@ import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerC
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN, EMERGENCY_MIN_LEAVES_USED,
   ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
 } from "./constants.ts";
-import { KDF_DEFAULT, openWithPass, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
+import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
 import { LeafStore, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
@@ -35,6 +35,23 @@ export interface WalletCoreOptions {
   maxGasCostWei?: bigint;
   receiptTimeoutMs?: number;
   receiptPollMs?: number;
+  /** Random extra leaf skip on every backup import, in [0, span). Default 128. Tests may pass 0. */
+  restoreSkipSpan?: number;
+  /** Random extra leaf skip whenever the chain is ahead of local state, in [0, span). Default 32. */
+  resyncJitterSpan?: number;
+  /** Called with 0..1 while Argon2id runs (create, unlock, backup export and import). */
+  onKdfProgress?: KdfProgress;
+}
+
+/** Read-only chain view of one account: never generates keys, never writes, never signs. */
+export interface AccountStatus {
+  accountId: string; address: Address; deployed: boolean; epoch: number;
+  /** Current daily limit for native QMS (on chain once deployed, else the limit the address commits to). */
+  dailyLimitWei: bigint;
+  remainingTodayWei: bigint;
+  /** The chain's key is one this wallet holds. false means signing is refused (KEY_MISMATCH). */
+  keyHeld: boolean;
+  rotation: { phase: RotationPhase; executeAfter?: number; chainTime: number };
 }
 
 export interface AccountInfo {
@@ -117,6 +134,22 @@ const now = () => new Date().toISOString();
 const eqHex = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const rootKey = (k: KeyRecord) => k.root.slice(2);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Uniform integer in [0, n) from the CSPRNG (rejection sampling, no modulo bias). */
+function randomBelow(n: number): number {
+  if (!Number.isInteger(n) || n <= 1) return 0;
+  const lim = Math.floor(0x1_0000_0000 / n) * n;
+  for (;;) {
+    const b = randomBytes(4);
+    const x = b[0] * 0x100_0000 + (b[1] << 16) + (b[2] << 8) + b[3];
+    if (x < lim) return x % n;
+  }
+}
+
+/** Random skip in [0, span), shrunk near the end so it does not push past the last ordinary leaf by itself. */
+function randomSkip(span: number, base: number): number {
+  return randomBelow(Math.min(span, Math.max(1, NORMAL_LEAVES - base + 1)));
+}
 type SendMode = "normal" | "keymgmt" | "finalize";
 
 /**
@@ -144,6 +177,9 @@ export class WalletCore {
   private readonly maxGasCostWei: bigint;
   private readonly receiptTimeoutMs: number;
   private readonly receiptPollMs: number;
+  private readonly restoreSkipSpan: number;
+  private readonly resyncJitterSpan: number;
+  private readonly onKdfProgress?: KdfProgress;
   readonly chainId = QMS_TESTNET_CHAIN_ID;
   private s: Session | null = null;
   private chainChecked = false;
@@ -160,6 +196,10 @@ export class WalletCore {
     this.maxGasCostWei = opts.maxGasCostWei ?? DEFAULT_MAX_GAS_COST_WEI;
     this.receiptTimeoutMs = opts.receiptTimeoutMs ?? 180_000;
     this.receiptPollMs = opts.receiptPollMs ?? 3_000;
+    const span = (v: number | undefined, d: number) => Math.max(0, Math.min(512, Math.floor(v ?? d)));
+    this.restoreSkipSpan = span(opts.restoreSkipSpan, RESTORE_SKIP_SPAN);
+    this.resyncJitterSpan = span(opts.resyncJitterSpan, RESYNC_JITTER_SPAN);
+    this.onKdfProgress = opts.onKdfProgress;
   }
 
   // ---------------------------------------------------------------- vault lifecycle
@@ -180,7 +220,7 @@ export class WalletCore {
     const meta: EnvelopeMeta = { app: "qms-pq-wallet", chainId: this.chainId, writeCounter: 1, updatedAt: now() };
     const pt = encodeVault(data);
     try {
-      const { envelope, dek } = await sealNew("qms-pq-vault", pass, pt, meta, this.kdf);
+      const { envelope, dek } = await sealNew("qms-pq-vault", pass, pt, meta, this.kdf, this.onKdfProgress);
       const raw = serializeEnvelope(envelope);
       await this.storage.set(STORAGE_KEYS.vault, raw);
       if ((await this.storage.get(STORAGE_KEYS.vault)) !== raw) fail("CONCURRENT_WRITE", "vault write could not be confirmed");
@@ -193,7 +233,7 @@ export class WalletCore {
     const raw = await this.storage.get(STORAGE_KEYS.vault);
     if (!raw) fail("NO_VAULT", "no vault exists yet");
     this.lock();
-    const { envelope, dek, plaintext } = await openWithPass(raw!, "qms-pq-vault", pass);
+    const { envelope, dek, plaintext } = await openWithPass(raw!, "qms-pq-vault", pass, this.onKdfProgress);
     try {
       if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "vault belongs to another chain");
       this.startSession(dek, envelope, decodeVault(plaintext, { allowLeaves: false }));
@@ -262,6 +302,41 @@ export class WalletCore {
   listAccounts(): AccountInfo[] { return this.session().data.accounts.map((a) => this.info(a)); }
 
   getAddress(id: string): Address { return this.acct(id).address; }
+
+  /** Labels live only inside the encrypted vault (and backups). */
+  async renameAccount(id: string, label: string): Promise<AccountInfo> {
+    const a = this.acct(id);
+    const l = validLabel(label);
+    if (l === a.label) return this.info(a);
+    const prev = a.label;
+    a.label = l;
+    try { await this.persistVault(); } catch (e) { a.label = prev; throw e; }
+    return this.info(a);
+  }
+
+  /**
+   * Chain state the UI needs (deployment, daily limit, delayed rotation) without side effects: unlike planRotation
+   * it never generates a key, never marks the backup stale and never writes.
+   */
+  async getAccountStatus(id: string): Promise<AccountStatus> {
+    const a = this.acct(id);
+    await this.checkChain();
+    const [cs, chainTime] = await Promise.all([this.chain.accountState(a.address), this.chain.latestTimestamp()]);
+    const active = a.keys.find((k) => k.status === "active")!;
+    const held = (I: Hex | null, root: Hex | null) => a.keys.some((k) => k.seed && eqHex(k.root, root) && eqHex(k.I, I));
+    let phase: RotationPhase = "not-proposed";
+    if (cs.pending) {
+      const ours = a.keys.some((k) => k.status === "pending" && k.seed && eqHex(k.root, cs.pending!.root) && eqHex(k.I, cs.pending!.I));
+      phase = !ours ? "foreign-pending" : chainTime >= cs.pending.executeAfter ? "ready" : "proposed";
+    }
+    let dailyLimitWei = BigInt(a.dailyLimit), remainingTodayWei = BigInt(a.dailyLimit);
+    if (cs.deployed) ({ dailyLimit: dailyLimitWei, remainingToday: remainingTodayWei } = await this.chain.spendInfo(a.address));
+    return {
+      accountId: a.id, address: a.address, deployed: cs.deployed, epoch: cs.deployed ? Number(cs.epoch) : active.epoch,
+      dailyLimitWei, remainingTodayWei, keyHeld: !cs.deployed || held(cs.I, cs.root),
+      rotation: { phase, ...(cs.pending ? { executeAfter: cs.pending.executeAfter } : {}), chainTime },
+    };
+  }
 
   private newKey(epoch: number): { key: KeyRecord; tree: LmsTree } {
     const seed = randomBytes(32), I = randomBytes(16);
@@ -340,6 +415,7 @@ export class WalletCore {
     let target: number | null = null;
     if (l.status !== "ok") target = Math.max(l.state?.next ?? 0, maxUsed + 1) + this.margin;
     else if (maxUsed >= l.state.next) target = maxUsed + 1 + this.margin;
+    if (target !== null) target += randomSkip(this.resyncJitterSpan, target);
     const st = target === null ? l.state! : await s.leaves.fastForward(root, k.epoch, target);
     s.synced.add(root);
     return st;
@@ -505,7 +581,8 @@ export class WalletCore {
         if (used.length !== window.length) fail("CHAIN", "incomplete leaf usage reply");
         if (used.some(Boolean)) {
           const maxUsed = await this.scanMaxUsed(a.address, key.epoch);
-          await s.leaves.fastForward(root, key.epoch, maxUsed + 1 + this.margin);
+          const target = maxUsed + 1 + this.margin;
+          await s.leaves.fastForward(root, key.epoch, target + randomSkip(this.resyncJitterSpan, target));
           fail("ROLLBACK_DETECTED", "local leaf state was behind the chain (restored or rolled back); skipped past used leaves, nothing was signed. Retry.");
         }
         const op: UserOperationV07 = { ...draft, nonce: nonceForLeaf(epoch, q), signature: "0x" };
@@ -653,7 +730,7 @@ export class WalletCore {
     };
     const pt = encodeVault(data);
     try {
-      const { envelope, dek } = await sealNew("qms-pq-backup", pass, pt, { app: "qms-pq-wallet", chainId: this.chainId, writeCounter: 1, updatedAt: at }, this.kdf);
+      const { envelope, dek } = await sealNew("qms-pq-backup", pass, pt, { app: "qms-pq-wallet", chainId: this.chainId, writeCounter: 1, updatedAt: at }, this.kdf, this.onKdfProgress);
       zeroize(dek);
       s.data.lastBackupAt = at;
       await this.persistVault();
@@ -677,7 +754,7 @@ export class WalletCore {
     if (hasVault && this.isLocked()) fail("LOCKED", "unlock the existing vault before importing into it");
     let backup: VaultData;
     try {
-      const { envelope, dek, plaintext } = await openWithPass(blob, "qms-pq-backup", pass);
+      const { envelope, dek, plaintext } = await openWithPass(blob, "qms-pq-backup", pass, this.onKdfProgress);
       zeroize(dek);
       try {
         if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "backup belongs to another chain");
@@ -711,8 +788,8 @@ export class WalletCore {
     for (const p of plans) {
       const root = rootKey(p.active);
       const local = await s.leaves.load(root);
-      const target = Math.max(p.backupNext, local.state?.next ?? 0, p.maxUsed + 1) + this.margin;
-      const st = await s.leaves.fastForward(root, p.active.epoch, target);
+      const base = Math.max(p.backupNext, local.state?.next ?? 0, p.maxUsed + 1) + this.margin;
+      const st = await s.leaves.fastForward(root, p.active.epoch, base + randomSkip(this.restoreSkipSpan, base));
       s.synced.add(root);
       const existing = s.data.accounts.find((x) => x.address === p.a.address);
       let rec: AccountRecord;

@@ -19,7 +19,7 @@ export class CrashingStorage implements StorageAdapter {
 }
 
 export function newWallet(storage: StorageAdapter, net: FakeNet, extra: Partial<ConstructorParameters<typeof WalletCore>[0]> = {}) {
-  return new WalletCore({ storage, chain: net, bundler: net, receiptPollMs: 1, receiptTimeoutMs: 50, ...extra });
+  return new WalletCore({ storage, chain: net, bundler: net, receiptPollMs: 1, receiptTimeoutMs: 50, restoreSkipSpan: 0, resyncJitterSpan: 0, ...extra });
 }
 
 export const RECIPIENT = "0x00000000000000000000000000000000000000aa";

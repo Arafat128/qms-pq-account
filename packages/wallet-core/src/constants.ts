@@ -18,6 +18,13 @@ export const WARN_AT = Math.ceil(TOTAL_LEAVES * 0.9);
 /** Leaves skipped beyond the highest known use whenever local state is lost, unclear, rolled back or restored. */
 export const DEFAULT_SAFETY_MARGIN = 16;
 export const MIN_SAFETY_MARGIN = 8;
+/**
+ * Every backup import adds a uniformly random skip in [0, RESTORE_SKIP_SPAN) on top of the margin, so two devices
+ * restored from the same backup start on different, far-apart leaves instead of the same deterministic one.
+ */
+export const RESTORE_SKIP_SPAN = 128;
+/** Random extra skip in [0, RESYNC_JITTER_SPAN) whenever the chain shows leaves this device did not sign. */
+export const RESYNC_JITTER_SPAN = 32;
 /** Leaves at and above the reserved one that must be unused on chain before a signature is produced. */
 export const GUARD_WINDOW = 32;
 export const SIGN_GRIND = 256;

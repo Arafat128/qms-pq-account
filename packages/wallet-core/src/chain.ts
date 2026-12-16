@@ -26,6 +26,8 @@ export interface ChainReader {
   latestTimestamp(): Promise<number>;
   /** Native QMS the account may still send today to this target (Infinity-like max when allowlisted). */
   spendRoom(account: Address, to: Address): Promise<{ remainingToday: bigint; allowlisted: boolean }>;
+  /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
+  spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
 }
 
 export interface GasPrice { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
@@ -159,6 +161,17 @@ export class RpcChainReader implements ChainReader {
     return {
       remainingToday: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "remainingToday", data: r }) as bigint,
       allowlisted: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "isAllowlisted", data: a }) as boolean,
+    };
+  }
+
+  async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {
+    const [l, r] = await this.rpc.batch<Hex>([
+      this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "dailyLimit" })),
+      this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "remainingToday" })),
+    ]);
+    return {
+      dailyLimit: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "dailyLimit", data: l }) as bigint,
+      remainingToday: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "remainingToday", data: r }) as bigint,
     };
   }
 }
