@@ -42,7 +42,7 @@ plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQ
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
 `INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes. Unless submitting fails with a definite bundler rejection (`BundlerRejection`: an HTTP 200 JSON-RPC error with an ERC-4337 code, -32500..-32507 or -32602, or an AAxx reason), the signed op may already be with the bundler: timeouts, rate limits, network errors, gateway 5xx or HTML pages, -32603 and a different userOpHash all give `pending` with a `warning` that it may still land (or the receipt, if it appears), and the leaf stays used. A definite rejection is raised as an error.
 
-**Pending sends.** The prefund and value of every signed send are written to the account's pending-send record before the op is sent, and are counted against its funds until the outcome is settled on chain: a receipt (included or reverted), the leaf's nonce used on chain, or a newer key epoch on chain. There is no timer (Alto's mempool does not expire ops). The record is sealed under the vault key and stored through the `StorageAdapter` at `STORAGE_KEYS.app(pendingLedgerName(address))` = `qms-pq/app/_pending:<address, lower-case hex without 0x>`, so it survives a relaunch or an MV3 service-worker restart; app data names starting with `_` are reserved. `pendingSends(id)` lists them; `releasePendingSends(id, hashes?)` drops them on the owner's request (only for sends that can no longer land), and also clears a record that fails authentication (`CORRUPTED`).
+**Pending sends.** The prefund and value of every signed send are written to the account's pending-send record before the op is sent, and are counted against its funds until the chain proves it can never land: the leaf's nonce is used on chain (by this op, or by another op, which is reported as foreign use and pauses ordinary sends), or the chain trusts a newer key epoch. A bundler receipt alone is not proof. There is no timer (Alto's mempool does not expire ops, and a signed op stays valid until its nonce is used). `reconcilePendingSends(id)` / `reconcileAllPendingSends()` run this check and report what was cleared and why; unlock starts it in the background (`lastPendingReconcile()`; option `reconcileOnUnlock`), and the extension can call it from a periodic alarm. The record is sealed under the vault key and stored through the `StorageAdapter` at `STORAGE_KEYS.app(pendingLedgerName(address))` = `qms-pq/app/_pending:<address, lower-case hex without 0x>`, so it survives a relaunch or an MV3 service-worker restart; app data names starting with `_` are reserved. `pendingSends(id)` lists them; `releasePendingSends(id, hashes?)` drops them on the owner's request (only for sends that can no longer land), and also clears a record that fails authentication (`CORRUPTED`).
 Account labels are stored only inside the encrypted vault and backups.
 
 Argon2id is the pure-JS `@noble/hashes` implementation (no WASM), so the extension CSP needs no `'wasm-unsafe-eval'`.
@@ -125,7 +125,9 @@ promoted only once the chain shows its root and epoch. A rotation that lands whi
 wallet is closed is adopted on the next use. A chain key that matches none of the wallet's keys stops all signing.
 
 **Backup** (the only recovery method; no guardians). Same envelope with its own format tag, fresh DEK, salt and nonce,
-containing every live key plus leaf counters and leaf bindings. Import reads the chain first and fails closed if it
+containing every live key plus leaf counters, leaf bindings (the signed-leaf journal) and, from backup format 2, every
+stored rotation op (signed, or write-ahead). Format 1 backups restore as before (no stored ops); a backup from a newer
+format is refused. Stored ops are merged per leaf and kept only where the merged journal binds their hash. Import reads the chain first and fails closed if it
 cannot. Every key that can still sign, the active key and a pending rotation key alike, moves to
 max(backup counter, local counter, highest leaf used on chain + 1) + 16 + a random skip in [0, 128), and the backup's
 leaf bindings are merged in (a leaf bound to two messages is never signable). Only a key with no history anywhere
@@ -145,12 +147,17 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   UserOp that the bundler accepted but has not included (or dropped), neither local state nor the chain knows that
   leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
   account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
-- **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
-  This includes cancel-only leaves below the counter: a device restored from an older backup does not know a cancel
-  another device signed but that has not landed. It picks such a leaf at random among the free ones, which makes a
-  collision unlikely but not impossible; a collision there can only ever carry a cancel.
-- **Stored rotation ops live in local storage.** If that storage is lost, a cancel that is still unconfirmed cannot be
-  resent and the next cancel uses another leaf. A bundler that censors cancels can still block them.
+- **Two devices with the same key.** Within one install, every leaf-record update runs under one exclusive lock (Web
+  Locks across the service worker, popup and pages) and every rotation op is stored write-ahead before it is signed, so
+  a crash never leads to a second signature on a leaf (LMS signing is deterministic, so a re-sign of a bound leaf is
+  byte-identical). Across installs (two devices restored from one backup, or the old device kept in use), any on-chain
+  leaf use that this install's journal does not explain is flagged and ordinary sends stop (`FOREIGN_SIGNER`) until the
+  owner acknowledges it (`acknowledgeForeignLeaves`) or rotates; rotation and cancel stay available. What remains: two
+  installs that both sign before either op lands cannot see each other (nothing is on chain yet), so the first
+  concurrent pair can still collide. Cancel-only leaves are walked in a per-install order, which makes a collision there
+  unlikely, and it can only ever carry a cancel. Only one device may sign at a time.
+- **Stored rotation ops** are in the backup only from the time it was made. A cancel signed after the last backup is
+  lost with local storage, and the next cancel uses another leaf. A bundler that censors cancels can still block them.
 - **B-08: a resync can block proposing.** When local leaf state is resynced after a leaf above the counter was used on
   chain (for example a thief spent leaf 1015, or leaf 1023), the counter moves to the highest used leaf + 1 + margin,
   capped at the first unused cancel-only leaf above every used leaf. If that lands on 1016 or later, or past 1024,

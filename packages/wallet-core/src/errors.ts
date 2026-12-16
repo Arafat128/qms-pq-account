@@ -1,7 +1,7 @@
 export type CoreErrorCode =
   | "BAD_PASSPHRASE" | "BAD_BACKUP" | "LOCKED" | "KEYS_EXHAUSTED"
   | "INVALID_INPUT" | "WEAK_PASSPHRASE" | "NO_VAULT" | "VAULT_EXISTS" | "CORRUPTED" | "NOT_FOUND" | "LEAF_STATE"
-  | "ROLLBACK_DETECTED" | "LEAF_REUSE_REFUSED" | "ZERO_FEE" | "PREFUND_UNAVAILABLE" | "FEE_CHANGED" | "GAS_LIMIT" | "CANCEL_GAS_CAPPED" | "DAILY_LIMIT" | "ROTATION_PENDING_FOREIGN" | "BACKUP_REQUIRED" | "KEY_MISMATCH" | "CONCURRENT_WRITE" | "CHAIN" | "BUNDLER" | "GAS_CAP";
+  | "ROLLBACK_DETECTED" | "LEAF_REUSE_REFUSED" | "ZERO_FEE" | "PREFUND_UNAVAILABLE" | "FEE_CHANGED" | "GAS_LIMIT" | "CANCEL_GAS_CAPPED" | "DAILY_LIMIT" | "ROTATION_PENDING_FOREIGN" | "BACKUP_REQUIRED" | "KEY_MISMATCH" | "CONCURRENT_WRITE" | "CHAIN" | "BUNDLER" | "GAS_CAP" | "FOREIGN_SIGNER" | "INSUFFICIENT_FUNDS";
 
 /**
  * Every failure the core raises. BAD_PASSPHRASE: the vault passphrase is wrong or the vault was modified.
@@ -9,6 +9,11 @@ export type CoreErrorCode =
  * key's ordinary leaves are used up (only the rotation reserve, or nothing, is left); rotate the key.
  * ZERO_FEE: the bundler quoted maxFeePerGas 0 (or a fee that is not a valid integer). The core refuses it whether or
  * not a paymaster is involved (it never uses one), so nothing was signed or sent.
+ * FOREIGN_SIGNER (R5-1): leaves of this key were used on chain by something this install did not sign; ordinary sends
+ * pause until the owner acknowledges them (acknowledgeForeignLeaves) or rotates the key.
+ * INSUFFICIENT_FUNDS (R5): the prefund check read the account's balance and EntryPoint deposit, and they cannot cover
+ * this op (plus pending sends). Distinct from PREFUND_UNAVAILABLE: the balance or deposit could not be read or was
+ * invalid (network, RPC or reader failure), so nothing is known about the funds. Neither signs anything.
  */
 export class CoreError extends Error {
   readonly code: CoreErrorCode;

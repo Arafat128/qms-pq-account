@@ -42,7 +42,12 @@ describe("restores from one backup get separate random leaf ranges", () => {
       const d = devices[i % 2];
       if (i % 5 === 3) net.dropNext = 1;
       try { await d.w.buildAndSend({ accountId: d.id, to: RECIPIENT, valueWei: v() }); }
-      catch (e) { if ((e as { code?: string }).code !== "ROLLBACK_DETECTED") throw e; }
+      catch (e) {
+        const c = (e as { code?: string }).code;
+        // R5-1: each device pauses on the other's leaves; this test plays an owner who acknowledges every time.
+        if (c === "FOREIGN_SIGNER") { await d.w.acknowledgeForeignLeaves(d.id); }
+        else if (c !== "ROLLBACK_DETECTED") throw e;
+      }
       net.dropNext = 0;
       expect(net.reuse).toEqual([]);
     }
