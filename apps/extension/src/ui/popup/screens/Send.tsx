@@ -1,0 +1,169 @@
+import { useMemo, useState, type FormEvent } from "react";
+import type { AccountView, ReviewView, SentView, StateView } from "../../../shared/messages";
+import { txUrl } from "../../../shared/constants";
+import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../shared/validate";
+import { api, errorText } from "../../api";
+import { Icon } from "../../components/Icon";
+import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
+import { useNow } from "../../hooks";
+import type { Nav } from "../PopupApp";
+
+function ScreenHead({ title, onBack }: { title: string; onBack: () => void }) {
+  return (
+    <div className="screen-head">
+      <button className="icon-btn" onClick={onBack} aria-label="Back"><Icon name="back" /></button>
+      <h2>{title}</h2>
+    </div>
+  );
+}
+export { ScreenHead };
+
+export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" }: { view: AccountView | null; state: StateView; nav: Nav; initialTo?: string; initialAmount?: string }) {
+  const [to, setTo] = useState(initialTo);
+  const [amount, setAmount] = useState(initialAmount);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const addr = useMemo(() => (to.trim() ? validateAddress(to) : null), [to]);
+  const wei = useMemo(() => (amount.trim() ? parseAmount(amount) : null), [amount]);
+  const amountError = amount.trim() && (wei === null || wei === 0n) ? "Enter a positive amount with up to 18 decimals" : null;
+
+  if (!state.backupDone) {
+    return (
+      <div className="screen stack">
+        <ScreenHead title="Send" onBack={() => nav({ name: "home" })} />
+        <div className="gate" data-testid="send-gate">
+          <div className="gate-icon"><Icon name="shield" size={30} /></div>
+          <h3>Back up before your first send</h3>
+          <p>There's no seed phrase and no recovery service. If this browser is lost, your encrypted backup file is the only way back in.</p>
+          <Button icon="download" onClick={() => nav({ name: "backup" })}>Create encrypted backup</Button>
+        </div>
+      </div>
+    );
+  }
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!addr?.ok || !wei) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const review = await api({ type: "reviewSend", to: addr.address, amount: amount.trim() });
+      nav({ name: "review", review, to: addr.address, amount: amount.trim() });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="screen stack" onSubmit={submit}>
+      <ScreenHead title="Send QMS" onBack={() => nav({ name: "home" })} />
+      <div className="from-card">
+        <span className="eyebrow">From</span>
+        <strong>{view?.label ?? "…"}</strong>
+        <span className="muted mono">{view?.balanceWei ? `${formatUnits(BigInt(view.balanceWei), 6)} QMS available` : ""}</span>
+      </div>
+      <label className="field">
+        <span className="field-label">Recipient address</span>
+        <input className={addr && !addr.ok ? "mono invalid" : "mono"} value={to} onChange={(e) => setTo(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" data-testid="send-to" />
+        {addr && !addr.ok && <span className="field-err" data-testid="to-error">{addr.error}</span>}
+        {addr?.ok && <span className="field-ok"><Icon name="check" size={13} />Valid address</span>}
+      </label>
+      <label className="field">
+        <span className="field-label">Amount</span>
+        <span className="input-wrap">
+          <input className="amount" value={amount} onChange={(e) => setAmount(e.target.value.replace(",", "."))} placeholder="0.00" inputMode="decimal" autoComplete="off" data-testid="send-amount" />
+          <span className="suffix">QMS</span>
+        </span>
+        {amountError && <span className="field-err">{amountError}</span>}
+      </label>
+      {error && <p className="err" role="alert" data-testid="send-error">{error}</p>}
+      <div className="grow" />
+      <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
+    </form>
+  );
+}
+
+export function Review({ review, nav, to, amount }: { review: ReviewView; nav: Nav; to: string; amount: string }) {
+  const [ack, setAck] = useState(!review.warnings.newRecipient);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const now = useNow();
+  const secs = Math.max(0, Math.ceil((review.expiresAt - now) / 1000));
+  const expired = secs === 0;
+
+  const confirm = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const sent = await api({ type: "send", reviewId: review.reviewId });
+      nav({ name: "sent", sent, review });
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="screen stack">
+      <ScreenHead title="Review transaction" onBack={() => nav({ name: "send", to, amount })} />
+      <div className="review-amount">
+        <span className="eyebrow">You send</span>
+        <div className="big-amt" data-testid="review-amount">{formatUnits(BigInt(review.valueWei), 18)}<span className="unit">QMS</span></div>
+      </div>
+      <div className="card tight">
+        <Row k="From" v={review.fromLabel} />
+        <div className="row col">
+          <span className="row-k">To</span>
+          <AddressBlock address={review.to} />
+        </div>
+      </div>
+      {review.warnings.newRecipient && (
+        <Notice tone="warn" title="New recipient" icon="alert">
+          You haven't sent to this address before. Check every character against a trusted source. Scammers use look-alike addresses.
+          <label className="check" data-testid="ack-new">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            <span>I've verified this address</span>
+          </label>
+        </Notice>
+      )}
+      {review.warnings.self && <Notice tone="info" title="Sending to yourself">This is the same account you're sending from.</Notice>}
+      {review.warnings.contract && <Notice tone="warn" title="Contract address">This recipient is a smart contract. Make sure it can accept QMS.</Notice>}
+      <div className="card tight">
+        <Row k="Network fee (max)" v={`${formatUnits(BigInt(review.feeWei), 6)} QMS`} mono />
+        <Row k="Gas limit" v={Number(review.gasLimit).toLocaleString("en-US")} mono />
+        <Row k="Signature" v={`LMS one-time key #${review.nextLeaf}`} />
+        <div className="divider" />
+        <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 6)} QMS</strong>} mono />
+      </div>
+      {review.insufficient && <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee.</Notice>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
+      <div className="btn-row">
+        <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
+        <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">
+          {expired ? "Review expired" : "Sign & send"}
+        </Button>
+      </div>
+      <p className="micro center-text">{expired ? "Go back and review again." : `This review is valid for ${secs}s.`}</p>
+    </div>
+  );
+}
+
+export function Sent({ sent, review, nav }: { sent: SentView; review: ReviewView; nav: Nav }) {
+  return (
+    <div className="screen stack sent">
+      <div className="success-badge"><Icon name="check" size={34} /></div>
+      <h2 className="center-text" data-testid="sent-title">Submitted to the bundler</h2>
+      <p className="lead center-text">{formatUnits(BigInt(review.valueWei), 18)} QMS signed with LMS key #{sent.leaf}.</p>
+      <div className="card tight">
+        <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />
+        <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />
+        <Row k="Copy hash" v={<CopyButton value={sent.txHash} compact />} />
+      </div>
+      <div className="grow" />
+      <Button onClick={() => nav({ name: "activity" })} variant="soft" icon="activity">View activity</Button>
+      <Button onClick={() => nav({ name: "home" })}>Done</Button>
+    </div>
+  );
+}

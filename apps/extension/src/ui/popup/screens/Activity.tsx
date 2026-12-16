@@ -1,0 +1,46 @@
+import { useEffect, useState } from "react";
+import type { ActivityItem } from "../../../shared/messages";
+import { EXPLORER_URL, txUrl } from "../../../shared/constants";
+import { formatUnits, shortAddress } from "../../../shared/validate";
+import { api } from "../../api";
+import { Icon } from "../../components/Icon";
+
+const ago = (t: number) => {
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return new Date(t).toLocaleDateString();
+};
+
+export function Activity() {
+  const [items, setItems] = useState<ActivityItem[] | null>(null);
+  useEffect(() => { api({ type: "getActivity" }).then(setItems, () => setItems([])); }, []);
+  return (
+    <div className="screen stack">
+      <div className="screen-head"><h2>Activity</h2></div>
+      {items === null && <div className="skeleton list-skel" />}
+      {items?.length === 0 && (
+        <div className="empty">
+          <Icon name="activity" size={28} />
+          <p>No transactions yet.</p>
+        </div>
+      )}
+      <ul className="activity" data-testid="activity-list">
+        {items?.map((it) => (
+          <li key={it.txHash}>
+            <a href={txUrl(it.txHash)} target="_blank" rel="noopener noreferrer" className="act-item">
+              <span className={`act-icon ${it.kind}`}><Icon name={it.kind === "send" ? "send" : "refresh"} size={16} /></span>
+              <span className="act-main">
+                <strong>{it.kind === "send" ? "Sent" : "Key rotated"}</strong>
+                <span className="muted">{it.kind === "send" && it.to ? `To ${shortAddress(it.to)}` : "New LMS key active"} · {ago(it.at)}</span>
+              </span>
+              <span className="act-amt mono">{it.kind === "send" ? `−${formatUnits(BigInt(it.valueWei), 4)}` : ""}<Icon name="external" size={12} /></span>
+            </a>
+          </li>
+        ))}
+      </ul>
+      <a className="link center-text" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Open QMS explorer</a>
+    </div>
+  );
+}

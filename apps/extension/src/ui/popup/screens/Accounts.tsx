@@ -1,0 +1,68 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import type { AccountSummary } from "../../../shared/messages";
+import { shortAddress } from "../../../shared/validate";
+import { api, errorText } from "../../api";
+import { Icon } from "../../components/Icon";
+import { Button } from "../../components/ui";
+
+export function Accounts({ onChange }: { onChange: () => void }) {
+  const [list, setList] = useState<AccountSummary[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [label, setLabel] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => setList(await api({ type: "listAccounts" })), []);
+  useEffect(() => { void load(); }, [load]);
+
+  const run = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    try { await fn(); await load(); onChange(); } catch (e) { setError(errorText(e)); }
+  };
+  const add = (e: FormEvent) => { e.preventDefault(); if (label.trim()) void run(async () => { await api({ type: "createAccount", label: label.trim() }); setLabel(""); setAdding(false); }); };
+  const rename = (e: FormEvent, id: string) => { e.preventDefault(); if (draft.trim()) void run(async () => { await api({ type: "renameAccount", id, label: draft.trim() }); setEditing(null); }); };
+
+  return (
+    <div className="screen stack">
+      <div className="screen-head"><h2>Accounts</h2></div>
+      <ul className="accounts" data-testid="accounts">
+        {list.map((a, i) => (
+          <li key={a.id} className={a.active ? "active" : ""}>
+            {editing === a.id ? (
+              <form className="rename" onSubmit={(e) => rename(e, a.id)}>
+                <input value={draft} onChange={(e) => setDraft(e.target.value)} maxLength={32} autoFocus data-testid="rename-input" />
+                <button className="icon-btn" type="submit" aria-label="Save name"><Icon name="check" /></button>
+                <button className="icon-btn" type="button" onClick={() => setEditing(null)} aria-label="Cancel"><Icon name="x" /></button>
+              </form>
+            ) : (
+              <>
+                <button className="acct-row" onClick={() => void run(() => api({ type: "switchAccount", id: a.id }))} data-testid={`switch-${i}`}>
+                  <span className="avatar" style={{ filter: `hue-rotate(${(i * 67) % 360}deg)` }} />
+                  <span className="acct-main"><strong>{a.label}</strong><span className="mono muted">{shortAddress(a.address)}</span></span>
+                  {a.active && <span className="active-mark"><Icon name="check" size={15} /></span>}
+                </button>
+                <button className="icon-btn" onClick={() => { setEditing(a.id); setDraft(a.label); }} aria-label={`Rename ${a.label}`} data-testid={`rename-${i}`}><Icon name="edit" size={16} /></button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+      {adding ? (
+        <form className="card tight stack" onSubmit={add}>
+          <label className="field">
+            <span className="field-label">Account name</span>
+            <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={32} placeholder="e.g. Savings" autoFocus data-testid="new-account-label" />
+          </label>
+          <div className="btn-row">
+            <Button type="button" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
+            <Button type="submit" icon="plus" disabled={!label.trim()} data-testid="create-account">Create</Button>
+          </div>
+        </form>
+      ) : (
+        <Button variant="soft" icon="plus" onClick={() => setAdding(true)} data-testid="add-account">Add account</Button>
+      )}
+      {error && <p className="err" role="alert">{error}</p>}
+      <p className="micro">Each account is its own PQAccount smart account with its own LMS key. Your backup covers all of them.</p>
+    </div>
+  );
+}
