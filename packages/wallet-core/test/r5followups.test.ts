@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS } from "../src/index.ts";
 import type { Hex } from "viem";
 import type { GasCaps, SelfBundler } from "../src/index.ts";
 import { MemoryStorage } from "../src/storage.ts";
@@ -88,8 +89,8 @@ describe("setSelfBundler", () => {
 });
 
 describe("rotation gas fits the PQAccountV2.3 per-field ceilings", () => {
-  // Provisional V2.3 ceilings from the contracts work (to be replaced with the exact values when they land).
-  const CEIL = { preVerificationGas: 150_000n, verificationGasLimit: 600_000n, callGasLimit: 200_000n };
+  // Final V2.3 ceilings (ROTATION_MAX_* in constants.ts).
+  const CEIL = { preVerificationGas: ROTATION_MAX_PREVERIFICATION_GAS, verificationGasLimit: ROTATION_MAX_VERIFICATION_GAS, callGasLimit: ROTATION_MAX_CALL_GAS };
   const within = (op: any) => {
     expect(op.preVerificationGas).toBeLessThanOrEqual(CEIL.preVerificationGas);
     expect(op.verificationGasLimit).toBeLessThanOrEqual(CEIL.verificationGasLimit);

@@ -196,6 +196,12 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   current seed (a thief with the current key would also get the next one); a restored device instead avoids each
   peer install's first proposal and cancel slot. Two devices restored from the same backup that both propose before
   either lands still collide with a small probability.
+- **V2.3 rotation gas ceilings.** `ROTATION_MAX_VERIFICATION_GAS` 600,000, `ROTATION_MAX_CALL_GAS` 200,000 and
+  `ROTATION_MAX_PREVERIFICATION_GAS` 150,000 are enforced on chain for cancel, propose and finalize. Propose and cancel
+  use fixed limits well under them. A finalize takes the bundler's estimate (with margins) and clamps each field to its
+  ceiling; if an estimate itself is above a ceiling, or the EIP-7623 floor fit would push verification above 600,000,
+  it is refused with `GAS_LIMIT` before signing. A proposal for an undeployed account (which would bundle the ~4.5M
+  deployment verification gas) is refused with `INVALID_INPUT`: deploy the account first.
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.

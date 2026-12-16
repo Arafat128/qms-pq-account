@@ -11,7 +11,7 @@ import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJ
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
@@ -1125,6 +1125,9 @@ export class WalletCore {
       if (!p || !cs.deployed || !cs.pending || !eqHex(cs.pending.root, p.root)) fail("KEY_MISMATCH", "the pending key on chain is not this wallet's pending key");
       key = p!;
     }
+    // V2.3 caps each gas field of a rotation op. A proposal from an undeployed account would carry the ~4.5M
+    // deployment verification gas, far above the 600k ceiling, so it can never land: deploy first.
+    if (mode === "propose" && !cs.deployed) fail("INVALID_INPUT", "this account is not deployed yet, and PQAccountV2.3 rejects a rotation proposal bundled with deployment; deploy the account first (send from it, or use deploymentCall from any funded account), then rotate. Nothing was signed.");
     const st = await this.ensureLeafState(a, key, cs);
     const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : TOTAL_LEAVES;
     // B-08: once the ordinary leaves are gone, a cancel takes a cancel-only leaf (1016..1023) rather than a propose leaf,
@@ -1164,7 +1167,7 @@ export class WalletCore {
     } else if (mode === "propose") {
       // R4-02: PQAccountV2.2 records a proposal in validation only after the LMS signature verifies, so a gas estimate
       // with the dummy signature always reverts (RotationNotRecorded, 0x4bd042b4). Use fixed limits, as cancels do.
-      draft.verificationGasLimit = deploy ? VERIFICATION_GAS_WITH_DEPLOY + VERIFICATION_GAS_PROPOSE - VERIFICATION_GAS_DEPLOYED : VERIFICATION_GAS_PROPOSE;
+      draft.verificationGasLimit = VERIFICATION_GAS_PROPOSE;
       draft.callGasLimit = PROPOSE_CALL_GAS;
       draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
     } else {
@@ -1173,12 +1176,14 @@ export class WalletCore {
         callGasLimit: est.callGasLimit,
         preVerificationGas: est.preVerificationGas,
         verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
-          : draft.verificationGasLimit,
+          // A finalize is signed by the pending key and fails if its verification gas is short, which wastes a leaf
+          // of that key: it takes the bundler's estimate when that is above the fixed floor.
+          : mode === "finalize" && est.verificationGasLimit > draft.verificationGasLimit ? est.verificationGasLimit : draft.verificationGasLimit,
       };
       const margined = {
         callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
         preVerificationGas: (est.preVerificationGas * 11n) / 10n,
-        verificationGasLimit: deploy ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
+        verificationGasLimit: deploy || mode === "finalize" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
       };
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
@@ -1213,8 +1218,23 @@ export class WalletCore {
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
+      if (mode === "finalize") {
+        // V2.3 per-field ceilings. Each field is at least the bundler's estimate, so a field above its ceiling is
+        // refused rather than cut below what the estimate says the op needs (a finalize that fails wastes a leaf of
+        // the pending key). Margins above a ceiling are clamped to it.
+        const over = (name: string, est: bigint, max: bigint) => est > max ? name + " estimate " + est + " is above the V2.3 ceiling " + max : null;
+        const bad = [over("verificationGasLimit", est.verificationGasLimit, ROTATION_MAX_VERIFICATION_GAS), over("callGasLimit", est.callGasLimit, ROTATION_MAX_CALL_GAS),
+          over("preVerificationGas", est.preVerificationGas, ROTATION_MAX_PREVERIFICATION_GAS)].filter(Boolean);
+        if (bad.length) fail("GAS_LIMIT", "a finalize would exceed the PQAccountV2.3 rotation gas ceilings (" + bad.join("; ") + "); nothing was signed, so no key slot of the pending key was used.");
+        if (draft.verificationGasLimit > ROTATION_MAX_VERIFICATION_GAS) draft.verificationGasLimit = ROTATION_MAX_VERIFICATION_GAS;
+        if (draft.callGasLimit > ROTATION_MAX_CALL_GAS) draft.callGasLimit = ROTATION_MAX_CALL_GAS;
+        if (draft.preVerificationGas > ROTATION_MAX_PREVERIFICATION_GAS) draft.preVerificationGas = ROTATION_MAX_PREVERIFICATION_GAS;
+      }
     }
     draft.verificationGasLimit = fitEip7623Floor(draft, this.gasLimits.executorGasMultiplier).verificationGasLimit;
+    if (mode === "finalize" && draft.verificationGasLimit > ROTATION_MAX_VERIFICATION_GAS) {
+      fail("GAS_LIMIT", "a finalize needs verificationGasLimit " + draft.verificationGasLimit + " to cover the EIP-7623 calldata floor, above the PQAccountV2.3 ceiling " + ROTATION_MAX_VERIFICATION_GAS + "; nothing was signed.");
+    }
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
     const g = this.bundleGas(draft);
     if (g > this.gasLimits.maxGasPerOp) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + this.gasLimits.maxGasPerOp + " per-UserOp limit; nothing was signed");

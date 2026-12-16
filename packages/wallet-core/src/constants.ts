@@ -46,6 +46,13 @@ export const CANCEL_PREVERIFICATION_GAS = 60_000n;
  */
 export const PROPOSE_CALL_GAS = 100_000n;
 export const PROPOSE_PREVERIFICATION_GAS = 70_000n;
+/**
+ * Final PQAccountV2.3 per-field gas ceilings, enforced on chain for cancel, propose and finalize:
+ * verificationGasLimit <= 600,000, callGasLimit <= 200,000, preVerificationGas <= 150,000.
+ */
+export const ROTATION_MAX_VERIFICATION_GAS = 600_000n;
+export const ROTATION_MAX_CALL_GAS = 200_000n;
+export const ROTATION_MAX_PREVERIFICATION_GAS = 150_000n;
 /** First UserOp with initCode: account deployment is ~3.7M gas on top of validation. */
 export const VERIFICATION_GAS_WITH_DEPLOY = 4_500_000n;
 /**
