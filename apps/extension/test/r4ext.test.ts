@@ -52,3 +52,79 @@ describe("R4-10 keyHeld branch of the B-04 check", () => {
     expect(notes(h, h.account().id, "key-changed")).toBe(1);
   }, T);
 });
+
+describe("R4-11 pending finalize that lands later", () => {
+  it("unlocked: adopts our landed key, raises no key-changed alert, and sends work", async () => {
+    const h = await boot(); await h.setup();
+    await finalizePending(h);
+    landFinalize(h);
+    const v = await h.alerts();
+    expect(kinds(v)).toEqual([]);
+    expect(notes(h, h.account().id, "key-changed")).toBe(0);
+    const s = await h.send();
+    expect(s.ok).toBe(true);
+    expect(s.data.status).toBe("included");
+    await h.settle();
+    expect(kinds(await h.alerts())).toEqual([]);
+    const leaf = await h.core().getLeafStatus(h.account().id);
+    expect(leaf.epoch).toBe(Number(h.acct().epoch));
+  }, T);
+
+  it("unlocked: leaf-burn checks apply to the new key after the pending finalize landed", async () => {
+    const h = await boot(); await h.setup();
+    await finalizePending(h);
+    landFinalize(h);
+    await h.alerts();
+    h.burn(300, 301);
+    const v = await h.alerts();
+    expect(kinds(v)).toEqual(["leaf-burn"]);
+  }, T);
+
+  it("locked: the landed finalize of our own key raises no key-changed alert, and unlock adopts it", async () => {
+    const h = await boot(); await h.setup();
+    await finalizePending(h);
+    await lock(h);
+    landFinalize(h);
+    const v = await lockedView(h);
+    expect(kinds(v)).toEqual([]);
+    expect(notes(h, h.account().id, "key-changed")).toBe(0);
+    await unlock(h);
+    expect(kinds(await h.alerts())).toEqual([]);
+    const s = await h.send();
+    expect(s.ok).toBe(true);
+  }, T);
+
+  it("a real takeover after a finalize-pending still alerts (unlocked and locked)", async () => {
+    const h = await boot(); await h.setup();
+    await finalizePending(h);
+    takeover(h);
+    expect(kinds(await h.alerts())).toEqual(["key-changed"]);
+    await lock(h);
+    expect(kinds(await lockedView(h))).toEqual(["key-changed"]);
+  }, T);
+
+  it("a real takeover while locked after a finalize-pending still alerts", async () => {
+    const h = await boot(); await h.setup();
+    await finalizePending(h);
+    await lock(h);
+    takeover(h);
+    expect(kinds(await lockedView(h))).toContain("key-changed");
+  }, T);
+});
+
+describe("R4-12 locked key-changed without a baseline", () => {
+  it("keeps key-changed while locked instead of relabelling it leaf-burn, and notifies once", async () => {
+    const h = await boot(); await h.setup();
+    const id = h.account().id;
+    await wipeWatch(h);
+    takeover(h);
+    expect(kinds(await h.alerts())).toEqual(["key-changed"]);
+    await lock(h);
+    expect(kinds(await lockedView(h))).toEqual(["key-changed"]);
+    expect(kinds(await lockedView(h))).toEqual(["key-changed"]);
+    await unlock(h);
+    expect(kinds(await h.alerts())).toEqual(["key-changed"]);
+    expect(notes(h, id, "key-changed")).toBe(1);
+    expect(notes(h, id, "leaf-burn")).toBe(0);
+  }, T);
+});
