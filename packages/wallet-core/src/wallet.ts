@@ -92,8 +92,16 @@ export interface LeafUsageReport {
   usedOnChain: number[];
   /** Leaves this wallet bound to a message (signed, or reserved for signing). */
   signedHere: number[];
-  /** usedOnChain minus signedHere. */
+  /**
+   * Leaves used on chain that this wallet never bound, plus (R4-03) leaves it bound whose landed UserOp has a
+   * different userOpHash than the one this wallet signed for that leaf (someone else holding the key used it first).
+   */
   foreign: number[];
+  /**
+   * R4-03: false when the landed UserOps could not be read, so leaves bound here could not be checked by hash;
+   * foreign then lists only leaves this wallet never bound (the pre-R4-03 rule).
+   */
+  attributed: boolean;
 }
 
 export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
@@ -170,6 +178,28 @@ interface Session {
 const now = () => new Date().toISOString();
 const eqHex = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const rootKey = (k: KeyRecord) => k.root.slice(2);
+
+/**
+ * R4-03: leaf -> userOpHashes of the UserOps that landed on it in this epoch (normally exactly one). The nonce is
+ * key << 64 | sequence with key = epoch << 32 | leaf.
+ */
+export function landedByLeaf(landed: { userOpHash: string; nonce: bigint }[], epoch: number): Map<number, Set<string>> {
+  const out = new Map<number, Set<string>>();
+  for (const e of landed) {
+    if (e.nonce >> 96n !== BigInt(epoch)) continue;
+    const q = Number((e.nonce >> 64n) & 0xffffffffn);
+    const set = out.get(q) ?? new Set<string>();
+    set.add(e.userOpHash.toLowerCase().replace(/^0x/, ""));
+    out.set(q, set);
+  }
+  return out;
+}
+
+/** R4-03: the leaf is ours only if exactly the hash this wallet bound (hex, no 0x) landed on it. */
+export function landedIsOurs(landed: Set<string> | undefined, bound: string | undefined): boolean {
+  if (!landed || landed.size !== 1 || !bound || !/^[0-9a-f]{64}$/.test(bound)) return false;
+  return landed.has(bound);
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Uniform integer in [0, n) from the CSPRNG (rejection sampling, no modulo bias). */
@@ -466,7 +496,11 @@ export class WalletCore {
     };
   }
 
-  /** B-02: which on-chain leaves of the chain-trusted key this wallet did not sign. Never writes, never signs. */
+  /**
+   * B-02: which on-chain leaves of the chain-trusted key this wallet did not sign. Never writes, never signs.
+   * R4-03: a used leaf this wallet bound counts as ours only if the UserOp that landed on it carries the userOpHash
+   * this wallet computed and bound (leaf state "signed" map); a different landed hash makes the leaf foreign.
+   */
   async getLeafUsage(id: string): Promise<LeafUsageReport> {
     const s = this.session();
     const a = this.acct(id);
@@ -477,11 +511,23 @@ export class WalletCore {
     if (!k) return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; every leaf it uses is foreign");
     const usage = await this.scanUsage(a.address, k.epoch);
     const l = await s.leaves.load(rootKey(k));
-    const bound = new Set(Object.keys(l.state?.signed ?? {}).map(Number));
+    const signed = l.state?.signed ?? {};
+    const bound = new Set(Object.keys(signed).map(Number));
     const usedOnChain = usage.flatMap((u, q) => (u ? [q] : []));
+    const foreign = new Set(usedOnChain.filter((q) => !bound.has(q)));
+    const check = usedOnChain.filter((q) => bound.has(q));
+    let attributed = true;
+    if (check.length && cs.deployed) {
+      if (!this.chain.landedUserOps) attributed = false;
+      else {
+        const landed = landedByLeaf(await this.chain.landedUserOps(a.address), k.epoch);
+        // No event for a used leaf means the landed op cannot be shown to be ours: fail closed (foreign).
+        for (const q of check) if (!landedIsOurs(landed.get(q), signed[q])) foreign.add(q);
+      }
+    }
     return {
       accountId: a.id, address: a.address, deployed: cs.deployed, epoch: k.epoch, localNext: l.state?.next ?? 0,
-      usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: usedOnChain.filter((q) => !bound.has(q)),
+      usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: [...foreign].sort((x, y) => x - y), attributed,
     };
   }
 
