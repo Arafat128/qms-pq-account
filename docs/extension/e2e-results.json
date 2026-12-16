@@ -1,7 +1,8 @@
 {
+  "core": "real",
   "browser": "msedge",
-  "seconds": 96,
-  "passed": 30,
+  "seconds": 91,
+  "passed": 38,
   "failed": 0,
   "results": [
     {
@@ -15,6 +16,21 @@
       "detail": ""
     },
     {
+      "name": "Argon2id vault creation reports progress",
+      "ok": true,
+      "detail": "1.9s incl. key generation"
+    },
+    {
+      "name": "real core account: checksummed address, fresh key",
+      "ok": true,
+      "detail": "0x82E63Ff4FDC87c64950d0091A2855978Cf983358 used=0, remaining=1008"
+    },
+    {
+      "name": "daily limit shown with today's remainder",
+      "ok": true,
+      "detail": ""
+    },
+    {
       "name": "background refuses send before backup",
       "ok": true,
       "detail": "BACKUP_REQUIRED"
@@ -22,12 +38,17 @@
     {
       "name": "malformed messages rejected",
       "ok": true,
-      "detail": "BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST"
+      "detail": "BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST"
     },
     {
-      "name": "CSP blocks string eval, inline and remote scripts",
+      "name": "CSP blocks eval, wasm, inline and remote scripts",
       "ok": true,
-      "detail": "{\"evalResult\":\"blocked\",\"fnResult\":\"reported\",\"inline\":false,\"remote\":\"blocked\"}"
+      "detail": "{\"evalResult\":\"blocked\",\"inline\":false,\"remote\":\"blocked\",\"wasm\":\"blocked\",\"reported\":true}"
+    },
+    {
+      "name": "manifest CSP has no wasm-unsafe-eval or unsafe-eval",
+      "ok": true,
+      "detail": ""
     },
     {
       "name": "permissions are storage + RPC/bundler hosts only",
@@ -45,12 +66,12 @@
       "detail": ""
     },
     {
-      "name": "vault stored encrypted only",
+      "name": "vault is an Argon2id (64 MiB) AES-GCM envelope",
       "ok": true,
-      "detail": "core:vault,ext:meta"
+      "detail": "core:qms-pq/leaf/a05f27437da071b8baa384b095f042d3541e3736438efcb59f1f61c98c14db98/a,core:qms-pq/leaf/a05f27437da071b8baa384b095f042d3541e3736438efcb59f1f61c98c14db98/b,core:qms-pq/vault,ext:meta"
     },
     {
-      "name": "backup file is encrypted",
+      "name": "backup file is an encrypted Argon2id envelope",
       "ok": true,
       "detail": "qms-wallet-backup-2026-12-16.json"
     },
@@ -60,9 +81,9 @@
       "detail": ""
     },
     {
-      "name": "copy shows auto-clear notice",
+      "name": "receive shows the core's address",
       "ok": true,
-      "detail": "clipboard read not permitted in headless"
+      "detail": ""
     },
     {
       "name": "bad checksum rejected in UI",
@@ -70,34 +91,39 @@
       "detail": ""
     },
     {
-      "name": "new recipient warning shown",
+      "name": "unfunded send refused with a funds error",
+      "ok": true,
+      "detail": "This account doesn't hold enough QMS to pay the network fee. Send QMS to its address first."
+    },
+    {
+      "name": "background never reports a send without chain funds",
+      "ok": true,
+      "detail": "INSUFFICIENT_FUNDS"
+    },
+    {
+      "name": "no leaf burned by a refused send",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "confirm disabled until address verified",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "unknown/used review id refused",
+      "name": "unknown review id refused",
       "ok": true,
       "detail": "REVIEW_EXPIRED"
     },
     {
-      "name": "activity links to qmsscan",
-      "ok": true,
-      "detail": "https://testnet.qmsscan.io/tx/0x25ea77c97633f840dee505a81639dbba95645bd316191ce2b60360473d9dd842"
-    },
-    {
-      "name": "known recipient: no new-recipient warning",
+      "name": "rotation UI: undeployed account cannot rotate",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "leaf meter counts the send",
+      "name": "background refuses rotation of an undeployed account",
       "ok": true,
-      "detail": "1 / 1024 One-time signing keys Each transaction uses one LMS key that can never "
+      "detail": "NOT_DEPLOYED"
+    },
+    {
+      "name": "second account: own address and chosen daily limit",
+      "ok": true,
+      "detail": ""
     },
     {
       "name": "new account marks the backup out of date",
@@ -105,9 +131,19 @@
       "detail": ""
     },
     {
-      "name": "switch account",
+      "name": "QMS-05: no labels, addresses or recipients in plaintext storage",
+      "ok": true,
+      "detail": "0 leaks"
+    },
+    {
+      "name": "merge UI blocked with a stale backup",
       "ok": true,
       "detail": ""
+    },
+    {
+      "name": "background refuses merge while the backup is stale",
+      "ok": true,
+      "detail": "MERGE_BLOCKED"
     },
     {
       "name": "non-local http bundler refused",
@@ -120,7 +156,7 @@
       "detail": ""
     },
     {
-      "name": "unlock with passphrase",
+      "name": "unlock with passphrase (Argon2id)",
       "ok": true,
       "detail": ""
     },
@@ -135,6 +171,11 @@
       "detail": "LOCKED"
     },
     {
+      "name": "restore requires the one-device acknowledgement",
+      "ok": true,
+      "detail": ""
+    },
+    {
       "name": "wrong backup passphrase rejected",
       "ok": true,
       "detail": ""
@@ -142,15 +183,15 @@
     {
       "name": "restore brings back the backed-up account with the same address",
       "ok": true,
-      "detail": "Account 1"
+      "detail": "1"
     },
     {
-      "name": "restored wallet counts as backed up",
+      "name": "restored copy starts past the margin with a random skip",
       "ok": true,
-      "detail": ""
+      "detail": "used=133"
     },
     {
-      "name": "rotation resets the key",
+      "name": "restored wallet counts as backed up and flags the one-device rule",
       "ok": true,
       "detail": ""
     }
