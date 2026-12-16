@@ -56,7 +56,8 @@ describe("unmined-signature gap on recovery", () => {
     expect(rec.keys[0].next).toBeGreaterThan(stuck.leaf);
     expect(rec.keys[0].skippedLeaves).toBeGreaterThanOrEqual(RECOVERY_LEAF_GAP);
     expect(rec.keys[0].blockedProposeLeaves).toHaveLength(8);
-    expect(rec.keys[0].blockedCancelLeaves).toHaveLength(8);
+    expect(rec.keys[0].blockedCancelLeaves).toEqual([]);
+    expect(rec.warning).toMatch(/Cancel-only slots.*stay usable/);
     expect(rec.warning).toMatch(/skipped/);
     await w2.acknowledgeForeignLeaves(a.id).catch(() => 0);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }).catch((e) => e);
