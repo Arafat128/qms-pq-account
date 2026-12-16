@@ -309,8 +309,12 @@ const handlers: Handlers = {
   async importBackup({ blob, passphrase, merge }) {
     const hasVault = await core.hasVault();
     if (hasVault) {
+      // QMS-04: the real core merges a backup into the existing vault (nothing is removed). Still require a current
+      // backup first, so the combined wallet can always be recovered.
       if (!merge) throw new UserError("VAULT_EXISTS", "A wallet already exists in this browser");
       if (core.isLocked()) throw new UserError("LOCKED", "Unlock the current wallet before adding a backup to it");
+      const meta = await getMeta();
+      if (!meta.backupDone || core.listAccounts().some((a) => a.backupStale)) throw new UserError("MERGE_BLOCKED", "Download a current backup of this wallet first, then add the other backup");
     }
     try {
       await exclusive(() => core.importBackup(blob, passphrase));

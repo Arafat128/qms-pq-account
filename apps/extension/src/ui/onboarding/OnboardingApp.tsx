@@ -303,13 +303,14 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
   return (
     <form className="stack" onSubmit={submit} data-testid="restore">
       <h2 className="h2">Restore from backup</h2>
-      <p className="lead">Choose your encrypted backup file and enter its passphrase. The wallet will use that passphrase to unlock from now on.</p>
-      {merging && (
-        <Notice tone="danger" title="This replaces the wallet in this browser">
-          {state.locked || !state.backupDone ? "Unlock and back up the current wallet first." : "Make sure the current wallet is backed up. Its keys will be removed from this browser."}
-          <label className="check"><input type="checkbox" checked={replaceOk} onChange={(e) => setReplaceOk(e.target.checked)} /><span>I understand</span></label>
-        </Notice>
+      <p className="lead">{merging ? "Choose a backup file and enter its passphrase. Its accounts are added to this wallet; nothing here is removed, and your current passphrase stays the same." : "Choose your encrypted backup file and enter its passphrase. The wallet will use that passphrase to unlock from now on."}</p>
+      {merging && (state.locked || !state.backupDone || state.backupStale) && (
+        <Notice tone="danger" title="Back up this wallet first">Unlock this wallet and download a current backup before adding another one.</Notice>
       )}
+      <Notice tone="warn" title="One device at a time" icon="alert">
+        After restoring, stop signing on any other device that has this backup. Two devices signing with the same one-time keys can reuse a key. The wallet starts this copy on fresh random keys to make that unlikely, but it can't rule it out.
+        <label className="check"><input type="checkbox" checked={replaceOk} onChange={(e) => setReplaceOk(e.target.checked)} data-testid="restore-ack" /><span>I'll use only this device</span></label>
+      </Notice>
       <div className={`drop ${drag ? "drag" : ""} ${blob ? "has" : ""}`} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop} onClick={() => input.current?.click()} role="button" tabIndex={0}>
         <Icon name={blob ? "file" : "upload"} size={26} />
         <strong>{blob ? name : "Drop your backup file here"}</strong>
@@ -321,7 +322,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
       {error && <p className="err" role="alert" data-testid="restore-error">{error}</p>}
       <div className="btn-row">
         <Button type="button" variant="ghost" icon="back" onClick={onBack}>Back</Button>
-        <Button type="submit" icon="upload" busy={busy} disabled={!blob || !pass || (merging && !replaceOk)} data-testid="restore-submit">Restore wallet</Button>
+        <Button type="submit" icon="upload" busy={busy} disabled={!blob || !pass || !replaceOk || (merging && (state.locked || !state.backupDone || state.backupStale))} data-testid="restore-submit">{merging ? "Add backup" : "Restore wallet"}</Button>
       </div>
     </form>
   );
