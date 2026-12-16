@@ -19,7 +19,11 @@ export async function loadPendingOps(storage: StorageAdapter, root: string): Pro
   if (!raw) return [];
   let rec: unknown;
   try { rec = JSON.parse(raw); } catch { return []; }
-  const list = (rec as { v?: unknown; ops?: unknown })?.v === 1 ? (rec as { ops?: unknown }).ops : null;
+  return pendingOpsFromJson((rec as { v?: unknown; ops?: unknown })?.v === 1 ? (rec as { ops?: unknown }).ops : null);
+}
+
+/** Entries that fail validation are skipped (the same rule as reading local storage). */
+export function pendingOpsFromJson(list: unknown): StoredPendingOp[] {
   if (!Array.isArray(list)) return [];
   const out: StoredPendingOp[] = [];
   for (const e of list) {
@@ -35,9 +39,22 @@ export async function loadPendingOps(storage: StorageAdapter, root: string): Pro
   return out;
 }
 
+export const pendingOpsToJson = (ops: StoredPendingOp[]): unknown[] =>
+  ops.map((o) => ({ leaf: o.leaf, epoch: o.epoch, hash: o.hash, at: o.at, op: encodeOp(o.op) }));
+
 async function save(storage: StorageAdapter, root: string, ops: StoredPendingOp[]): Promise<void> {
   if (!ops.length) { await storage.remove(key(root)); return; }
-  await storage.set(key(root), JSON.stringify({ v: 1, ops: ops.map((o) => ({ leaf: o.leaf, epoch: o.epoch, hash: o.hash, at: o.at, op: encodeOp(o.op) })) }));
+  await storage.set(key(root), JSON.stringify({ v: 1, ops: pendingOpsToJson(ops) }));
+}
+
+/**
+ * R5 integration (backup restore): adds the backup's stored ops whose hash is the leaf's binding in the merged journal
+ * (signed: leaf -> userOpHash hex, no 0x). Any other entry could never be resent. Existing entries are kept.
+ */
+export async function mergeStoredPendingOps(storage: StorageAdapter, root: string, theirs: StoredPendingOp[], signed: Record<number, string>): Promise<void> {
+  const mine = await loadPendingOps(storage, root);
+  const add = theirs.filter((o) => signed[o.leaf] === o.hash.slice(2) && !mine.some((m) => m.hash === o.hash));
+  if (add.length) await save(storage, root, [...mine, ...add]);
 }
 
 export async function putPendingOp(storage: StorageAdapter, root: string, o: StoredPendingOp): Promise<void> {

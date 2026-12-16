@@ -44,6 +44,10 @@ export interface VaultData {
   bv?: number;
   /** R5-2: stored signed rotation ops per key root (0x-prefixed), in the rotops.ts JSON encoding. Only inside backups. */
   rotops?: Record<string, unknown[]>;
+  /** R5 integration: unsettled signed ordinary ops per key root (pendingops.ts JSON encoding). Only inside backups (format 2). */
+  pendops?: Record<string, unknown[]>;
+  /** R5 integration: held pending-send charges per account address (ledger items). Only inside backups (format 2). */
+  pending?: Record<string, unknown[]>;
   /** R5-1: random id of this install (vault only, never copied into a backup, so every restore gets a fresh one). */
   installId?: string;
 }
@@ -67,7 +71,7 @@ export function validLabel(label: unknown): string {
 export function encodeVault(d: VaultData): Uint8Array {
   const secrets: Uint8Array[] = [];
   const json = {
-    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, installId: d.installId,
+    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -148,8 +152,20 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
       rotops[root] = list;
     }
   }
+  const section = (name: string, x: unknown, keyOk: (k: string) => boolean): Record<string, unknown[]> | undefined => {
+    if (x === undefined) return undefined;
+    if (!opts.allowLeaves || (j.bv ?? 1) < 2 || typeof x !== "object" || x === null) fail("CORRUPTED", "unexpected " + name + " section");
+    const out: Record<string, unknown[]> = {};
+    for (const [k, list] of Object.entries<any>(x as Record<string, unknown>)) {
+      if (!keyOk(k) || !Array.isArray(list) || list.length > TOTAL_LEAVES) fail("CORRUPTED", "bad " + name + " section");
+      out[k] = list;
+    }
+    return out;
+  };
+  const pendops = section("pending op", j.pendops, (k) => ROOT_RE.test(k));
+  const pending = section("pending send", j.pending, (k) => isAddress(k, { strict: false }));
   if (j.installId !== undefined && (opts.allowLeaves || typeof j.installId !== "string" || !/^[0-9a-f]{32}$/.test(j.installId))) fail("CORRUPTED", "bad install id");
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(j.installId ? { installId: j.installId } : {}) };
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {

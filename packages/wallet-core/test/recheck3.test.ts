@@ -66,8 +66,10 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
         // past the ordinary leaves and the cancel uses the next ordinary leaf.
         expect(r.leaf).toBe(1);
       } else {
-        expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
-        expect(r.leaf).toBeLessThan(1023);
+        // R5 integration: a restore follows the same B-08 rule; only used ordinary leaves (and the backup's counter)
+        // move the counter, so the cancel uses an ordinary leaf past the restore margin, not a cancel-only one.
+        expect(r.leaf).toBeGreaterThan(1);
+        expect(r.leaf).toBeLessThan(NORMAL_LEAVES);
       }
       expect(acct.pending).toBeNull();
       expect(net.reuse).toEqual([]);

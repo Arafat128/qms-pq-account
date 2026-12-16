@@ -7,7 +7,7 @@ import { utf8 } from "./bytes.ts";
 import { AA_REASON, LogScanError, RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader, type LandedUserOp } from "./chain.ts";
 import { attributeLeaves, attributionWarnings, landedByLeaf, type Attribution } from "./attrib.ts";
 import { FailoverBundler, type SelfBundler } from "./bundlers.ts";
-import { deletePendingOp, loadPendingOps, putPendingOp, type StoredPendingOp } from "./pendingops.ts";
+import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJson, pendingOpsToJson, putPendingOp, type StoredPendingOp } from "./pendingops.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
@@ -232,11 +232,13 @@ export interface PendingSend { userOpHash: Hex; leaf: number; epoch: number; pre
 /**
  * R5-3: why a pending charge was cleared. landed: its own userOpHash used its leaf (included or reverted, so the chain
  * funds already reflect it). foreign: a different UserOp used its leaf (its nonce is consumed, so it can never land),
- * which means someone else signed with this key. unattributed: the leaf is used but the chain logs could not show by
- * whom (dead either way; checked as foreign for the alert). rotated: the chain trusts a newer key, so the op's nonce key
- * can never validate again. There is no timeout reason: a charge whose leaf is unused stays held.
+ * which means someone else signed with this key (complete log evidence only; flagged, ordinary sends pause).
+ * unverified: the leaf is used, so the op can never land, but the logs could not be read completely or show no event
+ * for it, so it is not known who used it: released with a softer warning, never flagged as foreign (R5 attribution).
+ * rotated: the chain trusts a newer key, so the op's nonce key can never validate again. There is no timeout reason:
+ * a charge whose leaf is unused stays held.
  */
-export type PendingClearReason = "landed" | "foreign" | "unattributed" | "rotated";
+export type PendingClearReason = "landed" | "foreign" | "unverified" | "rotated";
 export interface PendingReconcileReport {
   accountId: string; address: Address;
   cleared: { userOpHash: Hex; leaf: number; epoch: number; reason: PendingClearReason }[];
@@ -1154,30 +1156,44 @@ export class WalletCore {
     const list = await this.readPending(account);
     const keep: PendingCharge[] = [];
     const cleared: { p: PendingCharge; reason: PendingClearReason }[] = [];
-    let logs: Awaited<ReturnType<NonNullable<ChainReader["landedUserOps"]>>> | null | undefined;
-    const landedFor = async (epoch: number) => {
+    let logs: LandedUserOp[] | null | undefined;
+    let logsError: string | undefined;
+    const readLogs = async (): Promise<LandedUserOp[] | null> => {
       if (logs === undefined) {
-        try { logs = this.chain.landedUserOps ? await this.chain.landedUserOps(account) : null; } catch { logs = null; }
+        if (!this.chain.landedUserOps) { logs = null; logsError = "this chain reader cannot read transaction logs"; }
+        else {
+          try { logs = await this.chain.landedUserOps(account); } catch (e) {
+            if (e instanceof CoreError && e.code === "LOCKED") throw e;
+            logs = null;
+            logsError = e instanceof LogScanError || e instanceof CoreError ? e.message : "log read failed";
+          }
+        }
       }
-      return logs ? landedByLeaf(logs, epoch) : null;
+      return logs;
     };
+    const gaps = new Set<string>();
     for (const p of list) {
       if (chainEpoch !== undefined && p.epoch < chainEpoch) { cleared.push({ p, reason: "rotated" }); continue; }
       const [used] = await this.chain.leafUsage(account, p.epoch, [p.leaf]);
       if (!used) { keep.push(p); continue; }
-      const logs = await landedFor(Number(p.epoch));
-      const onLeaf = logs?.get(p.leaf);
-      if (landedIsOurs(onLeaf, p.hash.slice(2))) cleared.push({ p, reason: "landed" });
-      else if (onLeaf && onLeaf.size) cleared.push({ p, reason: "foreign" });
-      else cleared.push({ p, reason: (await this.bundler.receipt(p.hash).catch(() => null)) ? "landed" : "unattributed" });
+      // R5 integration: the leaf's nonce is consumed, so the op can never land and the charge is released either way.
+      // The attribution only decides why: foreign needs complete evidence (another userOpHash landed on the leaf);
+      // unreadable logs or a missing event are unverified, which never raises FOREIGN_SIGNER.
+      const att = attributeLeaves({ epoch: Number(p.epoch), usedOnChain: [p.leaf], signed: { [p.leaf]: p.hash.slice(2) }, landed: await readLogs(), landedError: logsError, subset: true });
+      if (att.foreign.length) cleared.push({ p, reason: "foreign" });
+      else if (att.ours.length) cleared.push({ p, reason: "landed" });
+      else { cleared.push({ p, reason: "unverified" }); for (const g of att.gaps) gaps.add(g); }
     }
     if (keep.length !== list.length) await this.writePending(account, keep);
     const foreign = cleared.filter((c) => c.reason === "foreign");
     for (const c of foreign) await this.flagForeign(account, Number(c.p.epoch), [], {}, [c.p.leaf]);
     const notes: string[] = [];
     if (foreign.length) notes.push(FOREIGN_WARNING(foreign.map((c) => c.p.leaf)) + " The pending send held on " + (foreign.length === 1 ? "that leaf" : "those leaves") + " can never land and was released.");
-    const unk = cleared.filter((c) => c.reason === "unattributed");
-    if (unk.length) notes.push("Leaf " + unk.map((c) => c.p.leaf).join(", ") + " is used on chain but the chain logs could not show which UserOp used it; the pending send there can no longer land and was released. Check the account activity.");
+    const unk = cleared.filter((c) => c.reason === "unverified");
+    if (unk.length) {
+      notes.push("Couldn't verify who used key slot " + unk.map((c) => c.p.leaf).join(", ") + (gaps.size ? " (" + [...gaps].join("; ") + ")" : "")
+        + ". The pending send held there can no longer land and was released. This is not proof of a problem, but it is not confirmed safe either; check the account activity or add another RPC.");
+    }
     return { keep, cleared, ...(notes.length ? { warning: notes.join(" ") } : {}) };
   }
 
@@ -1836,6 +1852,8 @@ export class WalletCore {
     if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak: " + c.problems.join("; "));
     const leaves: Record<string, LeafSnapshot> = {};
     const rotops: Record<string, unknown[]> = {};
+    const pendops: Record<string, unknown[]> = {};
+    const pending: Record<string, unknown[]> = {};
     for (const a of s.data.accounts) for (const k of a.keys) {
       if (k.status === "retired") continue;
       const l = await s.leaves.load(rootKey(k));
@@ -1845,10 +1863,20 @@ export class WalletCore {
       // R5-2: signed rotation ops (and write-ahead records) travel with the leaf journal that binds them.
       const ops = await loadRotationOps(this.storage, rootKey(k));
       if (ops.length) rotops[k.root] = rotationOpsToJson(ops);
+      // R5 integration: signed ordinary ops that have not settled travel too, so a restored device can resend them
+      // unchanged (resendPending) instead of the owner signing again on a fresh leaf while the old op may still land.
+      const pops = await loadPendingOps(this.storage, rootKey(k));
+      if (pops.length) pendops[k.root] = pendingOpsToJson(pops);
+    }
+    for (const a of s.data.accounts) {
+      // ...and the charges they hold against the account's funds, so the restored prefund check still counts them.
+      const list = await this.readPending(a.address).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; return [] as PendingCharge[]; });
+      if (list.length) pending[a.address] = JSON.parse(encodeLedger(list)).items;
     }
     const at = now();
     const data: VaultData = {
       v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves, bv: BACKUP_FORMAT, ...(Object.keys(rotops).length ? { rotops } : {}),
+      ...(Object.keys(pendops).length ? { pendops } : {}), ...(Object.keys(pending).length ? { pending } : {}),
       accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0).map((k) => ({ ...k })) })),
     };
     const pt = encodeVault(data);
@@ -1884,6 +1912,12 @@ export class WalletCore {
         backup = decodeVault(plaintext, { allowLeaves: true });
       } finally { zeroize(plaintext); }
     } catch (e) { return asBackupError(e); }
+    const backupLedgers = new Map<Address, PendingCharge[]>();
+    for (const [addr, items] of Object.entries(backup.pending ?? {})) {
+      const list = decodeLedger(JSON.stringify({ v: 1, items }));
+      if (!list) { for (const a of backup.accounts) for (const k of a.keys) zeroize(k.seed); fail("BAD_BACKUP", "backup rejected: its pending-send section is invalid"); }
+      backupLedgers.set(getAddress(addr), list!);
+    }
 
     await this.checkChain();
     const plans: { a: AccountRecord; active: KeyRecord; cs: AccountChainState; maxUsed: number; backupNext: number; scans: Map<string, number>; usages: Map<string, boolean[]> }[] = [];
@@ -1939,17 +1973,26 @@ export class WalletCore {
       // QMS-02: every seeded key (active and pending alike) moves to max(backup, local, chain + 1) + margin + random
       // skip, keeping the backup's leaf bindings. Only a key with no history anywhere starts at 0.
       let st: LeafState | null = null;
+      const signedByEpoch = new Map<number, Record<number, string>>();
       for (const k of rec.keys) {
         if (!k.seed || k.status === "retired") continue;
         const root = rootKey(k);
         const snap = backup.leaves?.[k.root];
         const local = await s.leaves.load(root);
-        const chainMax = p.scans.get(k.root) ?? (k.epoch >= p.active.epoch ? await this.scanMaxUsed(rec.address, k.epoch) : -1);
-        if (!snap && local.status === "missing" && chainMax < 0) { await s.leaves.init(root, k.epoch); s.synced.add(root); continue; }
+        const chainUsage = p.usages.get(k.root) ?? (k.epoch >= p.active.epoch ? await this.scanUsage(rec.address, k.epoch) : null);
+        const anyMax = chainUsage ? chainUsage.lastIndexOf(true) : -1;
+        if (!snap && local.status === "missing" && anyMax < 0) { await s.leaves.init(root, k.epoch); s.synced.add(root); continue; }
+        // B-08 (R5 integration): only used ordinary leaves move the ordinary counter. Used propose and cancel-only leaves
+        // are tracked by their bindings and their own chain scans, so a restore never ends ordinary sends early.
+        const chainMax = chainUsage ? normalMaxUsed(chainUsage) : -1;
         const base = Math.max(snap?.next ?? 0, local.state?.next ?? 0, chainMax + 1) + this.margin;
         let want = base + randomSkip(this.restoreSkipSpan, base);
-        if (want > CANCEL_ONLY_LEAVES_START && k.epoch === p.active.epoch && chainMax >= 0) want = this.keepCancelLeaves(want, await this.scanUsage(rec.address, k.epoch));
+        if (want > CANCEL_ONLY_LEAVES_START && k.epoch === p.active.epoch && chainUsage && anyMax >= 0) want = this.keepCancelLeaves(want, chainUsage);
         const ff = await s.leaves.fastForward(root, k.epoch, want, snap?.signed);
+        signedByEpoch.set(k.epoch, ff.signed);
+        // R5 integration: the backup's unsettled ordinary ops, only those the merged journal binds.
+        const theirOps = pendingOpsFromJson(backup.pendops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
+        if (theirOps.length) await withLock("account:" + rec.address, () => mergeStoredPendingOps(this.storage, root, theirOps, ff.signed));
         // R5-2: merge the backup's stored rotation ops (union per leaf, only those the merged journal binds).
         const theirs = rotationOpsFromJson(backup.rotops?.[k.root]).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, rec.address));
         if (theirs.length) await updateRotationOps(this.storage, root, (mine) => mergeRotationOps(mine, theirs, ff.signed));
@@ -1961,6 +2004,17 @@ export class WalletCore {
         if (k.root === p.active.root) st = ff;
       }
       if (!st) fail("LEAF_STATE", "the active key's leaf state was not restored");
+      // R5 integration: the backup's held charges come back if the merged journal binds their leaf to their hash, so the
+      // prefund check keeps counting sends that may still land. A local record that fails authentication is left alone.
+      const theirs = (backupLedgers.get(rec.address) ?? []).filter((c) => signedByEpoch.get(Number(c.epoch))?.[c.leaf] === c.hash.slice(2));
+      if (theirs.length) {
+        await withLock("account:" + rec.address, async () => {
+          const mine = await this.readPending(rec.address).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; return null; });
+          if (!mine) return;
+          const add = theirs.filter((c) => !mine.some((m) => m.hash === c.hash));
+          if (add.length) await this.writePending(rec.address, [...mine, ...add]);
+        });
+      }
       imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
     }
     if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
