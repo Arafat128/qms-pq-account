@@ -28,7 +28,6 @@ await core.importBackup(blob, backupPass);    // chain-checked leaf skip; create
 await core.planRotation(a.id);                // { used, total, remaining, recommended, summary, phase, executeAfter, newRoot, ... }
 await core.executeRotation(a.id);             // propose -> { phase: "proposed", txHash, executeAfter }; before then { phase: "waiting" };
                                               // after executeAfter the new key finalizes -> { phase: "finalized", txHash, newEpoch }
-await core.executeRotation(a.id, { emergency: true }); // rotateKeyEmergency, only once 896 leaves are used on chain
 await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
 ```
 
@@ -75,12 +74,12 @@ so the EntryPoint accepts each leaf once.
 
 **Rotation (PQAccountV2, delayed).** At 90% (922 leaves) every send plans the next key (generated, persisted in the
 vault, leaf state initialized) and returns a warning. Ordinary sends stop at leaf 1008; leaves 1008-1023 are only used
-for `proposeKeyRotation`, `cancelKeyRotation` and `rotateKeyEmergency` (the contract enforces the same rule).
+for `proposeKeyRotation` and `cancelKeyRotation` (the contract enforces the same rule).
 `executeRotation` refuses while the newest backup predates the new key (an older backup cannot control the account
-afterwards). Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
+afterwards). There is no emergency rotation: PQAccountV2.1 removed `rotateKeyEmergency` (QMS-01), so every key
+change waits the security delay; passing the old `{ emergency }` option fails with `INVALID_INPUT`. Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
 has passed by chain time: the **new** key signs `finalizeKeyRotation(root)` at nonce epoch + 1, leaf 0. A pending
-rotation the wallet did not propose is reported (`foreign-pending`) and can be cancelled with the current key. The
-emergency path (`rotateKeyEmergency`) is immediate but only offered once 896 leaves are used on chain. The new key is
+rotation the wallet did not propose is reported (`foreign-pending`) and can be cancelled with the current key. The new key is
 promoted only once the chain shows its root and epoch. A rotation that lands while the
 wallet is closed is adopted on the next use. A chain key that matches none of the wallet's keys stops all signing.
 

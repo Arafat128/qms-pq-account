@@ -5,7 +5,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8 } from "./bytes.ts";
 import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
 import {
-  DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN, EMERGENCY_MIN_LEAVES_USED,
+  DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
 } from "./constants.ts";
@@ -104,13 +104,11 @@ export interface RotationPlan {
   /** Unix seconds after which finalize is valid (proposed / ready / foreign-pending). */
   executeAfter?: number;
   onchainLeavesUsed: number;
-  /** rotateKeyEmergency is possible (on-chain leavesUsed >= 896). */
-  emergencyAvailable: boolean;
 }
 
 export interface RotationResult {
   /** proposed: proposeKeyRotation landed, call again after executeAfter. waiting: delay not over, nothing sent.
-   *  finalized: the new key is active (finalize or emergency). */
+   *  finalized: the new key is active (finalizeKeyRotation). */
   phase: "proposed" | "waiting" | "finalized";
   txHash?: Hex; userOpHash?: Hex; executeAfter?: number; newEpoch: number; newRoot: Hex; send?: SendResult;
 }
@@ -504,7 +502,7 @@ export class WalletCore {
 
   /**
    * Everything up to (not including) leaf reservation: key reconciliation, leaf sync, daily-limit pre-check,
-   * gas estimation and caps. mode: normal = execute(...) on leaves < 1008; keymgmt = propose/cancel/emergency as
+   * gas estimation and caps. mode: normal = execute(...) on leaves < 1008; keymgmt = propose/cancel as
    * top-level callData, any leaf of the current key; finalize = finalizeKeyRotation signed by the pending key.
    */
   private async prepare(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }) {
@@ -664,7 +662,6 @@ export class WalletCore {
       if (!eqHex(cs.pending.root, pending.root) || !eqHex(cs.pending.I, pending.I)) phase = "foreign-pending";
       else phase = (await this.chain.latestTimestamp()) >= cs.pending.executeAfter ? "ready" : "proposed";
     }
-    const emergencyAvailable = cs.deployed && cs.leavesUsed >= EMERGENCY_MIN_LEAVES_USED;
     const when = executeAfter ? new Date(executeAfter * 1000).toISOString() : "";
     const summary =
       phase === "foreign-pending" ? "WARNING: a rotation to a key this wallet does not hold is pending on chain (finalizable after " + when + "). Someone else may hold your key: cancel it now with cancelRotation."
@@ -677,18 +674,19 @@ export class WalletCore {
       accountId: a.id, address: a.address, currentEpoch: active.epoch, nextEpoch: pending.epoch, newI: pending.I, newRoot: pending.root,
       used: st.used, total: st.total, remaining: st.remaining, warn: st.warn, mustRotate: st.mustRotate, backupStale: st.backupStale,
       recommended: st.warn || st.mustRotate || phase === "foreign-pending" || phase === "ready",
-      summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed, emergencyAvailable,
+      summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed,
     };
   }
 
   /**
    * Drives the PQAccountV2 delayed rotation one step: propose (current key) -> wait securityDelay -> finalize
-   * (signed by the new key at epoch + 1). With emergency: true it uses rotateKeyEmergency, which is immediate but
-   * only allowed once 896 leaves are used on chain. Refuses while the newest backup predates the new key, because
+   * (signed by the new key at epoch + 1). There is no immediate path: every key change waits the security delay
+   * (PQAccountV2.1 removed rotateKeyEmergency). Refuses while the newest backup predates the new key, because
    * after the rotation an older backup can no longer control the account (allowStaleBackup overrides).
    */
-  async executeRotation(id: string, opts: { allowStaleBackup?: boolean; emergency?: boolean } = {}): Promise<RotationResult> {
+  async executeRotation(id: string, opts: { allowStaleBackup?: boolean } = {}): Promise<RotationResult> {
     const a = this.acct(id);
+    if (opts && typeof opts === "object" && "emergency" in opts) fail("INVALID_INPUT", "emergency rotation no longer exists (removed in PQAccountV2.1); every rotation is delayed: propose, wait, finalize");
     const plan = await this.planRotation(id);
     if (plan.backupStale && !opts.allowStaleBackup) fail("BACKUP_REQUIRED", "export a new backup first: it must contain the new key before the rotation runs");
     const out = (phase: RotationResult["phase"], send?: SendResult, executeAfter?: number): RotationResult =>
@@ -701,11 +699,6 @@ export class WalletCore {
       }
       return send;
     };
-    if (opts.emergency) {
-      if (!plan.emergencyAvailable) fail("INVALID_INPUT", "emergency rotation needs " + EMERGENCY_MIN_LEAVES_USED + " leaves used on chain (now " + plan.onchainLeavesUsed + ")");
-      const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotateKeyEmergency", args: [plan.newI, plan.newRoot] });
-      return out("finalized", await settle(await this.sendCall(a, data, "keymgmt"), "finalized"));
-    }
     if (plan.phase === "foreign-pending") fail("ROTATION_PENDING_FOREIGN", "a rotation to a key this wallet does not hold is pending; call cancelRotation first");
     if (plan.phase === "not-proposed") {
       const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });

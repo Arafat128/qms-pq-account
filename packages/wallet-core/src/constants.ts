@@ -8,11 +8,9 @@ export const ENTRYPOINT_V07: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da0
 export const PQ_ACCOUNT_FACTORY: Address = "0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b";
 
 export const TOTAL_LEAVES = 1024;
-/** PQAccountV2.NORMAL_LEAVES: leaves 1008..1023 can only propose, cancel or emergency-rotate a key. */
+/** PQAccountV2.NORMAL_LEAVES: leaves 1008..1023 can only propose or cancel a key rotation. */
 export const NORMAL_LEAVES = 1008;
 export const RESERVED_LEAVES = TOTAL_LEAVES - NORMAL_LEAVES;
-/** PQAccountV2.EMERGENCY_MIN_LEAVES_USED: rotateKeyEmergency needs this many leaves used on chain. */
-export const EMERGENCY_MIN_LEAVES_USED = 896;
 /** Warn (and plan a rotation) once 90% of the one-time leaves are consumed. */
 export const WARN_AT = Math.ceil(TOTAL_LEAVES * 0.9);
 /** Leaves skipped beyond the highest known use whenever local state is lost, unclear, rolled back or restored. */

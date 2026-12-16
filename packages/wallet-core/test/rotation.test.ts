@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MemoryStorage } from "../src/storage.ts";
+import { ACCOUNT_ABI } from "../src/userop.ts";
 import { NORMAL_LEAVES, TOTAL_LEAVES, WARN_AT } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
@@ -33,7 +34,7 @@ describe("PQAccountV2 delayed rotation", () => {
     expect(await code(w.executeRotation(a.id))).toBe("BACKUP_REQUIRED");
     await w.exportBackup(PASS2);
     const plan = await w.planRotation(a.id);
-    expect(plan).toMatchObject({ phase: "not-proposed", recommended: true, remaining: 0, emergencyAvailable: false });
+    expect(plan).toMatchObject({ phase: "not-proposed", recommended: true, remaining: 0 });
 
     const prop = await w.executeRotation(a.id);
     expect(prop.phase).toBe("proposed");
@@ -74,17 +75,21 @@ describe("PQAccountV2 delayed rotation", () => {
     expect(net.reuse).toEqual([]);
   });
 
-  it("emergency rotation is refused before 896 on-chain leaves and immediate after", async () => {
+  it("has no emergency rotation: a stale emergency request is refused and sends nothing (QMS-01)", async () => {
     const { net, w, a } = await nearlyFull(950);
     await w.planRotation(a.id);
     await w.exportBackup(PASS2);
-    expect(await code(w.executeRotation(a.id, { emergency: true }))).toBe("INVALID_INPUT");
     const acct = [...net.accounts.values()][0];
-    acct.leavesUsed = 896;
-    const r = await w.executeRotation(a.id, { emergency: true });
-    expect(r).toMatchObject({ phase: "finalized", newEpoch: 1 });
-    expect(acct.epoch).toBe(1n);
-    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toMatchObject({ epoch: 1, leaf: 0 });
+    acct.leavesUsed = 950;
+    const before = net.sent.length;
+    expect(await code(w.executeRotation(a.id, { emergency: true } as any))).toBe("INVALID_INPUT");
+    expect(await code(w.executeRotation(a.id, { emergency: false } as any))).toBe("INVALID_INPUT");
+    expect(net.sent.length).toBe(before);
+    expect(acct).toMatchObject({ epoch: 0n, pending: null });
+    expect("emergencyAvailable" in (await w.planRotation(a.id))).toBe(false);
+    expect(ACCOUNT_ABI.some((e: any) => e.name === "rotateKeyEmergency")).toBe(false);
+    // The delayed path still works from the reserved leaves.
+    expect((await w.executeRotation(a.id)).phase).toBe("proposed");
     expect(net.reuse).toEqual([]);
   });
 

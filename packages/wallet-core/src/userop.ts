@@ -10,7 +10,6 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "proposeKeyRotation", stateMutability: "nonpayable", inputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }], outputs: [] },
   { type: "function", name: "cancelKeyRotation", stateMutability: "nonpayable", inputs: [], outputs: [] },
   { type: "function", name: "finalizeKeyRotation", stateMutability: "nonpayable", inputs: [{ name: "root", type: "bytes32" }], outputs: [] },
-  { type: "function", name: "rotateKeyEmergency", stateMutability: "nonpayable", inputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }], outputs: [] },
   { type: "function", name: "keyEpoch", stateMutability: "view", inputs: [], outputs: [{ type: "uint64" }] },
   { type: "function", name: "lmsRoot", stateMutability: "view", inputs: [], outputs: [{ type: "bytes32" }] },
   { type: "function", name: "lmsI", stateMutability: "view", inputs: [], outputs: [{ type: "bytes16" }] },

@@ -11,13 +11,13 @@ interface Acct {
 }
 
 const sel = (sig: string) => toFunctionSelector(sig);
-const KEYMGMT = new Set([sel("proposeKeyRotation(bytes16,bytes32)"), sel("cancelKeyRotation()"), sel("rotateKeyEmergency(bytes16,bytes32)")]);
+const KEYMGMT = new Set([sel("proposeKeyRotation(bytes16,bytes32)"), sel("cancelKeyRotation()")]);
 const FINALIZE = sel("finalizeKeyRotation(bytes32)");
 
 /**
  * In-memory EntryPoint + PQAccountV2 + bundler with the contract's rules: leaf bound to the 2D nonce (seq 0),
- * leaves >= 1008 only for propose/cancel/emergency, finalize only signed by the pending key at epoch + 1 and only
- * from executeAfter, emergency only after 896 used leaves, gas cost cap and daily limit. Every signature it ever
+ * leaves >= 1008 only for propose/cancel, finalize only signed by the pending key at epoch + 1 and only
+ * from executeAfter, gas cost cap and daily limit. There is no emergency rotation (removed in V2.1). Every signature it ever
  * sees (included or not) is recorded per (key, leaf), so any one-time-key reuse is caught.
  */
 export class FakeNet implements ChainReader, BundlerClient {
@@ -137,9 +137,6 @@ export class FakeNet implements ChainReader, BundlerClient {
       if (!acct.pending) { success = false; reason = "NoPendingRotation"; } else acct.pending = null;
     } else if (call.functionName === "finalizeKeyRotation") {
       activate(acct.pending!.I, acct.pending!.root, 1);
-    } else if (call.functionName === "rotateKeyEmergency") {
-      const [I, root] = call.args as [Hex, Hex];
-      if (acct.leavesUsed < 896) { success = false; reason = "EmergencyRotationLocked"; } else activate(I, root, 0);
     } else { success = false; reason = "unsupported in fake"; }
     this.block += 1n;
     this.receipts.set(hash, { userOpHash: hash, success, reason, actualGasUsed: 280_000n, actualGasCost: 280_000n * op.maxFeePerGas, txHash: hash, blockNumber: this.block });
