@@ -214,6 +214,10 @@ node src/cli.ts sign --dir keys/main --q <q> --msg 0x<userOpHash> --grind 256
 Keys live in `signer/keys/`, which is gitignored. The committed `test/fixtures/lms-testkey` is a **test-only key with a
 publicly known seed**; never use it for funds.
 
+Every seed, key and passphrase committed under test fixtures or used by the test suites (Foundry, signer, wallet core,
+extension) is **public test material**. The bench script funds itself from anvil's well-known test mnemonic (or
+`BENCH_PRIVATE_KEY` for another local chain). None of these hold value; never reuse them on a live network.
+
 ### Leaf-to-nonce binding (on chain)
 
 ERC-4337 v0.7 nonces are `key (192 bits) | sequence (64 bits)`, and the EntryPoint enforces each key's sequence.
@@ -252,6 +256,10 @@ where `q` is the leaf index inside the signature. Consequences:
 forge test                      # needs Node >= 22.18 on PATH (ffi signer)
 cd signer && npm test
 ```
+
+`forge test` runs with `ffi = true`: the Solidity tests call the TypeScript signer as a local process so the verifier is
+checked against real signatures rather than hard-coded vectors. ffi lets test code run local commands, so only run
+`forge test` on a checkout you trust.
 
 ## Gas
 

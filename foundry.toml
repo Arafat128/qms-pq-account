@@ -9,6 +9,8 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 1000000
 via_ir = false
+# ffi: tests call the TypeScript LMS signer through vm.ffi so on-chain verification is checked against
+# real signatures. Only run forge test on code you trust; ffi executes local commands.
 ffi = true
 remappings = ["account-abstraction/=lib/account-abstraction/contracts/", "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/", "forge-std/=lib/forge-std/src/"]
 fs_permissions = [{ access = "read", path = "./test/fixtures" }, { access = "read-write", path = "./gas-report" }]
