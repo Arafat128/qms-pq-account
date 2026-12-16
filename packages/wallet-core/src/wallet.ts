@@ -14,6 +14,7 @@ import { CoreError, WalletError, fail } from "./errors.ts";
 import { LeafStore, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
 import { withLock } from "./lock.ts";
+import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
 import { checkPassphrase } from "./passphrase.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, FACTORY_ABI, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type UserOperationV07 } from "./userop.ts";
@@ -302,6 +303,23 @@ export class WalletCore {
   listAccounts(): AccountInfo[] { return this.session().data.accounts.map((a) => this.info(a)); }
 
   getAddress(id: string): Address { return this.acct(id).address; }
+
+  /** Encrypted sidecar (activity, known recipients): sealed under the vault key, never written in plaintext. */
+  async putAppData(name: string, value: string): Promise<void> {
+    const s = this.session();
+    const n = validAppDataName(name);
+    if (typeof value !== "string") fail("INVALID_INPUT", "app data must be a string");
+    const raw = await sealAppData(s.dek, n, value);
+    await withLock("app:" + n, () => this.storage.set(STORAGE_KEYS.app(n), raw));
+  }
+
+  /** null if nothing is stored. A record that fails authentication raises CORRUPTED. */
+  async getAppData(name: string): Promise<string | null> {
+    const s = this.session();
+    const n = validAppDataName(name);
+    const raw = await this.storage.get(STORAGE_KEYS.app(n));
+    return raw ? openAppData(s.dek, n, raw) : null;
+  }
 
   /** Labels live only inside the encrypted vault (and backups). */
   async renameAccount(id: string, label: string): Promise<AccountInfo> {

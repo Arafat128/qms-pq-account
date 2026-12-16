@@ -31,4 +31,5 @@ export const STORAGE_KEYS = {
   vault: "qms-pq/vault",
   leafA: (root: string) => "qms-pq/leaf/" + root + "/a",
   leafB: (root: string) => "qms-pq/leaf/" + root + "/b",
+  app: (name: string) => "qms-pq/app/" + name,
 } as const;
