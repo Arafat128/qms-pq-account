@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "QMS Quantum Wallet",
+  "short_name": "QMS Wallet",
+  "version": "0.1.0",
+  "description": "A post-quantum smart-account wallet for QMS Testnet 2. Every transaction is signed with LMS, a hash-based signature.",
+  "minimum_chrome_version": "116",
+  "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
+  "action": {
+    "default_title": "QMS Quantum Wallet",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png" }
+  },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["storage"],
+  "host_permissions": ["https://rpc.testnet.qms.finance/*", "http://127.0.0.1:4337/*"],
+  "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "externally_connectable": { "ids": [], "matches": [] },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  }
+}
