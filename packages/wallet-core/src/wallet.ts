@@ -7,7 +7,7 @@ import { AA_REASON, RpcBundlerClient, RpcChainReader, type AccountChainState, ty
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
@@ -16,6 +16,7 @@ import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, ty
 import { withLock } from "./lock.ts";
 import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
 import { checkPassphrase } from "./passphrase.ts";
+import { loadRotationOps, putRotationOp, saveRotationOps } from "./rotops.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
 import { decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
@@ -104,6 +105,8 @@ export interface SendResult {
   userOpHash: Hex; leaf: number; epoch: number; status: "included" | "reverted" | "pending";
   txHash?: Hex; blockNumber?: bigint; actualGasUsed?: bigint; actualGasCost?: bigint; reason?: string; deployedAccount: boolean;
   warning?: string;
+  /** R4-01 / C7: true when this is an earlier signed rotation op of this wallet sent again unchanged (no new signature). */
+  rebroadcast?: boolean;
 }
 
 export interface GasQuote {
@@ -144,8 +147,11 @@ export interface RotationResult {
    *  finalized: the new key is active (finalizeKeyRotation). half-pending: the proposal was recorded but its
    *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again.
    *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used.
-   *  finalize-pending: the finalize was sent but no receipt arrived yet; the new key is not confirmed active. */
-  phase: "proposed" | "waiting" | "finalized" | "finalize-pending" | "half-pending" | "finalize-failed";
+   *  finalize-pending: the finalize was sent but no receipt arrived yet; the new key is not confirmed active.
+   *  propose-pending: the proposal was sent but no receipt arrived yet; it is not confirmed on chain (C6).
+   *  Calling executeRotation again in either pending phase resends the same signed op; it never signs a second one
+   *  while the first can still land (C7). */
+  phase: "proposed" | "propose-pending" | "waiting" | "finalized" | "finalize-pending" | "half-pending" | "finalize-failed";
   /** finalize-failed only: true, because an included finalize spends its leaf of the new key even when it reverts. */
   newKeyLeafUsed?: boolean;
   /** finalize-failed only: what happened and what to do next. */
@@ -244,6 +250,9 @@ function submitRejected(e: unknown): boolean {
   if (e instanceof BundlerRejection) return true;
   return e instanceof Error && !(e instanceof BundlerUncertain) && AA_REASON.test(e.message);
 }
+
+/** R4-01 / C7: the bundler already holds this exact op in its mempool, so resending it is not a failure. */
+const alreadyKnown = (e: unknown) => e instanceof Error && /already known|already in (the )?mempool/i.test(e.message);
 
 const fee = (v: unknown, what: string): bigint => {
   if (typeof v === "bigint") return v;
@@ -583,8 +592,8 @@ export class WalletCore {
   }
 
   /**
-   * D-01: the cancel-only leaf for a cancel once the counter has reached 1016. The lowest leaf in 1016..1023 that is
-   * unused on chain and not bound to any message by this wallet, even below the counter: a thief that spent 1023 must
+   * D-01: the cancel-only leaf for a cancel once the counter has reached 1016. A leaf in 1016..1023 that is unused on
+   * chain and not bound to any message by this wallet, even below the counter: a thief that spent 1023 must
    * not leave the owner unable to cancel after a resync or restore jumped the counter past 1024. Such a leaf can only
    * ever carry a cancel, so a skipped one is safe to use.
    */
@@ -592,9 +601,12 @@ export class WalletCore {
     const qs = Array.from({ length: CANCEL_ONLY_LEAVES }, (_, i) => CANCEL_ONLY_LEAVES_START + i);
     const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
-    const q = qs.find((x, i) => !used[i] && st.signed[x] === undefined);
-    if (q === undefined) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
-    return q!;
+    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined);
+    if (!free.length) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
+    // R4-09: in order at or above the counter; below it (skipped by a resync or restore, where another device may have
+    // a cancel in flight on the lowest one) pick at random, so two devices rarely choose the same leaf.
+    const ahead = free.filter((x) => x >= st.next);
+    return ahead.length ? ahead[0] : free[randomBelow(free.length)];
   }
 
   // ---------------------------------------------------------------- key / chain reconciliation
@@ -707,19 +719,24 @@ export class WalletCore {
       draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
       draft.callGasLimit = CANCEL_CALL_GAS;
       draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
+    } else if (mode === "propose") {
+      // R4-02: PQAccountV2.2 records a proposal in validation only after the LMS signature verifies, so a gas estimate
+      // with the dummy signature always reverts (RotationNotRecorded, 0x4bd042b4). Use fixed limits, as cancels do.
+      draft.verificationGasLimit = deploy ? VERIFICATION_GAS_WITH_DEPLOY + VERIFICATION_GAS_PROPOSE - VERIFICATION_GAS_DEPLOYED : VERIFICATION_GAS_PROPOSE;
+      draft.callGasLimit = PROPOSE_CALL_GAS;
+      draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
     } else {
       const est = await this.bundler.estimate(draft);
       const base = {
         callGasLimit: est.callGasLimit,
         preVerificationGas: est.preVerificationGas,
         verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
-          : mode === "propose" ? (est.verificationGasLimit > VERIFICATION_GAS_PROPOSE ? est.verificationGasLimit : VERIFICATION_GAS_PROPOSE)
           : draft.verificationGasLimit,
       };
       const margined = {
         callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
         preVerificationGas: (est.preVerificationGas * 11n) / 10n,
-        verificationGasLimit: deploy || mode === "propose" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
+        verificationGasLimit: deploy ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
       };
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
@@ -809,7 +826,7 @@ export class WalletCore {
    * another op, so it can no longer land), or the chain already trusts a newer key than the one that signed it. There
    * is no timer: Alto's mempool does not expire ops. releasePendingSends drops entries on the owner's explicit request.
    */
-  private async pendingCharges(account: Address, chainEpoch?: bigint): Promise<{ prefund: bigint; value: bigint }> {
+  private async pendingCharges(account: Address, chainEpoch?: bigint, exclude?: Hex): Promise<{ prefund: bigint; value: bigint }> {
     const list = await this.readPending(account);
     const keep: PendingCharge[] = [];
     let prefund = 0n, value = 0n;
@@ -820,6 +837,7 @@ export class WalletCore {
       const [used] = await this.chain.leafUsage(account, p.epoch, [p.leaf]);
       if (used) continue;
       keep.push(p);
+      if (p.hash === exclude) continue;
       prefund += p.prefund;
       value += p.value;
     }
@@ -834,11 +852,11 @@ export class WalletCore {
    * Refuses before signing when it does not. Runs for every mode, cancels included. Fails closed (PREFUND_UNAVAILABLE)
    * when the chain reader cannot report funds (D-02 / A-04).
    */
-  private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint, chainEpoch?: bigint) {
+  private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint, chainEpoch?: bigint, exclude?: Hex) {
     const readFunds = this.chain.accountFunds?.bind(this.chain);
     if (!readFunds) fail("PREFUND_UNAVAILABLE", "the chain reader cannot report the account's balance and EntryPoint deposit, so the prefund check cannot run; nothing was signed");
     const own = totalGas * maxFeePerGas;
-    const pend = await this.pendingCharges(account, chainEpoch);
+    const pend = await this.pendingCharges(account, chainEpoch, exclude);
     const prefund = own + pend.prefund;
     const f = await readFunds!(account);
     if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");
@@ -932,11 +950,22 @@ export class WalletCore {
   private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
+      let note: string | undefined;
+      if (mode !== "normal") {
+        const re = await this.rebroadcastStored(a, mode, callData);
+        if (re.result) return re.result;
+        note = re.note;
+        if (note && mode === "cancel" && !(await this.reconcile(a)).cs.pending) {
+          // The resend was refused because nothing is pending any more (for example a thief cancelled its own
+          // proposal first): a new cancel would only fail too, so sign nothing.
+          fail("INVALID_INPUT", "no rotation is pending on chain any more; nothing was signed (" + note + ")");
+        }
+      }
       const { key, cs, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
       const funds = await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n, cs.epoch);
       const charge = { prefund: funds.prefund, value: funds.value };
       const root = rootKey(key);
-      let warning: string | undefined;
+      let warning: string | undefined = note;
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
         await this.ensurePendingKey(a);
         warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
@@ -974,40 +1003,113 @@ export class WalletCore {
         return { op, q, hash };
       });
 
-      if (signed.op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to send a UserOp with maxFeePerGas 0");
-      // R4-07: write-ahead. The charge is persisted before the op leaves this process, so a crash, relaunch or MV3
-      // worker restart while it is in flight still counts it; it is dropped once the outcome is known.
-      await this.writePending(a.address, [...await this.readPending(a.address), { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
-      const settled = async () => { const l = await this.readPending(a.address); await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
-      let sent: Hex;
-      let submitError: unknown;
-      try {
-        sent = await this.bundler.send(signed.op);
-        if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash (" + sent + ")");
-      } catch (e) {
-        // D-05 / R4-06: unless the bundler definitely refused it, the signed op may have reached the bundler. Look for its
-        // receipt; if there is none, report it as pending (leaf kept used) instead of an error that invites a retry that
-        // could pay twice. A definite rejection is rethrown.
-        if (submitRejected(e)) { await settled(); throw e; }
-        submitError = e;
-        sent = signed.hash;
-      }
-      const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning };
-      const deadline = Date.now() + this.receiptTimeoutMs;
-      while (Date.now() < deadline) {
-        const r = await this.bundler.receipt(signed.hash).catch(() => null);
-        if (r) {
-          await settled();
-          return { ...base, status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
-        }
-        await sleep(this.receiptPollMs);
-      }
-      if (submitError !== undefined) {
-        const why = submitError instanceof Error ? submitError.message : String(submitError);
-        warning = [warning, "the bundler did not confirm receiving this UserOp (" + why + "); it was signed and may still land. Check its status (userOpHash " + signed.hash + ") before sending again."].filter(Boolean).join(" ");
-      }
-      return { ...base, status: "pending", ...(warning !== undefined ? { warning } : {}) } satisfies SendResult;
+      // R4-01 / C7: keep every signed rotation op so a later call resends it instead of signing on another leaf.
+      if (mode !== "normal") await putRotationOp(this.storage, root, { mode, leaf: signed.q, epoch: key.epoch, hash: signed.hash, op: signed.op, at: Date.now() });
+      return this.submitAndWait(a, key, signed, deploy, warning, charge);
     });
+  }
+
+  /**
+   * Sends a signed op (new or resent) and waits for its receipt; "pending" (leaf kept used, charge counted) if none
+   * arrives in time. R4-07: the charge is written to the persisted ledger before the op leaves this process, so a crash,
+   * relaunch or MV3 worker restart while it is in flight still counts it. A resend of a stored op reuses the ledger
+   * entry already held under its userOpHash, so a charge is never counted twice.
+   */
+  private async submitAndWait(a: AccountRecord, key: KeyRecord, signed: { op: UserOperationV07; q: number; hash: Hex }, deploy: boolean,
+    warning: string | undefined, charge: { prefund: bigint; value: bigint }, rebroadcast = false): Promise<SendResult> {
+    if (signed.op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to send a UserOp with maxFeePerGas 0");
+    const epoch = BigInt(key.epoch);
+    const held = await this.readPending(a.address);
+    const added = !held.some((p) => p.hash === signed.hash);
+    if (added) await this.writePending(a.address, [...held, { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
+    const settled = async () => { const l = await this.readPending(a.address); await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
+    let submitError: unknown;
+    try {
+      const sent = await this.bundler.send(signed.op);
+      // C3: a mismatching hash in the reply proves nothing about our op; poll for our own hash's receipt instead.
+      if (typeof sent !== "string" || sent.toLowerCase() !== signed.hash) submitError = new CoreError("BUNDLER", "bundler returned a different userOpHash (" + String(sent) + ")");
+    } catch (e) {
+      // D-05 / R4-06: unless the bundler definitely refused it, the signed op may have reached the bundler. Look for its
+      // receipt; if there is none, report it as pending (leaf kept used) instead of an error that invites a retry that
+      // could pay twice. A definite rejection is rethrown. A resent op the bundler already holds is fine. A rejected
+      // resend keeps a ledger entry it did not create: an earlier submission of the same op may still be held.
+      if (!(rebroadcast && alreadyKnown(e))) {
+        if (submitRejected(e)) { if (added) await settled(); throw e; }
+        submitError = e;
+      }
+    }
+    const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning, ...(rebroadcast ? { rebroadcast: true } : {}) };
+    const deadline = Date.now() + this.receiptTimeoutMs;
+    while (Date.now() < deadline) {
+      const r = await this.bundler.receipt(signed.hash).catch(() => null);
+      if (r) {
+        await settled();
+        return { ...base, status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+      }
+      await sleep(this.receiptPollMs);
+    }
+    if (submitError !== undefined) {
+      const why = submitError instanceof Error ? submitError.message : String(submitError);
+      warning = [warning, "the bundler did not confirm receiving this UserOp (" + why + "); it was signed and may still land. Check its status (userOpHash " + signed.hash + ") before sending again."].filter(Boolean).join(" ");
+    }
+    return { ...base, status: "pending", ...(warning !== undefined ? { warning } : {}) } satisfies SendResult;
+  }
+
+
+  /**
+   * R4-01 / C7: before a new rotation op is signed, resend this wallet's stored op of the same kind and call data,
+   * byte for byte (no new signature), while its leaf is still unused on chain. A cancel that lost a race to a thief's
+   * cancel becomes valid again once the thief re-proposes, so it costs the owner no further leaf. Stored ops whose leaf
+   * is used on chain are dropped. Returns result null when nothing was resent; note says why a new op is needed.
+   */
+  private async rebroadcastStored(a: AccountRecord, mode: Exclude<SendMode, "normal">, callData: Hex): Promise<{ result: SendResult | null; note?: string }> {
+    const { key: active, cs } = await this.reconcile(a);
+    let key = active;
+    if (mode === "finalize") {
+      const p = a.keys.find((k) => k.status === "pending");
+      if (!p || !cs.deployed || !cs.pending || !eqHex(cs.pending.root, p.root)) return { result: null };
+      key = p;
+    }
+    const root = rootKey(key);
+    const all = await loadRotationOps(this.storage, root);
+    if (!all.length) return { result: null };
+    const used = await this.chain.leafUsage(a.address, BigInt(key.epoch), all.map((o) => o.leaf));
+    if (used.length !== all.length) fail("CHAIN", "incomplete leaf usage reply");
+    const live = all.filter((_, i) => !used[i]);
+    if (live.length !== all.length) await saveRotationOps(this.storage, root, live);
+    const l = await this.session().leaves.load(root);
+    if (l.status !== "ok") return { result: null };
+    const pk = { lmsType: WALLET_LMS.type, lmotsType: WALLET_LMOTS.type, I: hexToBytes(key.I.slice(2)), root: hexToBytes(key.root.slice(2)) };
+    const usable = live.filter((o) => {
+      if (o.mode !== mode || o.epoch !== key.epoch || o.op.callData.toLowerCase() !== callData.toLowerCase()) return false;
+      if (!eqHex(o.op.sender, a.address) || o.op.nonce !== nonceForLeaf(BigInt(key.epoch), o.leaf) || o.op.maxFeePerGas <= 0n) return false;
+      if (l.state.signed[o.leaf] !== o.hash.slice(2)) return false;
+      if ((userOpHash({ ...o.op, signature: "0x" }, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex) !== o.hash) return false;
+      try { return lmsVerify(pk, hexToBytes(o.hash.slice(2)), hexToBytes(o.op.signature.slice(2))); } catch { return false; }
+    });
+    if (!usable.length) return { result: null };
+    usable.sort((x, y) => x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1);
+    const o = usable[0];
+    const price = await this.bundler.gasPrice();
+    const nowFee = fee(price?.maxFeePerGas, "maxFeePerGas"), nowTip = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
+    if (nowFee > o.op.maxFeePerGas || nowTip > o.op.maxPriorityFeePerGas) {
+      return { result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed; the earlier one may still land." };
+    }
+    // The resent op's own ledger entry (if any) is left in place and excluded here, so its charge is counted once.
+    const funds = await this.checkPrefund(a.address, o.op.callGasLimit + o.op.verificationGasLimit + o.op.preVerificationGas, o.op.maxFeePerGas, 0n, cs.epoch, o.hash);
+    const charge = { prefund: funds.prefund, value: funds.value };
+    // A cancel refused while a rotation is pending again (a thief cancelled and re-proposed between our reads and the
+    // bundler's check) is resent a few times: each such round costs the thief a proposal leaf and the owner nothing.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return { result: await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, false, undefined, charge, true) };
+      } catch (e) {
+        const why = e instanceof Error ? e.message : String(e);
+        const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
+          && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
+        if (!retry) return { result: null, note: "the bundler refused to resend the earlier signed " + mode + " on leaf " + o.leaf + " (" + why + "), so a new one was signed." };
+      }
+    }
   }
 
 
@@ -1092,6 +1194,9 @@ export class WalletCore {
     if (plan.phase === "not-proposed") {
       const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });
       const sentRaw = await this.sendCall(a, data, "propose");
+      if (sentRaw.status === "pending") {
+        return { ...out("propose-pending", sentRaw), message: "the proposal was submitted but no receipt arrived yet; it is not confirmed on chain. Call executeRotation again later: it resends the same signed proposal while it can still land, instead of using another proposal leaf." };
+      }
       if (sentRaw.status === "reverted") {
         // V2.2: validation records the proposal; if execution fails (e.g. out of gas) it stays half-pending.
         const { cs } = await this.reconcile(a);

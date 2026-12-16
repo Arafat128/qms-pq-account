@@ -50,7 +50,7 @@ async function d01Thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any)
 
 describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023", () => {
   for (const variant of ["relaunch", "restore"] as const) {
-    it(`${variant}: the cancel lands on the lowest free cancel-only leaf (1016), not KEYS_EXHAUSTED`, async () => {
+    it(`${variant}: the cancel lands on a free cancel-only leaf below the counter, not KEYS_EXHAUSTED`, async () => {
       const { net, storage, a, backup, key, acct } = await setup();
       await d01Thief(net, key, a);
       expect(acct.pending).toMatchObject({ root: FOREIGN2.root });
@@ -60,7 +60,9 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
       const id = w2.listAccounts()[0].id;
       expect((await w2.getPendingRotation(id)).phase).toBe("foreign-pending");
       const r = await w2.cancelRotation(id);
-      expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+      expect(r.status).toBe("included");
+      expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
+      expect(r.leaf).toBeLessThan(1023);
       expect(acct.pending).toBeNull();
       expect(net.reuse).toEqual([]);
     });
@@ -73,7 +75,10 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     await thief(net, key, a, NORMAL_LEAVES + 2, proposeData());
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
-    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1017 });
+    const r = await w2.cancelRotation(a.id);
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThan(1016);
+    expect(r.leaf).toBeLessThan(1023);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -91,26 +96,33 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
 });
 
 describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves", () => {
-  it("each rejected cancel burns only the leaf it signed; after a resync the next cancel still finds a free cancel-only leaf", async () => {
+  it("a rejected cancel burns only the leaf it signed; a later call resends that stored op instead of signing more leaves", async () => {
     const { net, storage, a, key, acct } = await setup();
     await d01Thief(net, key, a);
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     const signedLeaves: number[] = [];
     const realSend = net.send.bind(net);
-    let reject = 3;
+    let reject = true;
     net.send = async (op) => {
       if (op.callData === cancelData()) signedLeaves.push(Number((op.nonce >> 64n) & 0xffffffffn));
-      if (op.callData === cancelData() && reject > 0) { reject--; throw new Error("bundler rejected the UserOp: AA24 signature error"); }
+      if (op.callData === cancelData() && reject) throw new Error("bundler rejected the UserOp: AA24 signature error");
       return realSend(op);
     };
-    for (let i = 0; i < 3; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
-    expect(signedLeaves).toEqual([1016, 1017, 1018]);
-    for (const q of [1016, 1017, 1018]) expect(await used(net, a, q)).toBe(false);
+    for (let i = 0; i < 2; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
+    // call 1 signs one leaf; call 2 resends it (refused again, retried while the rotation is pending), then signs one
+    // more leaf: 2 bound leaves.
+    const distinct = [...new Set(signedLeaves)];
+    expect(signedLeaves.length).toBeGreaterThanOrEqual(3);
+    expect(distinct.length).toBe(2);
+    for (const q of distinct) expect(await used(net, a, q)).toBe(false);
+    reject = false;
     const w3 = newWallet(storage, net);
     await w3.unlock(PASS);
-    expect(await w3.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1019 });
-    expect(signedLeaves).toEqual([1016, 1017, 1018, 1019]);
+    const r = await w3.cancelRotation(a.id);
+    expect(r).toMatchObject({ status: "included", rebroadcast: true });
+    expect(distinct).toContain(r.leaf);
+    expect([...new Set(signedLeaves)].length).toBe(2);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
