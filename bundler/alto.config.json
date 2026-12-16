@@ -7,7 +7,7 @@
   "refilling-wallets": false,
   "deploy-simulations-contract": true,
   "code-override-support": true,
-  "max-gas-per-user-op": "3000000",
+  "max-gas-per-user-op": "7000000",
   "mempool-max-parallel-ops": 16,
   "log-level": "info",
   "public-client-log-level": "warn"

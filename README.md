@@ -68,6 +68,14 @@ with EntryPoint v0.7. Configuration is in `bundler/alto.config.json`.
   (`deploy-simulations-contract: true`), for about 0.0018 QMS. The EntryPoint v0.7 simulation contract is at
   [`0xF9eF0B23…9174`](https://testnet.qmsscan.io/address/0xF9eF0B236f3B3152eBB1E303b8665ffCE3109174) and the Pimlico
   simulation contract at [`0xB27a5572…cF62`](https://testnet.qmsscan.io/address/0xB27a55727307Fd15F356a6C21b1836DDed12cF62).
+* **Per-operation gas ceiling: 7M.** Alto rejects any UserOp whose AA95 gas floor (all limits, scaled by the 105%
+  executor multiplier) exceeds `max-gas-per-user-op`. A wallet's first UserOp deploys its PQAccountV2 through
+  `initCode` (about 3.7M gas for the deployment, on top of validation and the call), which did not fit the old 3M
+  ceiling. The ceiling is now 7M: it fits the wallet core's own 6M hard cap per UserOp with the multiplier's headroom,
+  stays far below the 36M QMS block gas limit and the 16M bundle limit, and changes nothing for ordinary operations
+  (about 0.3M). The fee is still bounded on chain: PQAccountV2 rejects any UserOp whose maximum cost exceeds its gas
+  cost cap (0.01 QMS by default), and the wallet checks the same bound before signing. This keeps the extension
+  free of any ECDSA key: no separate funded EOA is needed to deploy the account.
 * **Network exposure.** Alto 0.0.21 always listens on all interfaces (port 4337). Keep that port closed to other
   machines with the host firewall; the demo service only talks to it over `127.0.0.1`.
 
