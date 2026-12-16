@@ -6,7 +6,9 @@ import {
   parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
-import { parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { classifyPrefund } from "./funds";
+import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
 import { createWatchChain, foreignByHash, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
@@ -30,7 +32,7 @@ interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
 interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null }
 
-const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL };
+const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
 const ACTIVITY_LIMIT = 200;
 const FIRST_ACCOUNT_LABEL = "Main";
@@ -50,7 +52,7 @@ const onKdfProgress = (f: number) => {
   for (const p of kdfPorts) { try { p.postMessage({ kdf: f }); } catch { kdfPorts.delete(p); } }
 };
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== KDF_PORT || port.sender?.id !== chrome.runtime.id) { port.disconnect(); return; }
+  if (port.name !== KDF_PORT || !port.sender || !isTrustedSender(port.sender)) { port.disconnect(); return; }
   kdfPorts.add(port);
   port.onDisconnect.addListener(() => kdfPorts.delete(port));
 });
@@ -61,6 +63,17 @@ const core = createWalletCore(deps);
 const chain = createChainReader(deps);
 const watchChain = createWatchChain(network);
 const reviews = new Map<string, PendingReview>();
+
+const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
+const UI_PAGES = ["popup.html", "onboarding.html"].map((p) => chrome.runtime.getURL(p));
+
+function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
+  if (sender.id !== chrome.runtime.id || typeof sender.url !== "string") return false;
+  if (sender.origin !== undefined && sender.origin !== EXTENSION_ORIGIN) return false;
+  const page = sender.url.split(/[?#]/)[0];
+  return UI_PAGES.includes(page ?? "");
+}
+
 
 const ready = (async () => {
   const saved = await ext.get<Partial<SettingsView>>("settings");
@@ -299,9 +312,14 @@ const handlers: Handlers = {
     const total = valueWei + quote.maxCostWei;
     // The core's prefund check is authoritative: it counts the EntryPoint deposit and this account's sends that may
     // still land. The send itself runs the same check again before signing.
-    const fundsProblem = quote.prefund.ok ? null : quote.prefund.code === "PREFUND_UNAVAILABLE" ? "unavailable" as const : "insufficient" as const;
+    const fundsProblem = classifyPrefund(quote.prefund);
     const insufficient = fundsProblem !== null;
-    const pendingHeldWei = quote.prefund.ok ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei : 0n;
+    // When short, the core's refusal does not report the held amount, so read the pending sends it counted.
+    const pendingHeldWei = quote.prefund.ok
+      ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei
+      : fundsProblem === "insufficient"
+        ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
+        : 0n;
     const reviewId = randomHex(16);
     const expiresAt = Date.now() + REVIEW_TTL_MS;
     reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
@@ -310,7 +328,7 @@ const handlers: Handlers = {
       valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
       totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
       deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
-      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self },
+      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: !self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own]) },
     };
   },
 
@@ -458,7 +476,7 @@ const handlers: Handlers = {
     await exclusive(async () => {
       await core.putAppData("watch", JSON.stringify(drop(await readSealed<WatchState>("watch", {}))));
       const snap = await readSnapshot();
-      if (snap) { drop(snap.state); await session().set({ [SNAPSHOT_KEY]: snap }); }
+      if (snap) { drop(snap.state); await writeSnapshot(snap); }
     });
     await clearWatchNotification(accountId, kind);
     return securityAlertsView();
@@ -510,8 +528,14 @@ const handlers: Handlers = {
       const id = await fetchChainId(next.rpcUrl).catch(() => null);
       if (id !== CHAIN_ID) throw new UserError("WRONG_CHAIN", `That RPC is not QMS Testnet 2 (chain ${CHAIN_ID})`);
     }
+    if (req.watchAfterRestart !== undefined) next.watchAfterRestart = req.watchAfterRestart;
+    const persistChanged = next.watchAfterRestart !== settings.watchAfterRestart;
     settings = next;
     await ext.set("settings", next);
+    if (persistChanged) await exclusive(async () => {
+      if (!next.watchAfterRestart) await ext.remove(PERSIST_KEY);
+      else { const snap = await readSnapshot(); if (snap) await writeSnapshot(snap); }
+    });
     touch();
     return { ...settings };
   },
@@ -520,16 +544,13 @@ const handlers: Handlers = {
 
 // ---- R-01 security watch ------------------------------------------------------
 // While unlocked, the per-account baseline and alerts live in the encrypted sidecar ("watch"). For checks while locked,
-// a snapshot (addresses, counters, prepared-key public values, alerts) is kept only in chrome.storage.session: memory
-// only, cleared when the browser closes, never written to disk. Nothing about accounts goes into plaintext local storage.
+// a snapshot (addresses, counters, prepared-key public values, alerts) is kept in chrome.storage.session. R5: with
+// watchAfterRestart on (default), a label-free copy also goes to local storage so the locked watch survives a browser
+// restart (see watchPersist.ts). It never holds key material, labels, amounts, recipients or history.
 const WATCH_ALARM = "qms-security-watch";
 const WATCH_PERIOD_MIN = 5;
 const SNAPSHOT_KEY = "watchSnapshot";
-interface WatchSnapshot {
-  state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number;
-  /** B-05: the foreign proposal seen at the last successful check per account (null: none pending then). */
-  foreignSeen?: Record<string, ForeignSeen | null>;
-}
+const PERSIST_KEY = "watchPersist";
 /** foreignSeen of the run in progress, saved with the snapshot. */
 let foreignSeenRun: Record<string, ForeignSeen | null> = {};
 const session = () => chrome.storage.session;
@@ -570,13 +591,35 @@ async function localAccounts(): Promise<LocalAccount[]> {
 }
 
 async function readSnapshot(): Promise<WatchSnapshot | null> {
-  return ((await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined) ?? null;
+  const s = (await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined;
+  if (s) return s;
+  await ready;
+  if (!settings.watchAfterRestart) return null;
+  // After a browser restart: rebuild from the label-free local copy (malformed copies are ignored, fail closed).
+  const restored = fromPersisted(await ext.get(PERSIST_KEY));
+  if (restored) await session().set({ [SNAPSHOT_KEY]: restored });
+  return restored;
+}
+
+async function writeSnapshot(snap: WatchSnapshot) {
+  await session().set({ [SNAPSHOT_KEY]: snap });
+  if (settings.watchAfterRestart) await ext.set(PERSIST_KEY, toPersisted(snap));
+  await showBadge(Object.values(snap.state).flatMap((w) => w.alerts));
+}
+
+async function showBadge(alerts: SecurityAlert[]) {
+  const b = badgeFor(alerts);
+  try {
+    await chrome.action.setBadgeText({ text: b.text });
+    if (b.text) await chrome.action.setBadgeBackgroundColor({ color: b.color });
+    await chrome.action.setTitle({ title: b.text ? "QMS Quantum Wallet: security alert" : "QMS Quantum Wallet" });
+  } catch { /* no toolbar */ }
 }
 
 async function saveWatch(state: WatchState, accounts: LocalAccount[], notified: string[], checkedAt: number) {
   await core.putAppData("watch", JSON.stringify(state));
   const snap: WatchSnapshot = { state, accounts: accounts.map(({ id, label, address, pendingKey }) => ({ id, label, address, pendingKey })), notified, checkedAt, foreignSeen: foreignSeenRun };
-  await session().set({ [SNAPSHOT_KEY]: snap });
+  await writeSnapshot(snap);
 }
 
 async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<string[]> {
@@ -704,6 +747,8 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
           state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: w.burnAck ?? state[id]!.burnAck ?? null };
         }
       }
+      // Alerts raised from the restart copy name accounts by address; put this wallet's labels back.
+      Object.assign(state, relabel(state, Object.fromEntries(accounts.map((x) => [x.id, x.label]))));
       for (const local of accounts) {
         const r = await checkAccount({ ...local }, state[local.id], false, now);
         state[local.id] = r.watch;
@@ -729,7 +774,7 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
     snap.notified = await notifyNew(Object.values(snap.state).flatMap((w) => w.alerts), prevNotified);
     if (allOk) snap.checkedAt = Date.now();
     snap.foreignSeen = foreignSeenRun;
-    await session().set({ [SNAPSHOT_KEY]: snap });
+    await writeSnapshot(snap);
   };
   watchRun = (watchRun ?? Promise.resolve()).then(run, run).catch((e) => { console.warn("watch run failed", String(e?.message ?? e)); });
   return watchRun;
@@ -740,7 +785,7 @@ async function forgetForeignNotification(id: string) {
   if (!snap) return;
   snap.notified = snap.notified.filter((k) => !k.startsWith(id + ":foreign-rotation:"));
   if (snap.foreignSeen) snap.foreignSeen[id] = null;
-  await session().set({ [SNAPSHOT_KEY]: snap });
+  await writeSnapshot(snap);
   await clearWatchNotification(id, "foreign-rotation");
 }
 /** B-05: after a cancel, re-read the chain; a re-proposal (possibly in the same block) must not be reported as "cancelled". */
@@ -782,11 +827,22 @@ async function clearWatchNotification(accountId: string, kind: string) {
   try { await chrome.notifications.clear("qms-watch:" + accountId + ":" + kind); } catch { /* none */ }
 }
 
-function scheduleWatch() {
-  void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes: WATCH_PERIOD_MIN });
+function scheduleWatch(delayInMinutes = WATCH_PERIOD_MIN) {
+  void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes });
 }
+/** Every service-worker start: re-arm the alarm if the browser dropped it, and show the badge for alerts on record. */
+async function onWake() {
+  try {
+    const a = await chrome.alarms.get(WATCH_ALARM);
+    if (!a || a.periodInMinutes !== WATCH_PERIOD_MIN) scheduleWatch(1);
+  } catch { scheduleWatch(1); }
+  const snap = await readSnapshot().catch(() => null);
+  if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts));
+}
+void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
-chrome.runtime.onStartup.addListener(() => scheduleWatch());
+// Browser start: alarms may not survive a restart, so re-arm, and check right away from the restart copy (locked).
+chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); });
 chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === WATCH_ALARM) void runWatch(); });
 
 async function openWallet(accountId: string, action: "cancel" | "review") {
@@ -824,15 +880,6 @@ function toError(e: unknown): Response {
   return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again." };
 }
 
-const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
-const UI_PAGES = ["popup.html", "onboarding.html"].map((p) => chrome.runtime.getURL(p));
-
-function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
-  if (sender.id !== chrome.runtime.id || typeof sender.url !== "string") return false;
-  if (sender.origin !== undefined && sender.origin !== EXTENSION_ORIGIN) return false;
-  const page = sender.url.split(/[?#]/)[0];
-  return UI_PAGES.includes(page ?? "");
-}
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (!isTrustedSender(sender)) return false;

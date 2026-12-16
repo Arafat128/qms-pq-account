@@ -6,6 +6,7 @@ import { api, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { Button, Row, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
+import { pendingSendsSummary, RELEASE_WARNING, releasedToast, WATCH_RESTART_HINT } from "../../copy";
 
 export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => void; onLock: () => void }) {
   const [s, setS] = useState<SettingsView | null>(null);
@@ -22,7 +23,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
     setReleasing("busy");
     try {
       const r = await api({ type: "releasePendingSends", confirm: true });
-      toast(r.released === 1 ? "Released 1 pending send" : "Released " + r.released + " pending sends");
+      toast(releasedToast(r.released));
       await loadPending();
     } catch (e) { setError(errorText(e)); } finally { setReleasing(null); }
   };
@@ -33,6 +34,11 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
   const setLock = async (m: number) => {
     setError(null);
     try { setS(await api({ type: "updateSettings", autoLockMinutes: m })); onSaved(); toast(`Auto-lock set to ${m} min`); } catch (e) { setError(errorText(e)); }
+  };
+
+  const setWatch = async (on: boolean) => {
+    setError(null);
+    try { setS(await api({ type: "updateSettings", watchAfterRestart: on })); toast(on ? "Security watch kept after restart" : "Security watch stops at browser close"); } catch (e) { setError(errorText(e)); }
   };
 
   const saveUrls = () => {
@@ -81,10 +87,10 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
       {pending && pending.items.length > 0 && (
         <section className="card tight stack-sm" data-testid="pending-sends">
           <span className="eyebrow">Pending sends</span>
-          <p className="micro">{pending.items.length === 1 ? "1 earlier send has" : pending.items.length + " earlier sends have"} no confirmation yet. Their maximum cost stays reserved from your balance until they land or can no longer land.</p>
+          <p className="micro">{pendingSendsSummary(pending.items.length)}</p>
           {releasing === "confirm" ? (
             <>
-              <p className="micro">Only release them if you're sure they can't be included any more (for example, you checked them on the explorer). If one still lands, a later send can fail on chain and use up a one-time signature.</p>
+              <p className="micro" data-testid="release-warning">{RELEASE_WARNING}</p>
               <div className="row gap">
                 <Button variant="soft" onClick={() => setReleasing(null)}>Keep them</Button>
                 <Button variant="danger" onClick={() => void release()} data-testid="release-pending-confirm">Release</Button>
@@ -98,6 +104,10 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
       {error && <p className="err" role="alert" data-testid="settings-error">{error}</p>}
       <section className="card tight stack-sm">
         <span className="eyebrow">Security</span>
+        <label className="check" data-testid="watch-restart">
+          <input type="checkbox" checked={s?.watchAfterRestart ?? true} disabled={!s} onChange={(e) => void setWatch(e.target.checked)} />
+          <span>Keep watching after a browser restart<br /><span className="micro">{WATCH_RESTART_HINT}</span></span>
+        </label>
         <div className="sec-line"><Icon name="globeOff" size={16} />No website can connect to this wallet. dApp access is off by design in this version.</div>
         <div className="sec-line"><Icon name="atom" size={16} />Transactions are signed with LMS, a hash-based post-quantum signature.</div>
         <button className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>

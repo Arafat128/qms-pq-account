@@ -71,3 +71,16 @@ export function validateServiceUrl(input: string): UrlCheck {
 export const shortAddress = (a: string) => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 export const shortHash = (h: string) => (h.length > 18 ? `${h.slice(0, 10)}…${h.slice(-6)}` : h);
 export const chunkAddress = (a: string) => [a.slice(0, 2), ...(a.slice(2).match(/.{1,4}/g) ?? [])];
+
+/**
+ * Address poisoning: a different address whose first and last 4 hex characters match a known one. Wallets that show
+ * shortened addresses make these look identical, so the review flags them.
+ */
+export function isLookalike(candidate: string, known: string[]): boolean {
+  const c = candidate.toLowerCase();
+  if (!HEX_ADDRESS.test(c)) return false;
+  return known.some((k) => {
+    const x = k.toLowerCase();
+    return HEX_ADDRESS.test(x) && x !== c && x.slice(2, 6) === c.slice(2, 6) && x.slice(-4) === c.slice(-4);
+  });
+}

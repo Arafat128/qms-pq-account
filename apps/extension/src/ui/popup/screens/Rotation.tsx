@@ -6,32 +6,13 @@ import { api, errorText, ApiError } from "../../api";
 import { Button, Countdown, LeafRing, Notice, Row } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { ScreenHead } from "./Send";
+import { stepHints, stepTitle, stepTone } from "../../copy";
 
 const PHASE_LABEL = {
   "not-proposed": "No rotation pending", proposed: "Waiting for the security delay", ready: "Ready to activate", "foreign-pending": "Unknown key proposed",
   "half-pending": "Proposal stuck: delay not started", "foreign-half-pending": "Unknown key recorded",
 } as const;
 const FOREIGN = new Set(["foreign-pending", "foreign-half-pending"]);
-
-function stepTone(s: RotationStepView): "ok" | "info" | "warn" | "danger" {
-  if (s.phase === "finalize-failed") return "danger";
-  if (s.phase === "half-pending" || s.phase === "finalize-pending" || s.phase === "propose-pending") return "warn";
-  if (s.phase === "propose-cleared" || s.phase === "cancelled-but-repending") return "danger";
-  if (s.phase === "proposed" && s.executeAfter === null) return "warn";
-  return s.pending ? "info" : "ok";
-}
-
-function stepTitle(s: RotationStepView): string {
-  if (s.phase === "finalize-failed") return "New key not activated";
-  if (s.phase === "half-pending") return "Proposal recorded, delay not started";
-  if (s.phase === "finalize-pending") return "Activation submitted, not confirmed";
-  if (s.phase === "propose-pending") return "Proposal submitted, not confirmed";
-  if (s.phase === "propose-cleared") return "Rotation not proposed";
-  if (s.phase === "cancelled-but-repending") return "Cancelled, but a rotation is pending again";
-  if (s.pending) return s.phase === "finalized" ? "Activation submitted" : s.phase === "cancelled" ? "Cancel submitted" : "Proposal submitted";
-  if (s.phase === "proposed") return s.executeAfter === null ? "Proposal not confirmed" : "Rotation proposed";
-  return s.phase === "cancelled" ? "Rotation cancelled" : "New key active";
-}
 
 export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; onDone: () => void }) {
   const [view, setView] = useState<RotationView | null>(null);
@@ -106,9 +87,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           <span data-testid="rotation-step">
             {step.txHash ? <a href={txUrl(step.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(step.txHash)}</a> : "Waiting for inclusion."}
             {step.message ? " " + step.message : null}
-            {step.phase === "half-pending" ? " The security delay didn't start. Cancel it, then start the rotation again." : null}
-            {step.phase === "finalized" && !step.pending ? " Make a fresh backup now." : null}
-            {step.pending ? " Submitted; not included yet. Check again in a minute." : null}
+            {stepHints(step).map((h) => " " + h).join("")}
           </span>
         </Notice>
       )}

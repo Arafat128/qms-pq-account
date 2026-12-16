@@ -21,7 +21,7 @@ export type Request =
   | { type: "executeRotation" }
   | { type: "cancelRotation" }
   | { type: "getSettings" }
-  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string }
+  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string; watchAfterRestart?: boolean }
   | { type: "getSecurityAlerts" }
   | { type: "checkSecurity" }
   | { type: "dismissSecurityAlert"; accountId: string; kind: AlertKind }
@@ -55,7 +55,8 @@ export interface ReviewView {
   /** Prefund plus value of this account's earlier sends that may still land, held against its balance (wei). */
   pendingHeldWei: string;
   remainingTodayWei: string | null;
-  warnings: { newRecipient: boolean; contract: boolean; self: boolean };
+  /** lookalike: not a known address, but its first and last characters match one this wallet sent to or owns (address poisoning). */
+  warnings: { newRecipient: boolean; contract: boolean; self: boolean; lookalike: boolean };
 }
 export type SendStatus = "included" | "reverted" | "pending";
 export interface SentView {
@@ -90,9 +91,10 @@ export interface SecurityAlertView {
   /** 0: half-pending (recorded, delay not started). */
   executeAfter: number | null; chainTime: number | null; extraUses: number;
 }
-/** locked: the wallet is locked, so alerts come from the in-memory snapshot of the last unlocked check. */
+/** locked: the wallet is locked, so alerts come from the snapshot of the last unlocked check (kept across restarts when watchAfterRestart is on). */
 export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: number | null; locked: boolean; watching: boolean }
-export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string }
+/** watchAfterRestart: the locked security watch keeps a label-free copy in local storage so it survives a browser restart. */
+export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string; watchAfterRestart: boolean }
 
 export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
@@ -139,7 +141,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   send: { reviewId: { check: reviewId } },
   exportBackup: { passphrase: { check: passphrase } },
   importBackup: { blob: { check: blob }, passphrase: { check: passphrase }, merge: { check: bool } },
-  updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true } },
+  updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true }, watchAfterRestart: { check: bool, optional: true } },
 };
 
 export function parseRequest(input: unknown): Request | null {

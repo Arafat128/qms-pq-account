@@ -7,6 +7,7 @@ import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
 import { useNow } from "../../hooks";
 import type { Nav } from "../PopupApp";
+import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 
 function ScreenHead({ title, onBack }: { title: string; onBack: () => void }) {
   return (
@@ -86,7 +87,8 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
 }
 
 export function Review({ review, nav, to, amount }: { review: ReviewView; nav: Nav; to: string; amount: string }) {
-  const [ack, setAck] = useState(!review.warnings.newRecipient);
+  const [ack, setAck] = useState(!review.warnings.newRecipient && !review.warnings.lookalike);
+  const funds = fundsNotice(review);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const now = useNow();
@@ -119,6 +121,11 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
           <AddressBlock address={review.to} />
         </div>
       </div>
+      {review.warnings.lookalike && (
+        <Notice tone="danger" title="Look-alike address" icon="alert">
+          <span data-testid="lookalike">{LOOKALIKE_WARNING}</span>
+        </Notice>
+      )}
       {review.warnings.newRecipient && (
         <Notice tone="warn" title="New recipient" icon="alert">
           You haven't sent to this address before. Check every character against a trusted source. Scammers use look-alike addresses.
@@ -143,9 +150,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
         </Notice>
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
-      {review.insufficient && (review.fundsProblem === "unavailable"
-        ? <Notice tone="danger" title="Balance unavailable">Couldn't read this account's balance from the network. Try again in a moment.</Notice>
-        : <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee{BigInt(review.pendingHeldWei) > 0n ? " and your sends that are still pending" : ""}.</Notice>)}
+      {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
       {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
