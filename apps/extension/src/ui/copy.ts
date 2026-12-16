@@ -48,7 +48,7 @@ export const RELEASE_WARNING = "Only release them if you're sure they can't be i
 
 export const releasedToast = (n: number) => (n === 0 ? "No pending sends to release" : n === 1 ? "Released 1 pending send" : "Released " + n + " pending sends");
 
-export const LOOKALIKE_WARNING = "This address starts and ends like one you've used before, but the middle is different. This is how address-poisoning scams work. Copy the address again from a trusted source.";
+export const LOOKALIKE_WARNING = "This address looks a lot like one you've used before, but it isn't the same. This is how address-poisoning scams work. Copy the address again from a trusted source.";
 
 export const WATCH_RESTART_HINT = "Keeps the security watch running after you restart the browser, even while the wallet is locked. Your account addresses (public, never keys or labels) are saved on this device for that.";
 
