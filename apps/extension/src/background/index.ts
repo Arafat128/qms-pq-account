@@ -13,13 +13,14 @@ class UserError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
 }
 
-interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; knownRecipients: string[]; restoredAt: number | null }
+// Plaintext metadata holds no addresses, labels, amounts or history (QMS-05): those live in the encrypted vault or its sidecar.
+interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; restoredAt: number | null }
 interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
 interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean }
 
 const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL };
-const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, knownRecipients: [], restoredAt: null };
+const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
 const ACTIVITY_LIMIT = 200;
 const FIRST_ACCOUNT_LABEL = "Main";
 
@@ -115,10 +116,17 @@ async function activeAccountId(): Promise<string> {
 
 const labelOf = (id: string) => core.listAccounts().find((a) => a.id === id)?.label ?? "Account";
 
+async function readSealed<T>(name: string, fallback: T): Promise<T> {
+  const raw = await core.getAppData(name);
+  if (!raw) return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
+}
+const activityKey = (accountId: string) => `activity:${accountId}`;
+const knownRecipients = () => readSealed<string[]>("recipients", []);
+
 async function recordActivity(accountId: string, item: ActivityItem) {
-  const key = `activity:${accountId}`;
-  const list = (await ext.get<ActivityItem[]>(key)) ?? [];
-  await ext.set(key, [item, ...list].slice(0, ACTIVITY_LIMIT));
+  const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
+  await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
 }
 
 const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, remaining: l.remaining, mustRotate: l.mustRotate });
@@ -231,7 +239,7 @@ const handlers: Handlers = {
     const valueWei = parseAmount(amount);
     if (valueWei === null || valueWei <= 0n) throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero");
     const from = core.getAddress(id);
-    const [leaf, status, meta] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id), getMeta()]);
+    const [leaf, status, known] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id), knownRecipients()]);
     if (leaf.mustRotate) throw new CoreError("KEYS_EXHAUSTED", "ordinary leaves used up");
     if (status.rotation.phase === "foreign-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
     if (!status.keyHeld) throw new CoreError("KEY_MISMATCH", "chain key not held");
@@ -254,7 +262,7 @@ const handlers: Handlers = {
       valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
       totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, nextLeaf: quote.leaf, expiresAt,
       deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
-      warnings: { newRecipient: !self && !meta.knownRecipients.includes(lower) && !own.includes(lower), contract, self },
+      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self },
     };
   },
 
@@ -271,8 +279,8 @@ const handlers: Handlers = {
     touch();
     const to = review.params.to.toLowerCase();
     if (res.status === "included") {
-      const fresh = await getMeta();
-      if (!fresh.knownRecipients.includes(to)) await putMeta({ ...fresh, knownRecipients: [...fresh.knownRecipients, to].slice(-500) });
+      const known = await knownRecipients();
+      if (!known.includes(to)) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500)));
     }
     await recordActivity(id, { kind: "send", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount };
@@ -280,7 +288,7 @@ const handlers: Handlers = {
 
   async getActivity() {
     const id = await activeAccountId();
-    return (await ext.get<ActivityItem[]>(`activity:${id}`)) ?? [];
+    return readSealed<ActivityItem[]>(activityKey(id), []);
   },
 
   async exportBackup({ passphrase }) {
