@@ -7,7 +7,7 @@ import { AA_REASON, RpcBundlerClient, RpcChainReader, type AccountChainState, ty
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
@@ -35,6 +35,12 @@ export interface WalletCoreOptions {
   safetyMargin?: number;
   /** Refuse any UserOp whose maximum gas cost (all limits x maxFeePerGas) exceeds this. Default 0.01 QMS (the PQAccountV2 default cap). */
   maxGasCostWei?: bigint;
+  /**
+   * Cap for rotation-safety UserOps (propose, cancel, finalize), kept separate so a fee spike never blocks an emergency
+   * cancel. Default 0.05 QMS (PQAccountV2.3 ROTATION_GAS_COST_CAP_GWEI). The account's on-chain cap for these ops
+   * still applies (rotationGasCostCapGwei on V2.3, the normal gasCostCapGwei on V2.2).
+   */
+  maxRotationGasCostWei?: bigint;
   receiptTimeoutMs?: number;
   receiptPollMs?: number;
   /** Random extra leaf skip on every backup import, in [0, span). Default 128. Tests may pass 0. */
@@ -73,8 +79,10 @@ export interface LeafStatus {
   /** Leaves of the active key consumed locally (signed, burned or skipped). */
   used: number;
   total: number;
-  /** used >= 90% of 1024: propose a rotation now (the security delay is 48 h by default). */
+  /** used >= 900 (WARN_AT): propose a rotation now (the security delay is 48 h by default). */
   warn: boolean;
+  /** used >= 960 (ROTATE_URGENT_AT): only a few ordinary sends are left before 1008; rotate now. */
+  urgent: boolean;
   /** Leaves still usable for ordinary operations (below 1008). */
   remaining: number;
   normalLimit: number; reservedLeaves: number; mustRotate: boolean; epoch: number; pendingRotation: boolean; backupStale: boolean;
@@ -124,6 +132,19 @@ export interface GasQuote {
   prefund: PrefundStatus;
 }
 
+/** R5 gas: fee caps the wallet applies (getGasCaps). All values in wei or gas. */
+export interface GasCaps {
+  /** Ordinary sends: the lower of the wallet's maxGasCostWei and the account's gasCostCapGwei. */
+  normalCapWei: bigint;
+  /** Propose, cancel and finalize: the lower of the wallet's maxRotationGasCostWei and what the account accepts. */
+  rotationCapWei: bigint;
+  /** true when the account has its own on-chain rotation cap (V2.3); false on V2.2, where the normal cap binds rotation ops too. */
+  onChainRotationCap: boolean;
+  cancelGas: bigint; proposeGas: bigint;
+  /** Highest maxFeePerGas at which a cancel / a propose still fits rotationCapWei. */
+  cancelMaxFeePerGas: bigint; proposeMaxFeePerGas: bigint;
+}
+
 export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
 
 /**
@@ -139,8 +160,8 @@ export interface PendingRotationStatus {
 
 export interface RotationPlan {
   accountId: string; address: Address; currentEpoch: number; nextEpoch: number; newI: Hex; newRoot: Hex;
-  used: number; total: number; remaining: number; warn: boolean; mustRotate: boolean; backupStale: boolean;
-  /** true from 90% usage on, or when a foreign rotation is pending. */
+  used: number; total: number; remaining: number; warn: boolean; urgent: boolean; mustRotate: boolean; backupStale: boolean;
+  /** true from leaf 900 on, or when a foreign rotation is pending. */
   recommended: boolean;
   summary: string;
   /** Where the on-chain rotation stands. foreign-pending: a key this wallet does not hold was proposed; cancel it. */
@@ -269,6 +290,11 @@ function randomSkip(span: number, base: number): number {
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
 
+/** Highest used ordinary leaf (0..NORMAL_LEAVES-1), or -1. B-08: propose and cancel leaves are tracked by their own scans. */
+function normalMaxUsed(usage: boolean[]): number {
+  return usage.slice(0, NORMAL_LEAVES).lastIndexOf(true);
+}
+
 /**
  * D-05 / R4-06: a submit error proves the bundler refused the op only when it is a BundlerRejection (RpcBundlerClient:
  * an HTTP 200 ERC-4337 rejection), or, from another BundlerClient, an error carrying an AAxx validation reason that is
@@ -313,6 +339,7 @@ export class WalletCore {
   private readonly kdf: KdfParams;
   private readonly margin: number;
   private readonly maxGasCostWei: bigint;
+  private readonly maxRotationGasCostWei: bigint;
   private readonly receiptTimeoutMs: number;
   private readonly receiptPollMs: number;
   private readonly restoreSkipSpan: number;
@@ -333,6 +360,7 @@ export class WalletCore {
     validateKdf(this.kdf);
     this.margin = Math.max(MIN_SAFETY_MARGIN, Math.floor(opts.safetyMargin ?? DEFAULT_SAFETY_MARGIN));
     this.maxGasCostWei = opts.maxGasCostWei ?? DEFAULT_MAX_GAS_COST_WEI;
+    this.maxRotationGasCostWei = opts.maxRotationGasCostWei ?? DEFAULT_MAX_ROTATION_GAS_COST_WEI;
     const gl = { ...DEFAULT_BUNDLER_GAS_LIMITS, ...opts.bundlerGasLimits };
     if (typeof gl.maxGasPerOp !== "bigint" || gl.maxGasPerOp <= 0n || typeof gl.executorGasMultiplier !== "bigint" || gl.executorGasMultiplier < 100n) {
       throw new WalletError("INVALID_INPUT", "bundlerGasLimits: maxGasPerOp must be a positive bigint and executorGasMultiplier a bigint percent >= 100");
@@ -551,7 +579,7 @@ export class WalletCore {
     const l = await s.leaves.load(rootKey(k));
     const used = l.state?.next ?? 0;
     return {
-      used, total: TOTAL_LEAVES, warn: used >= WARN_AT, remaining: Math.max(0, NORMAL_LEAVES - used), normalLimit: NORMAL_LEAVES, reservedLeaves: RESERVED_LEAVES,
+      used, total: TOTAL_LEAVES, warn: used >= WARN_AT, urgent: used >= ROTATE_URGENT_AT, remaining: Math.max(0, NORMAL_LEAVES - used), normalLimit: NORMAL_LEAVES, reservedLeaves: RESERVED_LEAVES,
       mustRotate: used >= NORMAL_LEAVES, epoch: k.epoch, pendingRotation: a.keys.some((x) => x.status === "pending"),
       backupStale: this.backupStale(), state: l.status,
     };
@@ -627,7 +655,10 @@ export class WalletCore {
     const l = await s.leaves.load(root);
     if (l.status === "ok" && s.synced.has(root)) return l.state;
     const usage = await this.scanUsage(a.address, k.epoch);
-    const maxUsed = usage.lastIndexOf(true);
+    // B-08: only ordinary leaves say whether this device's ordinary-leaf state is behind. A used propose or cancel leaf
+    // (ours, a sibling's or a thief's) must not push the counter past the remaining ordinary leaves: propose and
+    // cancel leaves are picked by their own chain scan (pickProposeLeaf, pickCancelLeaf), not by the counter.
+    const maxUsed = normalMaxUsed(usage);
     let target: number | null = null;
     if (l.status !== "ok") target = Math.max(l.state?.next ?? 0, maxUsed + 1) + this.margin;
     else if (maxUsed >= l.state.next) target = maxUsed + 1 + this.margin;
@@ -653,6 +684,57 @@ export class WalletCore {
     // a cancel in flight on the lowest one) pick at random, so two devices rarely choose the same leaf.
     const ahead = free.filter((x) => x >= st.next);
     return ahead.length ? ahead[0] : free[randomBelow(free.length)];
+  }
+
+  /**
+   * B-08: the propose leaf for a proposal. Any leaf in 1008..1015 that is unused on chain and not bound to a message by
+   * this wallet, even below the counter (a resync, restore or the owner's own cancel may have moved the counter past
+   * it). The contract accepts only propose or cancel on these leaves, so a skipped one is safe to use; refusing it
+   * could leave the key unable to ever rotate. In order at or above the counter, else at random (R4-09 style).
+   */
+  private async pickProposeLeaf(address: Address, epoch: number, st: LeafState): Promise<number> {
+    const qs = Array.from({ length: PROPOSE_LEAVES }, (_, i) => NORMAL_LEAVES + i);
+    const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
+    if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
+    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined);
+    if (!free.length) {
+      fail("KEYS_EXHAUSTED", "all 8 proposal leaves (1008-1015) of this key are used on chain or already signed by this wallet; this key cannot propose a rotation any more. Move funds to a new account while ordinary leaves remain");
+    }
+    const ahead = free.filter((x) => x >= st.next);
+    return ahead.length ? ahead[0] : free[randomBelow(free.length)];
+  }
+
+  /** Cap for ordinary sends: the lower of this wallet's and the account's gasCostCap. */
+  private normalCapWei(cs: AccountChainState): bigint {
+    return cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
+  }
+
+  /**
+   * R5 gas: cap for propose, cancel and finalize. The lower of this wallet's rotation cap and what the account accepts
+   * for them: rotationGasCostCapGwei on V2.3, its normal gasCostCapGwei on V2.2 (or when that read failed), and the
+   * contract default 0.01 QMS while undeployed.
+   */
+  private rotationCapWei(cs: AccountChainState): bigint {
+    const onChain = !cs.deployed || cs.gasCostCapWei === null ? DEFAULT_MAX_GAS_COST_WEI : (cs.rotationGasCostCapWei ?? cs.gasCostCapWei);
+    return onChain < this.maxRotationGasCostWei ? onChain : this.maxRotationGasCostWei;
+  }
+
+  /**
+   * R5 gas: what the review screen shows about fee caps. Ordinary sends are held to normalCapWei; propose, cancel and
+   * finalize to rotationCapWei. The *MaxFeePerGas fields are the highest fee at which a fixed-gas cancel or propose
+   * still fits that cap. Read-only; signs nothing.
+   */
+  async getGasCaps(id: string): Promise<GasCaps> {
+    const a = this.acct(id);
+    await this.checkChain();
+    const cs = await this.chain.accountState(a.address);
+    const normalCapWei = this.normalCapWei(cs), rotationCapWei = this.rotationCapWei(cs);
+    const cancelGas = CANCEL_VERIFICATION_GAS + CANCEL_CALL_GAS + CANCEL_PREVERIFICATION_GAS;
+    const proposeGas = VERIFICATION_GAS_PROPOSE + PROPOSE_CALL_GAS + PROPOSE_PREVERIFICATION_GAS;
+    return {
+      normalCapWei, rotationCapWei, onChainRotationCap: cs.rotationGasCostCapWei !== null && cs.rotationGasCostCapWei !== undefined,
+      cancelGas, proposeGas, cancelMaxFeePerGas: rotationCapWei / cancelGas, proposeMaxFeePerGas: rotationCapWei / proposeGas,
+    };
   }
 
   // ---------------------------------------------------------------- key / chain reconciliation
@@ -721,8 +803,8 @@ export class WalletCore {
   /**
    * Everything up to (not including) leaf reservation: key reconciliation, leaf sync, daily-limit pre-check,
    * gas estimation and caps. V2.2 leaf classes: normal = execute(...) on leaves < 1008; propose = whole callData
-   * proposeKeyRotation on leaves 1008..1015 (skipping unused normal leaves); cancel = whole callData
-   * cancelKeyRotation on the next leaf of any class; finalize = finalizeKeyRotation signed by the pending key.
+   * proposeKeyRotation on a free leaf of 1008..1015 (B-08: picked by chain scan, the counter does not move); cancel = whole
+   * callData cancelKeyRotation on the next ordinary leaf, or a cancel-only leaf once none is left; finalize = finalizeKeyRotation signed by the pending key.
    */
   private async prepare(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }) {
     const { key: active, cs } = await this.reconcile(a);
@@ -734,11 +816,14 @@ export class WalletCore {
     }
     const st = await this.ensureLeafState(a, key, cs);
     const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : TOTAL_LEAVES;
-    const cancelOnly = mode === "cancel" && st.next >= CANCEL_ONLY_LEAVES_START;
+    // B-08: once the ordinary leaves are gone, a cancel takes a cancel-only leaf (1016..1023) rather than a propose leaf,
+    // so cancels never eat into the 8 proposals; the contract's counting argument (cancels <= proposals <= 8) still
+    // leaves a cancel-only leaf free while anything is pending.
+    const cancelOnly = mode === "cancel" && st.next >= NORMAL_LEAVES;
     const cancelLeaf = cancelOnly ? await this.pickCancelLeaf(a.address, key.epoch, st) : null;
-    if (!cancelOnly && (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) >= limit : st.next >= limit)) {
-      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)"
-        : mode === "propose" ? "all 8 proposal leaves (1008-1015) of this key are used; this key cannot propose a rotation any more" : "no leaves left on this key");
+    const proposeLeaf = mode === "propose" ? await this.pickProposeLeaf(a.address, key.epoch, st) : null;
+    if (!cancelOnly && mode !== "propose" && st.next >= limit) {
+      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)" : "no leaves left on this key");
     }
     if (mode === "normal" && spend && cs.deployed && spend.value > 0n && spend.to !== a.address) {
       const room = await this.chain.spendRoom(a.address, spend.to);
@@ -823,12 +908,17 @@ export class WalletCore {
     const g = this.bundleGas(draft);
     if (g > this.gasLimits.maxGasPerOp) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + this.gasLimits.maxGasPerOp + " per-UserOp limit; nothing was signed");
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
-    const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
-    if (mode === "cancel" && totalGas > capWei / draft.maxFeePerGas) {
-      fail("CANCEL_GAS_CAPPED", "a cancel with tight limits (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower.");
+    // R5 gas: propose, cancel and finalize use the separate, higher rotation cap; ordinary sends keep the normal cap.
+    const rotationOp = mode !== "normal";
+    const capWei = rotationOp ? this.rotationCapWei(cs) : this.normalCapWei(cs);
+    if (rotationOp && totalGas > capWei / draft.maxFeePerGas) {
+      const what = mode === "cancel" ? "a cancel with tight limits" : mode === "propose" ? "a proposal with fixed limits" : "a finalize";
+      const v22 = cs.deployed && (cs.rotationGasCostCapWei === null || cs.rotationGasCostCapWei === undefined)
+        ? " This account has no separate on-chain rotation cap (PQAccountV2.2), so its normal gas cost cap applies; only an account from the V2.3 factory lifts it." : "";
+      fail(mode === "cancel" ? "CANCEL_GAS_CAPPED" : "ROTATION_GAS_CAPPED", what + " (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the rotation gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower." + v22);
     }
     if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
-    const leaf = cancelLeaf ?? (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next);
+    const leaf = cancelLeaf ?? proposeLeaf ?? st.next;
     draft.nonce = nonceForLeaf(epoch, leaf);
     draft.signature = dummySignature(leaf);
     return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf, cancelOnly, spend };
@@ -1014,7 +1104,9 @@ export class WalletCore {
       let warning: string | undefined = note;
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
         await this.ensurePendingKey(a);
-        warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
+        const left = Math.max(0, NORMAL_LEAVES - st.next - 1);
+        warning = (st.next + 1 >= ROTATE_URGENT_AT ? "ROTATE NOW: only " + left + " ordinary sends left on this key. " : "Rotate soon: " + left + " ordinary sends left on this key. ")
+          + "Ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a 48 h security delay)";
       }
       // A-06: the bundler rejects an op whose fees are below its current floor, after the leaf is signed. Re-read the
       // quote right before reserving the leaf and refuse (FEE_CHANGED) if it rose above what this op pays.
@@ -1024,16 +1116,18 @@ export class WalletCore {
         fail("FEE_CHANGED", "the bundler's gas price rose from " + draft.maxFeePerGas + " to " + nowFee + " wei maxFeePerGas (priority " + draft.maxPriorityFeePerGas + " to " + nowTip + "); nothing was signed. Retry to use the new price.");
       }
       const signed = await withLock("leaf:" + root, async () => {
+        const single = cancelOnly || mode === "propose";
         const q = cancelOnly ? await s.leaves.claimCancelLeaf(root, p0Leaf)
-          : mode === "propose" ? await s.leaves.reserveAt(root, p0Leaf, limit) : await s.leaves.reserve(root, limit);
-        // A cancel-only leaf was picked from a fresh scan of 1016..1023, possibly below the counter: re-check just it.
-        const window = cancelOnly ? [q] : Array.from({ length: Math.min(GUARD_WINDOW, TOTAL_LEAVES - q) }, (_, i) => q + i);
+          : mode === "propose" ? await s.leaves.claimProposeLeaf(root, p0Leaf) : await s.leaves.reserve(root, limit);
+        // A cancel-only or propose leaf was picked from a fresh scan of its class, possibly below the counter: re-check
+        // just it. B-08: an ordinary-leaf window stops at 1008, so used propose or cancel leaves never read as a rollback.
+        const window = single ? [q] : Array.from({ length: Math.max(1, Math.min(GUARD_WINDOW, NORMAL_LEAVES - q)) }, (_, i) => q + i);
         const used = await this.chain.leafUsage(a.address, epoch, window);
         if (used.length !== window.length) fail("CHAIN", "incomplete leaf usage reply");
-        if (cancelOnly && used[0]) fail("ROLLBACK_DETECTED", "cancel-only leaf " + q + " was used on chain meanwhile; nothing was signed. Retry.");
+        if (single && used[0]) fail("ROLLBACK_DETECTED", (cancelOnly ? "cancel-only" : "propose") + " leaf " + q + " was used on chain meanwhile; nothing was signed. Retry.");
         if (used.some(Boolean)) {
           const usage = await this.scanUsage(a.address, key.epoch);
-          const maxUsed = usage.lastIndexOf(true);
+          const maxUsed = normalMaxUsed(usage);
           const target = maxUsed + 1 + this.margin;
           await s.leaves.fastForward(root, key.epoch, this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage));
           fail("ROLLBACK_DETECTED", "local leaf state was behind the chain (restored or rolled back); skipped past used leaves, nothing was signed. Retry.");
@@ -1219,11 +1313,12 @@ export class WalletCore {
       : phase === "half-pending" ? "Your rotation was recorded but its delay never started, so it can never activate. Cancel it with cancelRotation, then propose again."
       : phase === "foreign-half-pending" ? "WARNING: a rotation to a key this wallet does not hold is recorded on chain (its delay has not started). Someone else may hold your key: cancel it now with cancelRotation."
       : st.mustRotate ? "All " + NORMAL_LEAVES + " ordinary one-time keys are used: rotate now (only key management is possible)."
+      : st.urgent ? "ROTATE NOW: " + st.used + " of " + st.total + " one-time keys used and only " + st.remaining + " ordinary sends left. Propose a rotation now; it activates after the security delay."
       : st.warn ? st.used + " of " + st.total + " one-time keys used. Propose a rotation now; it activates after the security delay."
       : st.used + " of " + st.total + " one-time keys used. No rotation needed yet.";
     return {
       accountId: a.id, address: a.address, currentEpoch: active.epoch, nextEpoch: pending.epoch, newI: pending.I, newRoot: pending.root,
-      used: st.used, total: st.total, remaining: st.remaining, warn: st.warn, mustRotate: st.mustRotate, backupStale: st.backupStale,
+      used: st.used, total: st.total, remaining: st.remaining, warn: st.warn, urgent: st.urgent, mustRotate: st.mustRotate, backupStale: st.backupStale,
       recommended: st.warn || st.mustRotate || phase === "foreign-pending" || phase === "foreign-half-pending" || phase === "half-pending" || phase === "ready",
       summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed,
     };

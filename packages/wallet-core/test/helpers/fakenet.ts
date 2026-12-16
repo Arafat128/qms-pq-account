@@ -9,6 +9,8 @@ interface Acct {
   epoch: bigint; I: Hex; root: Hex; leavesUsed: number; pending: { I: Hex; root: Hex; executeAfter: number } | null;
   retired: Set<string>;
   dailyLimit: bigint; spent: bigint; gasCapWei: bigint; delay: number;
+  /** R5: set to emulate PQAccountV2.3 (rotationGasCostCapGwei = max(gasCostCap, 0.05 QMS)); unset = V2.2. */
+  rotationFloorWei?: bigint;
 }
 
 const sel = (sig: string) => toFunctionSelector(sig);
@@ -49,7 +51,8 @@ export class FakeNet implements ChainReader, BundlerClient {
   async accountState(a: Address): Promise<AccountChainState> {
     this.up();
     const x = this.accounts.get(getAddress(a));
-    return x ? { deployed: true, epoch: x.epoch, root: x.root, I: x.I, leavesUsed: x.leavesUsed, pending: x.pending ? { ...x.pending } : null, gasCostCapWei: x.gasCapWei }
+    return x ? { deployed: true, epoch: x.epoch, root: x.root, I: x.I, leavesUsed: x.leavesUsed, pending: x.pending ? { ...x.pending } : null, gasCostCapWei: x.gasCapWei,
+      rotationGasCostCapWei: x.rotationFloorWei === undefined ? null : (x.rotationFloorWei > x.gasCapWei ? x.rotationFloorWei : x.gasCapWei) }
       : { deployed: false, epoch: 0n, root: null, I: null, leavesUsed: 0, pending: null, gasCostCapWei: null };
   }
 
@@ -134,7 +137,9 @@ export class FakeNet implements ChainReader, BundlerClient {
     // maxFeePerGas must be non-zero. Checked unconditionally (with or without a paymaster), matching the stricter rule.
     if (op.maxFeePerGas === 0n) throw new CoreError("BUNDLER", "AA23 reverted: zero maxFeePerGas");
     const gas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas;
-    if (gas > acct.gasCapWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");
+    const rotationOp = isPropose || isCancel || epoch === acct.epoch + 1n;
+    const capWei = rotationOp && acct.rotationFloorWei !== undefined && acct.rotationFloorWei > acct.gasCapWei ? acct.rotationFloorWei : acct.gasCapWei;
+    if (gas > capWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");
     const seenKey = signer.root + ":" + q;
     const prev = this.seen.get(seenKey);
     if (prev !== undefined && prev !== hash) this.reuse.push(seenKey);

@@ -13,6 +13,11 @@ export interface AccountChainState {
   pending: PendingRotation | null;
   /** null while undeployed (the contract default 0.01 QMS applies). */
   gasCostCapWei: bigint | null;
+  /**
+   * R5: PQAccountV2.3+ rotationGasCostCapGwei() (propose, cancel and finalize may cost up to this, above gasCostCap).
+   * null or absent: undeployed, or an account without it (V2.2), or unreadable; gasCostCapWei then applies to them too.
+   */
+  rotationGasCostCapWei?: bigint | null;
 }
 
 /** Read-only view of the chain. Everything the wallet trusts it for is cross-checked or only ever moves leaves forward. */
@@ -313,6 +318,13 @@ export class RpcChainReader implements ChainReader {
     const [e, r, i, u, p, g] = await this.rpc.batch<Hex>(fns.map((fn) => this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: fn }))));
     const dec = (fn: (typeof fns)[number], data: Hex) => decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: fn, data }) as any;
     const [pI, pRoot, pAfter] = dec("pendingKeyRotation", p) as [Hex, Hex, number];
+    // V2.2 has no rotationGasCostCapGwei (the call reverts). Any failure reads as null, which is the conservative
+    // answer: the wallet then holds rotation ops to the normal on-chain cap.
+    let rotationGasCostCapWei: bigint | null = null;
+    try {
+      const rc = await this.rpc.call<Hex>("eth_call", [{ to: account, data: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotationGasCostCapGwei" }) }, "latest"]);
+      if (typeof rc === "string" && rc.length === 66) rotationGasCostCapWei = BigInt(decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "rotationGasCostCapGwei", data: rc }) as number | bigint) * 1_000_000_000n;
+    } catch { rotationGasCostCapWei = null; }
     return {
       deployed: true,
       epoch: dec("keyEpoch", e) as bigint,
@@ -323,6 +335,7 @@ export class RpcChainReader implements ChainReader {
       // (half-pending). Such a rotation is pending: detect it by the pending root, not by executeAfter.
       pending: /^0x0*$/.test(pRoot) ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
       gasCostCapWei: BigInt(dec("gasCostCapGwei", g)) * 1_000_000_000n,
+      rotationGasCostCapWei,
     };
   }
 

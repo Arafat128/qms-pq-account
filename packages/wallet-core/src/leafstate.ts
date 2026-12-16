@@ -1,7 +1,7 @@
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, canonicalJson, ctEqual, hexToBytes, randomBytes, utf8 } from "./bytes.ts";
-import { CANCEL_ONLY_LEAVES_START, TOTAL_LEAVES } from "./constants.ts";
+import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, TOTAL_LEAVES } from "./constants.ts";
 import { WalletError, fail } from "./errors.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 
@@ -11,7 +11,7 @@ export const CONFLICT = "conflict";
 export interface LeafState {
   root: string;
   epoch: number;
-  /** Every leaf below next is consumed (signed, reserved and abandoned, or skipped). */
+  /** Every leaf below next is consumed (signed, reserved and abandoned, or skipped). Propose leaves are tracked by signed only. */
   next: number;
   seq: number;
   /** leaf -> userOpHash (hex, no 0x) it is bound to. */
@@ -26,6 +26,12 @@ export type LeafLoad =
 interface Rec { kind: "qms-pq-leaf"; v: 1; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
 
 const isHex64 = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+
+/**
+ * B-08: propose leaves (NORMAL_LEAVES..CANCEL_ONLY_LEAVES_START-1) are claimed by their binding alone and never move
+ * the counter, so proposing a rotation early does not end ordinary sends on the current key during the delay.
+ */
+export const isProposeLeaf = (q: number): boolean => Number.isInteger(q) && q >= NORMAL_LEAVES && q < CANCEL_ONLY_LEAVES_START;
 
 /**
  * Write-ahead one-time-key state. Two MAC-authenticated copies per key (written A then B); a load merges the
@@ -65,7 +71,7 @@ export class LeafStore {
     if (!r.signed || typeof r.signed !== "object") return "invalid";
     for (const [k, v] of Object.entries(r.signed)) {
       const q = Number(k);
-      if (!Number.isInteger(q) || q < 0 || q >= r.next || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
+      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isProposeLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
     }
     return r;
   }
@@ -147,8 +153,26 @@ export class LeafStore {
    * needs a binding first), so nothing is written here: bind() makes the claim durable before the signature exists.
    */
   async claimCancelLeaf(root: string, q: number): Promise<number> {
-    const s = await this.loadOk(root);
     if (!Number.isInteger(q) || q < CANCEL_ONLY_LEAVES_START || q >= TOTAL_LEAVES) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a cancel-only leaf");
+    return this.claimUnbound(root, q);
+  }
+
+  /**
+   * B-08: claim propose leaf q (NORMAL_LEAVES..CANCEL_ONLY_LEAVES_START-1) that this store never bound, like
+   * claimCancelLeaf. PQAccountV2.2 accepts only proposeKeyRotation or cancelKeyRotation on these leaves, so even a
+   * leaf signed elsewhere under a lost binding can never carry a transfer: the worst case is a proposal or cancel that
+   * the owner cancels or repeats. Refusing these leaves instead could leave the key unable to rotate at all.
+   */
+  async claimProposeLeaf(root: string, q: number): Promise<number> {
+    if (!isProposeLeaf(q)) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a propose leaf");
+    const s = await this.loadOk(root);
+    if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
+    // Nothing is written: bind() makes the claim durable before the signature exists, and the counter stays put.
+    return q;
+  }
+
+  private async claimUnbound(root: string, q: number): Promise<number> {
+    const s = await this.loadOk(root);
     if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
     if (q >= s.next) await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
     return q;
@@ -158,7 +182,7 @@ export class LeafStore {
   async bind(root: string, q: number, msgHex: string): Promise<void> {
     if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");
     const s = await this.loadOk(root);
-    if (!Number.isInteger(q) || q < 0 || q >= s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
+    if (!Number.isInteger(q) || q < 0 || (q >= s.next && !isProposeLeaf(q))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
     const prev = s.signed[q];
     if (prev === msgHex) return;
     if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
@@ -168,7 +192,7 @@ export class LeafStore {
   /** Re-read persisted state and require that q is bound to exactly this message. Called right before signing. */
   async assertBound(root: string, q: number, msgHex: string): Promise<void> {
     const s = await this.loadOk(root);
-    if (!(q < s.next) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
+    if (!(q < s.next || isProposeLeaf(q)) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
   }
 
   /**
@@ -184,7 +208,7 @@ export class LeafStore {
       const q = Number(k);
       if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
       signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
-      floor = Math.max(floor, q + 1);
+      if (!isProposeLeaf(q)) floor = Math.max(floor, q + 1);
     }
     const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
     const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };
