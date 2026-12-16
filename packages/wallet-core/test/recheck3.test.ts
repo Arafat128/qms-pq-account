@@ -381,3 +381,50 @@ describe("D-04: large calldata and the EIP-7623 floor", () => {
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(4_000)) as Hex })).status).toBe("included");
   });
 });
+
+describe("D-05: a submit failure after signing says the op may still land", () => {
+  it("RpcBundlerClient: a send timeout or rate limit says the signed op may still land; other calls still say nothing was signed", async () => {
+    const { RpcBundlerClient } = await import("../src/chain.ts");
+    const op: UserOperationV07 = { sender: RECIPIENT, nonce: 0n, callData: "0x", callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, signature: "0x" };
+    const hang = new RpcBundlerClient("http://bundler.invalid", (() => new Promise(() => {})) as any, undefined, { requestTimeoutMs: 20, deadlineMs: 30 });
+    const e1 = await hang.send(op).catch((e) => e);
+    expect(e1.message).toMatch(/already signed and may still land/);
+    expect(e1.message).not.toMatch(/nothing was signed/);
+    const e2 = await hang.receipt(("0x" + "11".repeat(32)) as Hex).catch((e) => e);
+    expect(e2.message).toMatch(/nothing was signed/);
+    const limited = new RpcBundlerClient("http://bundler.invalid", (async () => ({ ok: false, status: 429, json: async () => ({}) })) as any, undefined, { deadlineMs: 30, baseDelayMs: 5 });
+    const e3 = await limited.send(op).catch((e) => e);
+    expect(e3.message).toMatch(/rate limiting/);
+    expect(e3.message).toMatch(/may still land/);
+    const e4 = await limited.gasPrice().catch((e) => e);
+    expect(e4.message).toMatch(/nothing was signed/);
+  });
+
+  it("a send timeout returns pending with a may-still-land warning, keeps the leaf used, and returns the receipt if it shows up", async () => {
+    const { CoreError } = await import("../src/errors.ts");
+    const { net, w, a } = await setup();
+    const realSend = net.send.bind(net);
+    net.send = async (op) => { await realSend(op); throw new CoreError("BUNDLER", "eth_sendUserOperation: the RPC endpoint did not answer before the timeout; the UserOp was already signed and may still land; check its status before retrying"); };
+    const next = (await w.getLeafStatus(a.id)).used;
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("included");
+    expect((await w.getLeafStatus(a.id)).used).toBe(next + 1);
+
+    const { net: n2, w: w2, a: a2 } = await setup();
+    n2.send = async () => { throw new TypeError("fetch failed"); };
+    const before = (await w2.getLeafStatus(a2.id)).used;
+    const p = await w2.buildAndSend({ accountId: a2.id, to: RECIPIENT, valueWei: 1n });
+    expect(p.status).toBe("pending");
+    expect(p.warning).toMatch(/may still land/);
+    expect((await w2.getLeafStatus(a2.id)).used).toBe(before + 1);
+  });
+
+  it("an explicit bundler rejection is rethrown, and the leaf it signed stays used", async () => {
+    const { CoreError } = await import("../src/errors.ts");
+    const { net, w, a } = await setup();
+    net.send = async () => { throw new CoreError("BUNDLER", "eth_sendUserOperation: AA21 didn't pay prefund"); };
+    const before = (await w.getLeafStatus(a.id)).used;
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
+    expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);
+  });
+});

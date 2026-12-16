@@ -91,12 +91,19 @@ export class JsonRpc {
     };
   }
 
+  private outcome(what: string, rate = false) {
+    // D-05: eth_sendUserOperation runs after the UserOp is signed, so a missing answer does not mean it was not delivered.
+    return what === "eth_sendUserOperation"
+      ? "the UserOp was already signed and may still land; check its status before retrying"
+      : "nothing was signed, try again" + (rate ? " in a minute" : "") + " or set your own RPC";
+  }
+
   private timedOut(what: string) {
-    return new WalletError(this.kind, what + ": the RPC endpoint did not answer before the timeout; nothing was signed, try again or set your own RPC");
+    return new WalletError(this.kind, what + ": the RPC endpoint did not answer before the timeout; " + this.outcome(what));
   }
 
   private rateLimited(what: string) {
-    return new WalletError(this.kind, what + ": the RPC endpoint is rate limiting requests; nothing was signed, try again in a minute or set your own RPC");
+    return new WalletError(this.kind, what + ": the RPC endpoint is rate limiting requests; " + (what === "eth_sendUserOperation" ? this.outcome(what, true) : "nothing was signed, try again in a minute or set your own RPC"));
   }
 
   /** Sends the request and parses the JSON reply, failing with a clear error if either does not settle within ms. */

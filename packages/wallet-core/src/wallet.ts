@@ -188,6 +188,14 @@ function randomSkip(span: number, base: number): number {
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
 
+/** D-05: a submit error that does not prove the bundler refused the op: timeout, rate limit, or a transport failure. */
+function submitUncertain(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  if (!(e instanceof CoreError)) return /fetch|network|ECONN|socket|timed? ?out|abort/i.test(e.name + " " + e.message);
+  return e.code === "BUNDLER" && /did not answer before the timeout|rate limiting requests|failed to fetch|network|ECONN|socket/i.test(e.message)
+    && !/different userOpHash/.test(e.message);
+}
+
 const fee = (v: unknown, what: string): bigint => {
   if (typeof v === "bigint") return v;
   try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }
@@ -837,8 +845,19 @@ export class WalletCore {
       });
 
       if (signed.op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to send a UserOp with maxFeePerGas 0");
-      const sent = await this.bundler.send(signed.op);
-      if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash");
+      let sent: Hex;
+      let submitError: unknown;
+      try {
+        sent = await this.bundler.send(signed.op);
+        if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash");
+      } catch (e) {
+        // D-05: after a timeout, rate limit or network failure the signed op may have reached the bundler. Look for its
+        // receipt; if there is none, report it as pending (leaf kept used) instead of an error that invites a retry that
+        // could pay twice. An explicit bundler rejection (or a different hash) is rethrown.
+        if (!submitUncertain(e)) throw e;
+        submitError = e;
+        sent = signed.hash;
+      }
       const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning };
       const deadline = Date.now() + this.receiptTimeoutMs;
       while (Date.now() < deadline) {
@@ -851,7 +870,11 @@ export class WalletCore {
       const list = this.pendingOps.get(a.address) ?? [];
       list.push({ hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() });
       this.pendingOps.set(a.address, list);
-      return { ...base, status: "pending" } satisfies SendResult;
+      if (submitError !== undefined) {
+        const why = submitError instanceof Error ? submitError.message : String(submitError);
+        warning = [warning, "the bundler did not confirm receiving this UserOp (" + why + "); it was signed and may still land. Check its status (userOpHash " + signed.hash + ") before sending again."].filter(Boolean).join(" ");
+      }
+      return { ...base, status: "pending", ...(warning !== undefined ? { warning } : {}) } satisfies SendResult;
     });
   }
 

@@ -39,7 +39,7 @@ plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQ
 (the bundler quoted `maxFeePerGas` 0, which PQAccountV2.2 rejects; nothing signed), `CANCEL_GAS_CAPPED`
 (a cancel with tight limits would still exceed the gas cost cap; nothing signed),
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
-`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes.
+`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes. If submitting fails with a timeout, a rate limit or a network error, the signed op may already be with the bundler: the result is `pending` with a `warning` that it may still land (or the receipt, if it appears), and the leaf stays used. An explicit bundler rejection is still raised as an error.
 Account labels are stored only inside the encrypted vault and backups.
 
 Argon2id is the pure-JS `@noble/hashes` implementation (no WASM), so the extension CSP needs no `'wasm-unsafe-eval'`.
