@@ -1,7 +1,7 @@
 # @qms-pq/wallet-core
 
 Browser-safe core of the QMS post-quantum wallet: an encrypted vault, LMS key management, crash-safe one-time-leaf
-state, rotation planning, encrypted backup and ERC-4337 v0.7 UserOp signing for **PQAccountV2** (factory `0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b`) on **QMS Testnet 2
+state, rotation planning, encrypted backup and ERC-4337 v0.7 UserOp signing for **PQAccountV2.1** (factory `0xE20D32B19767642988a5994EC2c72aC6C98d5D8a`) on **QMS Testnet 2
 (chain 19480) only**.
 
 Runtime code uses only Web Crypto (`crypto.getRandomValues`, `crypto.subtle` AES-GCM), `@noble/hashes` (Argon2id,
