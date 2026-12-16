@@ -101,7 +101,7 @@ describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves"
     let reject = 3;
     net.send = async (op) => {
       if (op.callData === cancelData()) signedLeaves.push(Number((op.nonce >> 64n) & 0xffffffffn));
-      if (op.callData === cancelData() && reject > 0) { reject--; throw new Error("bundler rejected the UserOp"); }
+      if (op.callData === cancelData() && reject > 0) { reject--; throw new Error("bundler rejected the UserOp: AA24 signature error"); }
       return realSend(op);
     };
     for (let i = 0; i < 3; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
@@ -266,7 +266,7 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
   });
 
-  it("stops counting a pending send after the 30 minute TTL", async () => {
+  it("R4-08: keeps counting a pending send after 31 minutes (no timer), and stops once its leaf is used on chain", async () => {
     const { net, w, a } = await setup();
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     (net as any).accountFunds = async () => ({ balance: ((q.maxCostWei + 1n) * 3n) / 2n, deposit: 0n });
@@ -276,8 +276,14 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     const realNow = Date.now;
     try {
       Date.now = () => realNow() + 31 * 60_000;
-      expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      Date.now = () => realNow() + 30 * 24 * 3600_000;
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
     } finally { Date.now = realNow; }
+    const [p] = await w.pendingSends(a.id);
+    net.markUsed(a.address, 0n, p.leaf);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+    expect(await w.pendingSends(a.id)).toEqual([]);
   });
 });
 
@@ -423,12 +429,13 @@ describe("D-05: a submit failure after signing says the op may still land", () =
   });
 
   it("an explicit bundler rejection is rethrown, and the leaf it signed stays used", async () => {
-    const { CoreError } = await import("../src/errors.ts");
+    const { BundlerRejection } = await import("../src/errors.ts");
     const { net, w, a } = await setup();
-    net.send = async () => { throw new CoreError("BUNDLER", "eth_sendUserOperation: AA21 didn't pay prefund"); };
+    net.send = async () => { throw new BundlerRejection("eth_sendUserOperation: AA21 didn't pay prefund", -32500); };
     const before = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);
+    expect(await w.pendingSends(a.id)).toEqual([]);
   });
 });
 

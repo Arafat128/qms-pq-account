@@ -19,6 +19,19 @@ export class CoreError extends Error {
   }
 }
 
+/**
+ * R4-06: the bundler definitely refused a UserOp (an HTTP 200 JSON-RPC error with an ERC-4337 rejection code or an
+ * AAxx reason), so the signed op cannot land through it. Every other send failure means the op may still land.
+ */
+export class BundlerRejection extends CoreError {
+  readonly rejected = true;
+  readonly rpcCode?: number;
+  constructor(message: string, rpcCode?: number) {
+    super("BUNDLER", message);
+    this.rpcCode = rpcCode;
+  }
+}
+
 /** @deprecated use CoreError */
 export const WalletError = CoreError;
 export type WalletError = CoreError;

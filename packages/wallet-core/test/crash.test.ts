@@ -50,7 +50,8 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     net.offline = false;
     const realSend = net.send.bind(net);
     net.send = async () => { throw new CrashError("crash right after signing"); };
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 5n }))).toBe("CRASH");
+    // R4-06: an unexplained failure after signing may have reached the bundler, so the send is pending, not an error.
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 5n })).status).toBe("pending");
     net.send = realSend;
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);

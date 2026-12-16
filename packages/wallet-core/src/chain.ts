@@ -1,6 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, getAddress, isHex, type Address, type Hex } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { WalletError } from "./errors.ts";
+import { BundlerRejection, WalletError } from "./errors.ts";
 import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
 /** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
@@ -74,6 +74,12 @@ const MAX_DELAY_MS = 8000;
 
 class RateLimited extends Error {}
 
+/** ERC-4337 bundler rejection codes (EIP-7769): validation (-32500..-32507) and invalid fields (-32602). */
+const REJECTION_CODES = new Set([-32500, -32501, -32502, -32503, -32504, -32505, -32506, -32507, -32602]);
+/** An EntryPoint validation failure reason (AA10..AA99). */
+export const AA_REASON = /\bAA[1-9][0-9]\b/;
+const definiteRejection = (code: unknown, message: string): boolean => (typeof code === "number" && REJECTION_CODES.has(code)) || AA_REASON.test(message);
+
 export class JsonRpc {
   private id = 0;
   readonly url: string;
@@ -107,14 +113,15 @@ export class JsonRpc {
   }
 
   /** Sends the request and parses the JSON reply, failing with a clear error if either does not settle within ms. */
-  private async fetchWithin(body: string, ms: number, what: string): Promise<{ ok: boolean; status: number; json: unknown }> {
+  private async fetchWithin(body: string, ms: number, what: string): Promise<{ ok: boolean; status: number; json: unknown; notJson?: boolean }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         (async () => {
           const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body });
-          const json = res.status === 429 ? undefined : await res.json();
-          return { ok: res.ok, status: res.status, json };
+          if (res.status === 429) return { ok: res.ok, status: res.status, json: undefined };
+          // R4-06: a gateway's HTML 502/503/504 page is not JSON; report it as a failed reply, not a raw SyntaxError.
+          try { return { ok: res.ok, status: res.status, json: await res.json() }; } catch { return { ok: res.ok, status: res.status, json: undefined, notJson: true }; }
         })(),
         new Promise<never>((_, rej) => { timer = setTimeout(() => rej(this.timedOut(what)), Math.max(1, ms)); }),
       ]);
@@ -126,13 +133,18 @@ export class JsonRpc {
     if (left <= 0) throw this.timedOut(method);
     const res = await this.fetchWithin(JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }), Math.min(left, this.o.requestTimeoutMs), method);
     if (res.status === 429) throw new RateLimited();
-    const j = res.json as { result?: T; error?: { message?: string } };
+    const send = method === "eth_sendUserOperation";
+    const after = send ? "; " + this.outcome(method) : "";
+    if (res.notJson) throw new WalletError(this.kind, method + ": HTTP " + res.status + " with a reply that is not JSON" + (send ? after : "; " + this.outcome(method)));
+    const j = res.json as { result?: T; error?: { message?: unknown; code?: unknown } };
     if (j?.error) {
       const m = String(j.error.message ?? "error");
       if (RATE_LIMITED.test(m)) throw new RateLimited();
-      throw new WalletError(this.kind, method + ": " + m);
+      // R4-06: only an HTTP 200 JSON-RPC error that is an ERC-4337 rejection proves the bundler refused the op.
+      if (send && res.status === 200 && definiteRejection(j.error.code, m)) throw new BundlerRejection(method + ": " + m, typeof j.error.code === "number" ? j.error.code : undefined);
+      throw new WalletError(this.kind, method + ": " + (res.ok ? "" : "HTTP " + res.status + ", ") + m + after);
     }
-    if (!res.ok) throw new WalletError(this.kind, method + ": HTTP " + res.status);
+    if (!res.ok) throw new WalletError(this.kind, method + ": HTTP " + res.status + after);
     return j.result as T;
   }
 
@@ -314,7 +326,9 @@ export class RpcBundlerClient implements BundlerClient {
   }
 
   async send(op: UserOperationV07): Promise<Hex> {
-    return (await this.rpc.call<Hex>("eth_sendUserOperation", [toRpcUserOp(op), this.entryPoint])).toLowerCase() as Hex;
+    const h = await this.rpc.call<unknown>("eth_sendUserOperation", [toRpcUserOp(op), this.entryPoint]);
+    if (typeof h !== "string") throw new WalletError("BUNDLER", "eth_sendUserOperation: the bundler returned no userOpHash; the UserOp was already signed and may still land; check its status before retrying");
+    return h.toLowerCase() as Hex;
   }
 
   async receipt(userOpHash: Hex): Promise<UserOpReceipt | null> {
