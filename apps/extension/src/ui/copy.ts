@@ -52,7 +52,7 @@ export const LOOKALIKE_WARNING = "This address looks a lot like one you've used 
 
 export const WATCH_RESTART_HINT = "Keeps the security watch running after you restart the browser, even while the wallet is locked. Your account addresses (public, never keys or labels) are saved on this device for that.";
 
-export const NETWORK_EXTRAS_HINT = "Backup RPCs are used to check your account's transaction history when the main RPC fails. Extra bundlers receive your already signed transaction, unchanged, if the main one fails or refuses it, so no new one-time key is used. Every URL must use https (http only for this computer) and be on QMS Testnet 2.";
+export const NETWORK_EXTRAS_HINT = "Backup RPCs are used to check your account's transaction history when the main RPC fails. Extra bundlers receive your already signed transaction, unchanged, if the main one fails or refuses it, so no new one-time key is used. Every URL must use https (http only for this computer) and be on QMS Testnet 2. Adding at least one backup RPC also lets the wallet compare its sources: if they disagree about your account's key use, sends pause until they match.";
 
 /** "key slot 5", "key slots 5 and 9", "key slots 5, 6 and 9" (the leaf numbers the chain shows). */
 export function foreignSlotsText(slots: number[]): string {
@@ -106,3 +106,21 @@ export function pendingCheckText(c: { at: number | null; cleared: number; held: 
     (c.unattributed ? " The network couldn't show which transaction used a released send's key slot: check your activity." : "") +
     (c.incomplete ? " Some couldn't be checked this time; it tries again every few minutes." : "");
 }
+
+
+/** After a restore or "Recover from chain": plain words for skipped keys and blocked proposal / cancel slots. */
+export function recoveryLines(r: { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }): string[] {
+  const out: string[] = [];
+  if (r.skippedLeaves > 0) out.push("Skipped " + r.skippedLeaves + " one-time key" + (r.skippedLeaves === 1 ? "" : "s") + " for safety after restore.");
+  if (r.blockedProposeLeaves.length) out.push(r.blockedProposeLeaves.length + " proposal slot" + (r.blockedProposeLeaves.length === 1 ? " is" : "s are") + " blocked on this device, because nothing proves they were never signed before. If no proposal slot is left, proposing a new key is blocked here: move your funds to a new account while ordinary sends remain.");
+  if (out.length || r.blockedProposeLeaves.length) out.push(RESTORE_ROTATION_TEXT);
+  return out;
+}
+
+/** After a restore or "Recover from chain". */
+export const RESTORE_ROTATION_TEXT = "You can still cancel a pending key change. Proposing a new key may need a fresh device or backup.";
+export const BACKUP_RPC_NUDGE = "Recommended: add at least one backup RPC. It lets the wallet compare its network sources, and sends pause if they disagree about your account's key use.";
+
+export const FEE_CHANGED_EXPLAINER = "The network fee rose above what the earlier signed step pays, and the network didn't take it. Nothing new was signed. You can wait and try again later, or sign a new one, which uses another one-time key. The earlier one may still land.";
+export const LEAF_STATE_EXPLAINER = "This wallet's record of which one-time keys it used is damaged or missing. Rebuild it from this device's stored signed transactions and the chain before signing again. Recovering never signs anything.";
+export const RPC_DISAGREE_TEXT = "Your network sources disagree, so sends are paused until they match.";

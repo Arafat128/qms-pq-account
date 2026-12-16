@@ -18,8 +18,9 @@ export type Request =
   | { type: "confirmBackup" }
   | { type: "importBackup"; blob: string; passphrase: string; merge: boolean }
   | { type: "getRotation" }
-  | { type: "executeRotation" }
-  | { type: "cancelRotation" }
+  | { type: "executeRotation"; allowNewLeaf?: true }
+  | { type: "cancelRotation"; allowNewLeaf?: true }
+  | { type: "recoverLeafState" }
   | { type: "getSettings" }
   | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string; watchAfterRestart?: boolean; rpcFallbackUrls?: string[]; bundlerUrls?: string[] }
   | { type: "getSecurityAlerts" }
@@ -40,7 +41,10 @@ export interface StateView {
   kdfProgress: number | null;
   /** This wallet was restored from a backup: only one device may sign with it at a time. */
   restoredDevice: boolean;
+  /** After a restore or a recovery from the chain: one-time keys skipped, and proposal / cancel slots blocked. null if none. */
+  recovery: RecoveryView | null;
 }
+export interface RecoveryView { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }
 export interface AccountSummary { id: string; label: string; address: string; active: boolean }
 /** warn: from key 900 (rotate soon); urgent: from key 960 (rotate now). */
 /** Rotation urgency from the core's leaf status: soon from key 900 (warn), now from key 960 (urgent). */
@@ -74,12 +78,15 @@ export interface ActivityItem {
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
 }
 export interface BackupView { blob: string; filename: string }
+export interface RecoveryResultView { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }
 export interface RotationView {
   leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean;
   /** B-08: all 8 proposal slots (1008-1015) are used on chain and nothing is pending, so this key can no longer propose. null: could not check. */
   proposeBlocked?: boolean | null;
   /** soon: from key 900; now: from key 960. */
   urgency: "none" | "soon" | "now";
+  /** Whether this key's records are damaged, so signing waits for "Recover from chain". */
+  leafStateDamaged: boolean;
   /** Fee caps for rotation steps (null: could not read them). */
   gasCaps: GasCapsView | null;
 }
@@ -108,7 +115,7 @@ export interface PendingSendsView {
 /** foreign: a released send's key slot was used by a transaction this wallet didn't sign; unattributed: used, but the logs couldn't say by whom. */
 export interface PendingCheckView { at: number | null; cleared: number; held: number; foreign: boolean; unattributed: boolean; incomplete: boolean }
 /** R5-1: key uses on chain this wallet can't explain. flagged pauses ordinary sends until acknowledged; rotation stays available. */
-export interface ForeignLeafView { flagged: number[]; acknowledged: number[] }
+export interface ForeignLeafView { flagged: number[]; acknowledged: number[]; unverified: number[]; rpcDisagreement: boolean }
 export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded" | "leaf-unverified";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;
@@ -132,7 +139,7 @@ export interface ResponseMap {
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; confirmBackup: StateView; importBackup: StateView;
-  getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView;
+  getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView;
   getSettings: SettingsView; updateSettings: SettingsView;
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
   getPendingSends: PendingSendsView; releasePendingSends: { released: number };
@@ -162,7 +169,7 @@ const minutes: Check = (v) => typeof v === "number" && (AUTO_LOCK_OPTIONS as rea
 type Field = { check: Check; optional?: true };
 const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getState: {}, lock: {}, activity: {}, listAccounts: {}, getAccountView: {}, getActivity: {}, confirmBackup: {},
-  getRotation: {}, executeRotation: {}, cancelRotation: {}, getSettings: {},
+  getRotation: {}, executeRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, cancelRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, recoverLeafState: {}, getSettings: {},
   getSecurityAlerts: {}, checkSecurity: {},
   dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" || v === "watch-degraded" } },
   cancelRotationFor: { accountId: { check: id } },

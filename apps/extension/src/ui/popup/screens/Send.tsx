@@ -80,7 +80,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
-      {error && <p className="err" role="alert" data-testid="send-error">{error}{errorCode === "FOREIGN_SIGNER" && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}</p>}
       <div className="grow" />
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
@@ -153,7 +153,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{errorCode === "FOREIGN_SIGNER" && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
         <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">

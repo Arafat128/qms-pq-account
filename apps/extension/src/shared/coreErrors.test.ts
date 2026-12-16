@@ -40,7 +40,7 @@ describe("core error messages", () => {
   });
   it("describes the bundler gas-limit refusal separately from the fee-cost cap", () => {
     const g = describeCoreError("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of 7100000").message;
-    expect(g).toMatch(/more gas than the bundler allows/);
+    expect(g).toBe("The network asked for more gas than your account allows. Nothing was signed. Try again later.");
     expect(g).not.toMatch(/fee cap/);
     expect(describeCoreError("GAS_CAP", "maximum gas cost 1 wei exceeds the per-op cap").message).toMatch(/fee cap/);
   });
@@ -49,5 +49,32 @@ describe("core error messages", () => {
     const m = describeCoreError("CHAIN", "eth_call: http://127.0.0.1:8545 secret detail");
     expect(m.message).not.toContain("127.0.0.1");
     expect(describeCoreError("WHATEVER", "x").message).toBe("The wallet couldn't complete that.");
+  });
+});
+
+describe("R5 real-core codes: plain copy", () => {
+  it("LEAF_UNVERIFIED, including when the network sources disagree", () => {
+    const a = describeCoreError("LEAF_UNVERIFIED", "Couldn't verify who used key slot 3.");
+    expect(a.code).toBe("LEAF_UNVERIFIED");
+    expect(a.message).toMatch(/Sends are paused/);
+    const b = describeCoreError("LEAF_UNVERIFIED", "The RPCs disagree about this account's key use (x).");
+    expect(b.message).toMatch(/^Your network sources disagree, so sends are paused until they match\./);
+  });
+  it("LEAF_STATE points to Recover from chain", () => {
+    expect(describeCoreError("LEAF_STATE", "this key's one-time-key records are missing").message).toMatch(/Recover from chain/);
+  });
+  it("FEE_CHANGED never signs a new leaf without a confirm", () => {
+    const m = describeCoreError("FEE_CHANGED", "the earlier signed propose").message;
+    expect(m).toMatch(/Nothing new was signed/);
+    expect(m).toMatch(/confirm signing a new one/);
+  });
+  it("proposing on an undeployed account says to deploy first", () => {
+    const d = describeCoreError("INVALID_INPUT", "this account is not deployed yet, and PQAccountV2.3 rejects a rotation proposal bundled with deployment; deploy the account first");
+    expect(d.code).toBe("NOT_DEPLOYED");
+    expect(d.message).toMatch(/isn't deployed yet/);
+    expect(describeCoreError("INVALID_INPUT", "bad amount").message).toBe("That request isn't valid.");
+  });
+  it("no message leaks core API names", () => {
+    for (const c of ["LEAF_UNVERIFIED", "LEAF_STATE", "FEE_CHANGED", "GAS_LIMIT"]) expect(describeCoreError(c, "").message).not.toMatch(/recoverLeafState|allowNewLeaf|acknowledgeForeignLeaves|wei/);
   });
 });

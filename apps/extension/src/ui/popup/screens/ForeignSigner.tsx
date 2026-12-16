@@ -4,7 +4,7 @@ import { api, errorText } from "../../api";
 import { Button, Notice, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { ScreenHead } from "./Send";
-import { FOREIGN_ACK_CHECK, FOREIGN_ACK_EXPLAINER, foreignSlotsText } from "../../copy";
+import { FOREIGN_ACK_CHECK, FOREIGN_ACK_EXPLAINER, RPC_DISAGREE_TEXT, foreignSlotsText } from "../../copy";
 
 /**
  * R5-1: key uses on chain that this wallet didn't sign. Ordinary sends stay paused until the owner either rotates the key
@@ -23,7 +23,7 @@ export function ForeignSigner({ nav }: { nav: Nav }) {
     if (!alert) return;
     setStep("busy"); setError(null);
     try {
-      const r = await api({ type: "acknowledgeForeignLeaves", leaves: alert.flagged, confirm: true });
+      const r = await api({ type: "acknowledgeForeignLeaves", leaves: pending, confirm: true });
       toast(r.cleared === 1 ? "1 key use confirmed as yours" : r.cleared + " key uses confirmed as yours");
       setStep("view"); setChecked(false);
     } catch (e) { setError(errorText(e)); setStep("confirm"); }
@@ -31,10 +31,35 @@ export function ForeignSigner({ nav }: { nav: Nav }) {
   };
 
   const flagged = alert?.flagged ?? [];
+  const unverified = alert?.unverified ?? [];
+  const pending = [...new Set([...flagged, ...unverified])].sort((a, b) => a - b);
   return (
     <div className="screen stack" data-testid="foreign-screen">
       <ScreenHead title="Security review" onBack={() => nav({ name: "home" })} />
-      {alert && flagged.length === 0 && (
+      {alert?.rpcDisagreement && (
+        <Notice tone="warn" title="Network sources disagree" icon="alert">
+          <span data-testid="foreign-rpc-disagree">{RPC_DISAGREE_TEXT} Nothing was signed. Try again later; adding a backup RPC in Settings lets the wallet compare its sources.</span>
+        </Notice>
+      )}
+      {unverified.length > 0 && (
+        <Notice tone="warn" title="Sends paused: key use not verified" icon="alert">
+          <span data-testid="foreign-unverified">The wallet couldn't confirm who used {foreignSlotsText(unverified)} of this account's key. This isn't proof of a problem, but it isn't confirmed safe either. Check again later, or confirm below only if you know it was your own send.</span>
+          {flagged.length === 0 && step === "view" && <div className="btn-row"><Button variant="soft" onClick={() => setStep("confirm")} data-testid="foreign-ack-unverified">Review and confirm</Button></div>}
+        </Notice>
+      )}
+      {unverified.length > 0 && flagged.length === 0 && step !== "view" && (
+        <section className="card tight stack-sm">
+          <label className="check" data-testid="foreign-ack-check">
+            <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
+            <span>I checked {foreignSlotsText(unverified)} and every one was my own transaction.</span>
+          </label>
+          <div className="btn-row">
+            <Button variant="ghost" onClick={() => { setStep("view"); setChecked(false); }}>Back</Button>
+            <Button variant="danger" busy={step === "busy"} disabled={!checked || step === "busy"} onClick={() => void acknowledge()} data-testid="foreign-ack-confirm">Confirm and resume sends</Button>
+          </div>
+        </section>
+      )}
+      {alert && flagged.length === 0 && unverified.length === 0 && !alert.rpcDisagreement && (
         <Notice tone="ok" title="No unexplained key use">
           <span data-testid="foreign-none">Every use of this account's signing key on chain is explained. Ordinary sends are not paused.</span>
         </Notice>

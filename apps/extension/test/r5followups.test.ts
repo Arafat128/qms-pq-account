@@ -216,14 +216,15 @@ describe("R5-1 FOREIGN_SIGNER review: acknowledge behind an exact confirm; rotat
     const s = await h.send();
     expect(s.code).toBe("FOREIGN_SIGNER");
     expect(s.error).toMatch(/paused/);
-    expect(await h.ok<any>({ type: "getForeignLeafAlert" })).toEqual({ flagged: [700], acknowledged: [] });
+    expect(await h.ok<any>({ type: "getForeignLeafAlert" })).toEqual({ flagged: [700], acknowledged: [], unverified: [], rpcDisagreement: false });
     // No confirm flag, a different list, or a locked wallet: nothing is acknowledged.
     expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700] })).code).toBe("BAD_REQUEST");
     expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700, 701], confirm: true })).code).toBe("ALERT_CHANGED");
     expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700, 700], confirm: true })).code).toBe("BAD_REQUEST");
     expect((await h.ok<any>({ type: "getForeignLeafAlert" })).flagged).toEqual([700]);
     expect(await h.ok<any>({ type: "acknowledgeForeignLeaves", leaves: [700], confirm: true })).toEqual({ cleared: 1 });
-    expect(await h.ok<any>({ type: "getForeignLeafAlert" })).toEqual({ flagged: [], acknowledged: [700] });
+    const after = await h.ok<any>({ type: "getForeignLeafAlert" });
+    expect(after, JSON.stringify(after)).toEqual({ flagged: [], acknowledged: [700], unverified: [], rpcDisagreement: false });
     expect((await h.send()).ok).toBe(true);
     await h.ok({ type: "lock" });
     expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700], confirm: true })).code).toBe("LOCKED");
@@ -311,5 +312,37 @@ describe("R5 rotation screen: B-08 proposal slots, gas caps (V2.2 and V2.3), cap
     expect(r.error).toMatch(/rotation gas cap/);
     expect(r.error).not.toMatch(/wei/);
     expect((await h.ok<any>({ type: "getAccountView" })).leaf.used).toBe(used);
+  }, T);
+});
+
+describe("R5 real core 469a791/5bc3331: recovery summary, restore, recover from chain", () => {
+  it("recoveryLines says how many keys were skipped and that cancelling still works", async () => {
+    const { recoveryLines, RESTORE_ROTATION_TEXT } = await import("../src/ui/copy");
+    expect(recoveryLines({ skippedLeaves: 3, blockedProposeLeaves: [], blockedCancelLeaves: [] })).toEqual(["Skipped 3 one-time keys for safety after restore.", RESTORE_ROTATION_TEXT]);
+    expect(recoveryLines({ skippedLeaves: 1, blockedProposeLeaves: [1008], blockedCancelLeaves: [] })[0]).toBe("Skipped 1 one-time key for safety after restore.");
+    expect(recoveryLines({ skippedLeaves: 0, blockedProposeLeaves: [1008, 1009], blockedCancelLeaves: [] }).join(" ")).toMatch(/2 proposal slots are blocked/);
+    expect(recoveryLines({ skippedLeaves: 2, blockedProposeLeaves: [], blockedCancelLeaves: [1016] }).join(" ")).not.toMatch(/cancel-only/);
+    expect(RESTORE_ROTATION_TEXT).toBe("You can still cancel a pending key change. Proposing a new key may need a fresh device or backup.");
+  });
+
+  it("recoverLeafState returns the summary and the state keeps it for the owner", async () => {
+    const h = await boot(); await h.setup();
+    const r = await h.ok<any>({ type: "recoverLeafState" });
+    expect(Object.keys(r).sort()).toEqual(["blockedCancelLeaves", "blockedProposeLeaves", "skippedLeaves"]);
+    expect(r.blockedCancelLeaves).toEqual([]);
+    const st = await h.ok<any>({ type: "getState" });
+    expect(st.recovery === null || typeof st.recovery.skippedLeaves === "number").toBe(true);
+    await h.ok({ type: "lock" });
+    expect((await h.call({ type: "recoverLeafState" })).code).toBe("LOCKED");
+  }, T);
+
+  it("restoring a backup reports the recovery summary and marks the device as restored", async () => {
+    const h = await boot(); await h.setup();
+    const b = await h.ok<any>({ type: "exportBackup", passphrase: PASS });
+    const h2 = await boot();
+    const st = await h2.ok<any>({ type: "importBackup", blob: b.blob, passphrase: PASS, merge: false });
+    expect(st.restoredDevice).toBe(true);
+    expect(st.recovery === null || Array.isArray(st.recovery.blockedProposeLeaves)).toBe(true);
+    if (st.recovery) expect(st.recovery.blockedCancelLeaves).toEqual([]);
   }, T);
 });

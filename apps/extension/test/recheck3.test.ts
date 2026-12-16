@@ -21,6 +21,11 @@ describe("B-01 leaf-burn alerts survive this device's own signatures", () => {
     const h = await boot(); await h.setup();
     h.burn(...range(200, 10));
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);
+    // Real R5 core: key slots used by someone else pause ordinary sends until the owner confirms them.
+    expect((await h.send()).code).toBe("FOREIGN_SIGNER");
+    const flagged = (await h.ok<any>({ type: "getForeignLeafAlert" })).flagged;
+    expect(flagged).toEqual(range(200, 10));
+    await h.ok({ type: "acknowledgeForeignLeaves", leaves: flagged, confirm: true });
     expect((await h.send()).ok).toBe(true);
     await h.settle();
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);

@@ -6,7 +6,7 @@ import { api, errorText, ApiError } from "../../api";
 import { Button, Countdown, LeafRing, Notice, Row } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { ScreenHead } from "./Send";
-import { gasCapLines, PROPOSE_BLOCKED_NOTICE, rotationUrgency, stepHints, stepTitle, stepTone } from "../../copy";
+import { FEE_CHANGED_EXPLAINER, LEAF_STATE_EXPLAINER, recoveryLines, RESTORE_ROTATION_TEXT, gasCapLines, PROPOSE_BLOCKED_NOTICE, rotationUrgency, stepHints, stepTitle, stepTone } from "../../copy";
 
 const PHASE_LABEL = {
   "not-proposed": "No rotation pending", proposed: "Waiting for the security delay", ready: "Ready to activate", "foreign-pending": "Unknown key proposed",
@@ -20,19 +20,29 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
   const [confirming, setConfirming] = useState(false);
   const [step, setStep] = useState<RotationStepView | null>(null);
   const [error, setError] = useState<{ code: string; text: string } | null>(null);
+  const [feeKind, setFeeKind] = useState<"rotate" | "cancel" | null>(null);
+  const [recovered, setRecovered] = useState<string[] | null>(null);
+  const recover = async () => {
+    setBusy("rotate"); setError(null);
+    try { setRecovered(recoveryLines(await api({ type: "recoverLeafState" }))); } catch (e) { setError({ code: e instanceof ApiError ? e.code : "", text: errorText(e) }); }
+    finally { setBusy(null); void load(); }
+  };
   const load = useCallback(() => api({ type: "getRotation" }).then(setView, (e) => setError({ code: "", text: errorText(e) })), []);
   useEffect(() => { void load(); const t = setInterval(load, 10_000); return () => clearInterval(t); }, [load]);
 
-  const run = async (kind: "rotate" | "cancel") => {
+  const run = async (kind: "rotate" | "cancel", allowNewLeaf = false) => {
     setBusy(kind);
     setError(null);
     try {
-      const r = await api({ type: kind === "rotate" ? "executeRotation" : "cancelRotation" });
+      const r = await api(allowNewLeaf ? { type: kind === "rotate" ? "executeRotation" : "cancelRotation", allowNewLeaf: true } : { type: kind === "rotate" ? "executeRotation" : "cancelRotation" });
       setStep(r);
+      setFeeKind(null);
       setConfirming(false);
       onDone();
     } catch (e) {
-      setError({ code: e instanceof ApiError ? e.code : "", text: errorText(e) });
+      const code = e instanceof ApiError ? e.code : "";
+      setError({ code, text: errorText(e) });
+      if (code === "FEE_CHANGED") setFeeKind(kind);
     } finally {
       setBusy(null);
       void load();
@@ -99,6 +109,30 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           {caps.now && <Row k="Network fee now" v={caps.now} mono />}
           {(caps.cancelFits === false || caps.proposeFits === false) && <p className="micro warn-text" data-testid="cap-over">The network fee is above what this account allows for {caps.cancelFits === false ? "a cancel" : "a proposal"} right now. Nothing is signed while it is; retry when fees drop.</p>}
         </section>
+      )}
+      {(view?.leafStateDamaged || error?.code === "LEAF_STATE") && (
+        <Notice tone="danger" title="Key records need recovery" icon="alert">
+          <span data-testid="rotation-leaf-state">{LEAF_STATE_EXPLAINER}</span>
+          <div className="btn-row"><Button variant="soft" busy={busy === "rotate"} disabled={!!busy} onClick={() => void recover()} data-testid="recover-leaf-state">Recover from chain</Button></div>
+        </Notice>
+      )}
+      {(recovered ?? (state.recovery ? recoveryLines(state.recovery) : null))?.length ? (
+        <Notice tone="warn" title="Keys skipped for safety" icon="key">
+          <span data-testid="rotation-recovery">{(recovered ?? recoveryLines(state.recovery!)).join(" ")}</span>
+        </Notice>
+      ) : state.restoredDevice || recovered ? (
+        <Notice tone="warn" title="Restored on this device" icon="key">
+          <span data-testid="rotation-restored">{RESTORE_ROTATION_TEXT}</span>
+        </Notice>
+      ) : null}
+      {feeKind && (
+        <Notice tone="warn" title="Sign a new key-rotation step?" icon="alert">
+          <span data-testid="rotation-fee-changed">{FEE_CHANGED_EXPLAINER}</span>
+          <div className="btn-row">
+            <Button variant="ghost" onClick={() => { setFeeKind(null); setError(null); }}>Wait and try later</Button>
+            <Button variant="danger" busy={!!busy} disabled={!!busy} onClick={() => void run(feeKind, true)} data-testid="fee-changed-confirm">Confirm signing a new one</Button>
+          </div>
+        </Notice>
       )}
       {view && !deployed && <Notice tone="info" title="Account not deployed yet">Your first send deploys the account. Key rotation is available after that.</Notice>}
       {view?.backupStale && <Notice tone="warn" title="Back up the new key first" action={<button className="link strong" onClick={() => nav({ name: "backup" })} data-testid="rotation-backup">Update backup →</button>}>A new signing key was prepared. Your backup must contain it before the rotation can go ahead.</Notice>}

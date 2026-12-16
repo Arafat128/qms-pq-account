@@ -13,22 +13,23 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   PREFUND_UNAVAILABLE: "Balance unavailable: the wallet couldn't read this account's balance and deposit, so nothing was signed. Check your connection or the RPC setting, then try again.",
   INSUFFICIENT_FUNDS: "Not enough QMS to cover the amount, the maximum network fee and any sends still pending. Nothing was signed.",
   FOREIGN_SIGNER: "Ordinary sends are paused: this account's key was used on chain by a transaction this wallet didn't sign. Nothing was signed. Open the security review to rotate the key, or to confirm it was your other device.",
-  FEE_CHANGED: "The network fee changed while this transaction was being prepared, so nothing was signed. Review it and send again.",
+  FEE_CHANGED: "The network fee rose above what an earlier signed key-rotation step pays, and the network didn't take it. Nothing new was signed. Try again later, or confirm signing a new one, which uses another one-time key.",
   ZERO_FEE: "The bundler quoted a zero network fee, which this account refuses. Nothing was signed. Try again shortly, or check the bundler setting.",
   CANCEL_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so the cancel wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a cancel still fits.",
   ROTATION_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so this key-rotation step wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a proposal still fits.",
-  GAS_LIMIT: "This transaction needs more gas than the bundler allows for one transaction, so nothing was signed. Try again later or contact support.",
+  GAS_LIMIT: "The network asked for more gas than your account allows. Nothing was signed. Try again later.",
   GAS_CAP: "The maximum network fee for this transaction is above the account's per-transaction fee cap, so nothing was signed. Try again when fees are lower.",
   ROTATION_PENDING_FOREIGN: "A key change you didn't start is pending on this account. Cancel it on the Key rotation screen before doing anything else.",
   KEYS_EXHAUSTED: "This account has used all 1,008 one-time keys for ordinary transactions. Rotate to a new key to keep using it.",
   KEY_MISMATCH: "The account's on-chain key isn't one this wallet holds, so signing is blocked. Restore your newest backup.",
   CORRUPTED: "The stored wallet data failed its integrity check. Restore from your encrypted backup.",
-  LEAF_STATE: "The wallet refused to sign so it can't reuse a one-time key. Nothing was signed. Close other wallet windows and try again.",
+  LEAF_STATE: "This wallet's record of which one-time keys it used is damaged or missing, so it won't sign until the record is rebuilt. Nothing was signed. Use \"Recover from chain\" on the Key rotation screen.",
   LEAF_REUSE_REFUSED: "The wallet refused to sign so it can't reuse a one-time key. Nothing was signed. Close other wallet windows and try again.",
   CONCURRENT_WRITE: "The wallet refused to sign so it can't reuse a one-time key. Nothing was signed. Close other wallet windows and try again.",
   CHAIN: "Couldn't read the QMS network. Check your connection or the RPC setting.",
   BUNDLER: "The bundler couldn't process the transaction. Make sure it's running, then try again.",
   INVALID_INPUT: "That request isn't valid.",
+  LEAF_UNVERIFIED: "Sends are paused: the wallet couldn't confirm who used some of this account's one-time keys on chain. This isn't proof of a problem, but it isn't confirmed safe either. Nothing was signed. Check again later, add a backup RPC in Settings, or open the security review.",
 };
 
 const RATE_LIMITED = /rate limit/i;
@@ -39,6 +40,12 @@ const UNFUNDED = /\bAA21\b|didn.t pay prefund/i;
 export function describeCoreError(code: string, detail: string): { code: string; message: string } {
   if (code === "BUNDLER" && UNFUNDED.test(detail)) {
     return { code: "INSUFFICIENT_FUNDS", message: "This account doesn't hold enough QMS to pay the network fee. Send QMS to its address first." };
+  }
+  if (code === "INVALID_INPUT" && /not deployed yet/.test(detail)) {
+    return { code: "NOT_DEPLOYED", message: "This account isn't deployed yet, so it can't propose a key rotation. Make your first send to deploy it, then rotate its key. Nothing was signed." };
+  }
+  if (code === "LEAF_UNVERIFIED" && /RPCs disagree/.test(detail)) {
+    return { code: "LEAF_UNVERIFIED", message: "Your network sources disagree, so sends are paused until they match. Nothing was signed. Try again later." };
   }
   if (code === "CHAIN" && RATE_LIMITED.test(detail)) {
     return { code: "RATE_LIMITED", message: "The RPC endpoint is rate limiting requests. Nothing was signed. Try again in a minute or set your own RPC in Settings." };

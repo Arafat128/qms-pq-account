@@ -6,7 +6,7 @@ import { api, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { Button, Row, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
-import { NETWORK_EXTRAS_HINT, pendingCheckText, pendingSendsSummary, RELEASE_WARNING, releasedToast, WATCH_RESTART_HINT } from "../../copy";
+import { BACKUP_RPC_NUDGE, NETWORK_EXTRAS_HINT, pendingCheckText, pendingSendsSummary, RELEASE_WARNING, releasedToast, WATCH_RESTART_HINT } from "../../copy";
 
 export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => void; onLock: () => void }) {
   const [s, setS] = useState<SettingsView | null>(null);
@@ -105,6 +105,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
         <label className="field"><span className="field-label">Bundler URL</span><input className="mono sm" value={bundler} onChange={(e) => setBundler(e.target.value)} spellCheck={false} placeholder={DEFAULT_BUNDLER_URL} data-testid="bundler-url" /></label>
         <label className="field"><span className="field-label">RPC URL</span><input className="mono sm" value={rpc} onChange={(e) => setRpc(e.target.value)} spellCheck={false} placeholder={DEFAULT_RPC_URL} data-testid="rpc-url" /></label>
         <label className="field"><span className="field-label">Backup RPC URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={rpcBackups} onChange={(e) => setRpcBackups(e.target.value)} spellCheck={false} placeholder="https://" data-testid="rpc-backups" /></label>
+        {s && s.rpcFallbackUrls.length === 0 && <p className="micro warn-text" data-testid="rpc-backup-nudge">{BACKUP_RPC_NUDGE}</p>}
         <label className="field"><span className="field-label">Extra bundler URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={bundlerExtras} onChange={(e) => setBundlerExtras(e.target.value)} spellCheck={false} placeholder="https://" data-testid="bundler-extras" /></label>
         <p className="micro">{NETWORK_EXTRAS_HINT}</p>
         <Button variant="soft" busy={busy} onClick={saveUrls} disabled={unchanged} data-testid="save-network">Save network</Button>
