@@ -21,7 +21,7 @@ const a = await core.createAccount("Main", { dailyLimitWei }); // fresh LMS key;
 core.deploymentCall(a.id);                    // { to: factory, data, address } for deploying from any EOA
 core.getAddress(a.id);
 await core.getLeafStatus(a.id);               // { used, total: 1024, warn, remaining, mustRotate, backupStale, state, ... }
-await core.estimate({ accountId: a.id, to, valueWei, data });      // exact limits + fees the next send would use, maxCostWei
+await core.estimate({ accountId: a.id, to, valueWei, data });      // exact limits + fees the next send would use, maxCostWei, prefund: { ok, ... } (send's funds check)
 await core.buildAndSend({ accountId: a.id, to, valueWei, data });  // waits for the receipt -> { userOpHash, txHash, leaf, status, ... }
 const blob = await core.exportBackup(backupPass);
 await core.importBackup(blob, backupPass);    // chain-checked leaf skip; creates a vault if none exists
@@ -40,7 +40,9 @@ plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQ
 (the bundler quoted `maxFeePerGas` 0, which PQAccountV2.2 rejects; nothing signed), `CANCEL_GAS_CAPPED`
 (a cancel with tight limits would still exceed the gas cost cap; nothing signed),
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
-`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes. If submitting fails with a timeout, a rate limit or a network error, the signed op may already be with the bundler: the result is `pending` with a `warning` that it may still land (or the receipt, if it appears), and the leaf stays used. An explicit bundler rejection is still raised as an error.
+`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes. Unless submitting fails with a definite bundler rejection (`BundlerRejection`: an HTTP 200 JSON-RPC error with an ERC-4337 code, -32500..-32507 or -32602, or an AAxx reason), the signed op may already be with the bundler: timeouts, rate limits, network errors, gateway 5xx or HTML pages, -32603 and a different userOpHash all give `pending` with a `warning` that it may still land (or the receipt, if it appears), and the leaf stays used. A definite rejection is raised as an error.
+
+**Pending sends.** The prefund and value of every signed send are written to the account's pending-send record before the op is sent, and are counted against its funds until the outcome is settled on chain: a receipt (included or reverted), the leaf's nonce used on chain, or a newer key epoch on chain. There is no timer (Alto's mempool does not expire ops). The record is sealed under the vault key and stored through the `StorageAdapter` at `STORAGE_KEYS.app(pendingLedgerName(address))` = `qms-pq/app/_pending:<address, lower-case hex without 0x>`, so it survives a relaunch or an MV3 service-worker restart; app data names starting with `_` are reserved. `pendingSends(id)` lists them; `releasePendingSends(id, hashes?)` drops them on the owner's request (only for sends that can no longer land), and also clears a record that fails authentication (`CORRUPTED`).
 Account labels are stored only inside the encrypted vault and backups.
 
 Argon2id is the pure-JS `@noble/hashes` implementation (no WASM), so the extension CSP needs no `'wasm-unsafe-eval'`.
@@ -90,10 +92,17 @@ PQAccountV2.2 leaf classes (the contract enforces them):
 Propose and cancel are whole-callData UserOps and take effect during validation, so one that would do nothing
 fails validation and spends no leaf. A propose uses the next unused propose leaf (1008 or later). A cancel uses the
 next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf. It never
-skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses the lowest cancel-only leaf
-that is unused on chain and not signed by this wallet, even one below the counter (a resync or restore can jump the
-counter past a leaf a thief left free). Because at most 7 cancels can happen while a rotation is pending, at least
-one cancel-only leaf is always left on chain, so a pending rotation can always be cancelled.
+skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses a cancel-only leaf that is
+unused on chain and not signed by this wallet: the next one at or above the counter, otherwise a random one below it
+(a resync or restore can jump the counter past a leaf a thief left free). Because at most 7 cancels can happen while a
+rotation is pending, at least one cancel-only leaf is always left on chain.
+
+Every signed propose, cancel and finalize is stored. Before signing a new one, the wallet resends its stored op of the
+same kind, unchanged, while that op's leaf is still unused on chain. A cancel that lost a race (a thief cancelled and
+proposed again first) or whose submit was uncertain is therefore resent rather than replaced, and costs no further
+leaf; each such round costs the thief a proposal leaf. A new cancel is signed only when the stored one cannot be
+accepted any more (for example it pays less than the current gas price). The owner can cancel as long as the bundler
+accepts the cancel and the wallet keeps its stored state; see the residual risks below.
 When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf above
 every used leaf.
 If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
@@ -137,18 +146,24 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
   account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
 - **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
+  This includes cancel-only leaves below the counter: a device restored from an older backup does not know a cancel
+  another device signed but that has not landed. It picks such a leaf at random among the free ones, which makes a
+  collision unlikely but not impossible; a collision there can only ever carry a cancel.
+- **Stored rotation ops live in local storage.** If that storage is lost, a cancel that is still unconfirmed cannot be
+  resent and the next cancel uses another leaf. A bundler that censors cancels can still block them.
 - **B-08: a resync can block proposing.** When local leaf state is resynced after a leaf above the counter was used on
   chain (for example a thief spent leaf 1015, or leaf 1023), the counter moves to the highest used leaf + 1 + margin,
   capped at the first unused cancel-only leaf above every used leaf. If that lands on 1016 or later, or past 1024,
   `executeRotation` can no longer propose (KEYS_EXHAUSTED), even though propose leaves may be free. Cancelling still works
   (D-01). Signing skipped propose or normal leaves below the counter is not done, because a lost local binding could
-  make such a leaf reusable; changing that policy is a separate decision.
+  make such a leaf reusable; changing that policy is a separate decision. Skipped cancel-only leaves are the exception
+  (see the multi-device note above).
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.
 - **The RPC is trusted** for chain reads. It cannot choose what gets signed (the hash is computed locally), and its answers
   only move the leaf counter forward. A lying RPC could still hide used leaves during a restore.
-- **Deployment** costs about 5.1M verification gas on PQAccountV2.2. The per-UserOp gas check mirrors the local Alto bundler's 7M `max-gas-per-user-op`, which applies to the bundle transaction gas limit (AA95 floor x 105%), not to the sum of the UserOp gas limits; a first send with initCode fits with its full margins. If only the margins would push an op over that limit, they are reduced (never below the estimate); `GAS_LIMIT` is raised only when the unmargined estimate itself does not fit. QMS Testnet 2 block headers carry `requestsHash`, a Prague field, so EIP-7623 is treated as active: the gas bound is never below the bundle transaction's EIP-7623 calldata floor (21000 + 10 x tokens), and an op whose floor is above the bundle gas limit Alto would set is refused with `GAS_LIMIT` before signing. `GAS_CAP` means something else: the maximum fee (gas limits x `maxFeePerGas`) is above the account's fee cap. Before signing, the account's balance must cover any value sent plus whatever part of the prefund (all gas limits x `maxFeePerGas`) its EntryPoint deposit does not cover; the deposit never pays value. `ChainReader.accountFunds` returns `{ balance, deposit }`. The check runs for every UserOp, cancels included; a chain reader without `accountFunds` makes every send fail with `PREFUND_UNAVAILABLE` before signing.
+- **Deployment** costs about 5.1M verification gas on PQAccountV2.2. The per-UserOp gas check mirrors the local Alto bundler's 7M `max-gas-per-user-op`, which applies to the bundle transaction gas limit (AA95 floor x 105%), not to the sum of the UserOp gas limits; a first send with initCode fits with its full margins. If only the margins would push an op over that limit, they are reduced (never below the estimate); `GAS_LIMIT` is raised only when the unmargined estimate itself does not fit. QMS Testnet 2 block headers carry `requestsHash`, a Prague field, so EIP-7623 is treated as active: the gas bound is never below the bundle transaction's EIP-7623 calldata floor (21000 + 10 x tokens), and the lowest bundle gas limit Alto can set for the op (zero calldata bytes at 4 gas, signature, nonce and beneficiary bytes at 4) must cover it: when it does not, `verificationGasLimit` is raised until it does (EntryPoint v0.7 charges no penalty on unused verification gas), and `GAS_LIMIT` is raised only when the result is above `max-gas-per-user-op`. Both bundler settings can be overridden with the `bundlerGasLimits` option ({ maxGasPerOp, executorGasMultiplier }, default 7M and 105). `GAS_CAP` means something else: the maximum fee (gas limits x `maxFeePerGas`) is above the account's fee cap. Before signing, the account's balance must cover any value sent plus whatever part of the prefund (all gas limits x `maxFeePerGas`) its EntryPoint deposit does not cover; the deposit never pays value. `ChainReader.accountFunds` returns `{ balance, deposit }`. The check runs for every UserOp, cancels included; a chain reader without `accountFunds` makes every send fail with `PREFUND_UNAVAILABLE` before signing.
   As a fallback, `deploymentCall` returns the permissionless factory call for any EOA (the address commits to the key
   and daily limit, so this cannot be front-run into a different account).
 - `executeRotation` in the `waiting` phase sends nothing and has no `txHash`.
@@ -160,5 +175,5 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
 npm install
 npm run typecheck && npx tsc -p tsconfig.test.json
 npm test                     # vitest: vault, leaf state, crash/rollback, backup, rotation, UserOp, LMS vectors
-QMS_ENV_FILE=../../.env node scripts/live-check.ts   # live check on QMS Testnet 2 through the local bundler
+npm run live                 # optional live check on QMS Testnet 2 (needs a funded testnet deployer; see scripts/live-check.ts)
 ```

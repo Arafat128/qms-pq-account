@@ -1,5 +1,5 @@
 import { decodeFunctionData, getAddress, hexToBytes, toFunctionSelector, type Address, type Hex } from "viem";
-import type { AccountChainState, BundlerClient, ChainReader, GasEstimate, GasPrice, UserOpReceipt } from "../../src/chain.ts";
+import type { AccountChainState, BundlerClient, ChainReader, GasEstimate, GasPrice, LandedUserOp, UserOpReceipt } from "../../src/chain.ts";
 import { CoreError } from "../../src/errors.ts";
 import { lmsVerify, WALLET_SIG_LEN } from "../../src/lms.ts";
 import { ACCOUNT_ABI, FACTORY_ABI, nonceKey, predictAccountAddress, userOpHash, type PackedUserOperation, type UserOperationV07 } from "../../src/userop.ts";
@@ -39,6 +39,8 @@ export class FakeNet implements ChainReader, BundlerClient {
   /** Next finalize UserOp is included but reverts (e.g. a cancel in the same bundle cleared the proposal): pending cleared, new-key leaf spent. */
   failNextFinalizeExecution = false;
   events: { name: string; I?: Hex; root?: Hex; executeAfter?: number }[] = [];
+  /** R4-03: UserOperationEvent logs, as the EntryPoint emits them for every included UserOp. */
+  landed: (LandedUserOp & { sender: Address })[] = [];
 
   private up() { if (this.offline) throw new CoreError("CHAIN", "network down"); }
 
@@ -176,14 +178,22 @@ export class FakeNet implements ChainReader, BundlerClient {
       else activate(acct.pending!.I, acct.pending!.root, 1);
     } else { success = false; reason = "unsupported in fake"; }
     this.block += 1n;
+    this.landed.push({ sender, userOpHash: hash.toLowerCase() as Hex, nonce: op.nonce, success, blockNumber: this.block });
     this.receipts.set(hash, { userOpHash: hash, success, reason, actualGasUsed: 280_000n, actualGasCost: 280_000n * op.maxFeePerGas, txHash: hash, blockNumber: this.block });
     return hash;
   }
 
   async receipt(h: Hex) { this.up(); return this.receipts.get(h.toLowerCase()) ?? null; }
 
+  async landedUserOps(a: Address): Promise<LandedUserOp[]> {
+    this.up();
+    return this.landed.filter((l) => l.sender === getAddress(a)).map(({ userOpHash, nonce, success, blockNumber }) => ({ userOpHash, nonce, success, blockNumber }));
+  }
+
   /** Simulate an op signed elsewhere (e.g. another device holding the same key) being included at leaf q. */
   markUsed(a: Address, epoch: bigint, q: number) {
+    this.block += 1n;
+    this.landed.push({ sender: getAddress(a), userOpHash: ("0x" + "ee".repeat(32)) as Hex, nonce: nonceKey(epoch, q) << 64n, success: true, blockNumber: this.block });
     this.nonces.set(getAddress(a) + ":" + nonceKey(epoch, q), 1n);
     const x = this.accounts.get(getAddress(a));
     if (x && x.epoch === epoch) x.leavesUsed += 1;

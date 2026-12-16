@@ -1,6 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, getAddress, isHex, type Address, type Hex } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { WalletError } from "./errors.ts";
+import { BundlerRejection, BundlerUncertain, WalletError } from "./errors.ts";
 import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
 /** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
@@ -34,7 +34,15 @@ export interface ChainReader {
    * provide it, the core refuses to sign (PREFUND_UNAVAILABLE) instead of skipping the prefund check.
    */
   accountFunds?(account: Address): Promise<AccountFunds>;
+  /**
+   * R4-03: every UserOp the EntryPoint included for this account (UserOperationEvent logs), so a used leaf can be
+   * attributed to the exact userOpHash that landed on it. Optional: a reader without it cannot attribute by hash.
+   */
+  landedUserOps?(account: Address): Promise<LandedUserOp[]>;
 }
+
+/** One included UserOp, from the EntryPoint's UserOperationEvent(userOpHash, sender, paymaster, nonce, success, ...). */
+export interface LandedUserOp { userOpHash: Hex; nonce: bigint; success: boolean; blockNumber: bigint }
 
 /** A-02: kept apart because the EntryPoint takes the prefund from the deposit first, but value only ever comes from the balance. */
 export interface AccountFunds { balance: bigint; deposit: bigint }
@@ -74,6 +82,12 @@ const MAX_DELAY_MS = 8000;
 
 class RateLimited extends Error {}
 
+/** ERC-4337 bundler rejection codes (EIP-7769): validation (-32500..-32507) and invalid fields (-32602). */
+const REJECTION_CODES = new Set([-32500, -32501, -32502, -32503, -32504, -32505, -32506, -32507, -32602]);
+/** An EntryPoint validation failure reason (AA10..AA99). */
+export const AA_REASON = /\bAA[1-9][0-9]\b/;
+const definiteRejection = (code: unknown, message: string): boolean => (typeof code === "number" && REJECTION_CODES.has(code)) || AA_REASON.test(message);
+
 export class JsonRpc {
   private id = 0;
   readonly url: string;
@@ -107,14 +121,15 @@ export class JsonRpc {
   }
 
   /** Sends the request and parses the JSON reply, failing with a clear error if either does not settle within ms. */
-  private async fetchWithin(body: string, ms: number, what: string): Promise<{ ok: boolean; status: number; json: unknown }> {
+  private async fetchWithin(body: string, ms: number, what: string): Promise<{ ok: boolean; status: number; json: unknown; notJson?: boolean }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         (async () => {
           const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body });
-          const json = res.status === 429 ? undefined : await res.json();
-          return { ok: res.ok, status: res.status, json };
+          if (res.status === 429) return { ok: res.ok, status: res.status, json: undefined };
+          // R4-06: a gateway's HTML 502/503/504 page is not JSON; report it as a failed reply, not a raw SyntaxError.
+          try { return { ok: res.ok, status: res.status, json: await res.json() }; } catch { return { ok: res.ok, status: res.status, json: undefined, notJson: true }; }
         })(),
         new Promise<never>((_, rej) => { timer = setTimeout(() => rej(this.timedOut(what)), Math.max(1, ms)); }),
       ]);
@@ -126,13 +141,19 @@ export class JsonRpc {
     if (left <= 0) throw this.timedOut(method);
     const res = await this.fetchWithin(JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }), Math.min(left, this.o.requestTimeoutMs), method);
     if (res.status === 429) throw new RateLimited();
-    const j = res.json as { result?: T; error?: { message?: string } };
+    const send = method === "eth_sendUserOperation";
+    const after = send ? "; " + this.outcome(method) : "";
+    const err = (m: string) => (send ? new BundlerUncertain(m + after) : new WalletError(this.kind, m));
+    if (res.notJson) throw err(method + ": HTTP " + res.status + " with a reply that is not JSON" + (send ? "" : "; " + this.outcome(method)));
+    const j = res.json as { result?: T; error?: { message?: unknown; code?: unknown } };
     if (j?.error) {
       const m = String(j.error.message ?? "error");
       if (RATE_LIMITED.test(m)) throw new RateLimited();
-      throw new WalletError(this.kind, method + ": " + m);
+      // R4-06: only an HTTP 200 JSON-RPC error that is an ERC-4337 rejection proves the bundler refused the op.
+      if (send && res.status === 200 && definiteRejection(j.error.code, m)) throw new BundlerRejection(method + ": " + m, typeof j.error.code === "number" ? j.error.code : undefined);
+      throw err(method + ": " + (res.ok ? "" : "HTTP " + res.status + ", ") + m);
     }
-    if (!res.ok) throw new WalletError(this.kind, method + ": HTTP " + res.status);
+    if (!res.ok) throw err(method + ": HTTP " + res.status);
     return j.result as T;
   }
 
@@ -202,14 +223,83 @@ const big = (h: unknown, what: string): bigint => {
   return BigInt(h);
 };
 
+/** keccak256("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)") */
+export const USER_OPERATION_EVENT_TOPIC: Hex = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
+/** Blocks per eth_getLogs request; halved when the endpoint refuses a range or a response. */
+const LOG_RANGE_BLOCKS = 50_000n;
+const RANGE_REFUSED = /range|too many|limit|exceed|more than|too large|response size|query timeout|timed out/i;
+
+interface RawLog { address?: string; topics?: string[]; data?: string; blockNumber?: string; removed?: boolean }
+interface LandedCache { scannedTo: bigint; scannedHash: string; logs: LandedUserOp[] }
+
 export class RpcChainReader implements ChainReader {
   private readonly rpc: JsonRpc;
   private readonly entryPoint: Address;
+  /** R4-03: per account, logs up to a scanned block, so later calls only read newer blocks. Memory only. */
+  private readonly landedCache = new Map<string, LandedCache >();
   private readonly factory: Address;
   constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}) {
     this.rpc = new JsonRpc(url, fetchFn, "CHAIN", retry);
     this.entryPoint = entryPoint;
     this.factory = factory;
+  }
+
+  private async logsIn(account: Address, from: bigint, to: bigint, span: bigint): Promise<LandedUserOp[]> {
+    const out: LandedUserOp[] = [];
+    const senderTopic = "0x" + "0".repeat(24) + account.slice(2).toLowerCase();
+    for (let start = from; start <= to; ) {
+      const end = start + span - 1n < to ? start + span - 1n : to;
+      let logs: RawLog[];
+      try {
+        logs = await this.rpc.call<RawLog[]>("eth_getLogs", [{
+          address: this.entryPoint, fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16),
+          topics: [USER_OPERATION_EVENT_TOPIC, null, senderTopic],
+        }]);
+      } catch (e) {
+        if (span > 1n && e instanceof WalletError && RANGE_REFUSED.test(e.message)) {
+          out.push(...await this.logsIn(account, start, to, span / 2n));
+          return out;
+        }
+        throw e;
+      }
+      if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
+      for (const l of logs) {
+        if (l.removed) continue;
+        const t = l.topics ?? [];
+        if (t.length < 3 || String(t[0]).toLowerCase() !== USER_OPERATION_EVENT_TOPIC || String(t[2]).toLowerCase() !== senderTopic) continue;
+        if (String(l.address ?? this.entryPoint).toLowerCase() !== this.entryPoint.toLowerCase()) continue;
+        if (typeof l.data !== "string" || l.data.length < 2 + 128 || !/^0x[0-9a-fA-F]{64}$/.test(String(t[1]))) throw new WalletError("CHAIN", "malformed UserOperationEvent log");
+        out.push({
+          userOpHash: String(t[1]).toLowerCase() as Hex,
+          nonce: BigInt("0x" + l.data.slice(2, 66)),
+          success: BigInt("0x" + l.data.slice(66, 130)) !== 0n,
+          blockNumber: typeof l.blockNumber === "string" ? BigInt(l.blockNumber) : 0n,
+        });
+      }
+      start = end + 1n;
+    }
+    return out;
+  }
+
+  /**
+   * R4-03: UserOperationEvent logs of this account from block 0 to the latest block, in block-range chunks. Earlier
+   * results are reused while the block they were scanned to is unchanged (same hash); only newer blocks are read.
+   */
+  async landedUserOps(account: Address): Promise<LandedUserOp[]> {
+    const key = account.toLowerCase();
+    const head = await this.rpc.call<{ number: Hex; hash: Hex }>("eth_getBlockByNumber", ["latest", false]);
+    const latest = BigInt(head.number);
+    const c = this.landedCache.get(key);
+    let logs: LandedUserOp[] = [];
+    let from = 0n;
+    if (c && c.scannedTo <= latest) {
+      const b = await this.rpc.call<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
+      if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
+    }
+    if (from <= latest) logs.push(...await this.logsIn(account, from, latest, LOG_RANGE_BLOCKS));
+    const at = from <= latest ? head : await this.rpc.call<{ hash: Hex }>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
+    this.landedCache.set(key, { scannedTo: latest, scannedHash: String(at.hash).toLowerCase(), logs });
+    return logs.map((l) => ({ ...l }));
   }
 
   async chainId(): Promise<number> { return Number(BigInt(await this.rpc.call<Hex>("eth_chainId", []))); }
@@ -314,7 +404,9 @@ export class RpcBundlerClient implements BundlerClient {
   }
 
   async send(op: UserOperationV07): Promise<Hex> {
-    return (await this.rpc.call<Hex>("eth_sendUserOperation", [toRpcUserOp(op), this.entryPoint])).toLowerCase() as Hex;
+    const h = await this.rpc.call<unknown>("eth_sendUserOperation", [toRpcUserOp(op), this.entryPoint]);
+    if (typeof h !== "string") throw new BundlerUncertain("eth_sendUserOperation: the bundler returned no userOpHash; the UserOp was already signed and may still land; check its status before retrying");
+    return h.toLowerCase() as Hex;
   }
 
   async receipt(userOpHash: Hex): Promise<UserOpReceipt | null> {

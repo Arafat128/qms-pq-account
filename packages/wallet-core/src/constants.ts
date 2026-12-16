@@ -22,8 +22,6 @@ export const MIN_SAFETY_MARGIN = 8;
 export const RESTORE_SKIP_SPAN = 128;
 /** Random extra skip in [0, RESYNC_JITTER_SPAN) whenever the chain shows leaves this device did not sign. */
 export const RESYNC_JITTER_SPAN = 32;
-/** A-03: how long a send that returned "pending" is still counted against the account's funds (30 minutes). */
-export const PENDING_CHARGE_TTL_MS = 30 * 60_000;
 /** Leaves at and above the reserved one that must be unused on chain before a signature is produced. */
 export const GUARD_WINDOW = 32;
 export const SIGN_GRIND = 256;
@@ -36,6 +34,13 @@ export const VERIFICATION_GAS_PROPOSE = 400_000n;
 export const CANCEL_VERIFICATION_GAS = 320_000n;
 export const CANCEL_CALL_GAS = 60_000n;
 export const CANCEL_PREVERIFICATION_GAS = 60_000n;
+/**
+ * R4-02: fixed propose limits (a propose cannot be gas-estimated: the dummy signature never records the proposal).
+ * Verification VERIFICATION_GAS_PROPOSE, call 100k (proposeKeyRotation starts the delay), preVerification 70k
+ * (the cancel's 60k plus the two extra call data words, with margin).
+ */
+export const PROPOSE_CALL_GAS = 100_000n;
+export const PROPOSE_PREVERIFICATION_GAS = 70_000n;
 /** First UserOp with initCode: account deployment is ~3.7M gas on top of validation. */
 export const VERIFICATION_GAS_WITH_DEPLOY = 4_500_000n;
 /**

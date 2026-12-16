@@ -50,7 +50,7 @@ async function d01Thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any)
 
 describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023", () => {
   for (const variant of ["relaunch", "restore"] as const) {
-    it(`${variant}: the cancel lands on the lowest free cancel-only leaf (1016), not KEYS_EXHAUSTED`, async () => {
+    it(`${variant}: the cancel lands on a free cancel-only leaf below the counter, not KEYS_EXHAUSTED`, async () => {
       const { net, storage, a, backup, key, acct } = await setup();
       await d01Thief(net, key, a);
       expect(acct.pending).toMatchObject({ root: FOREIGN2.root });
@@ -60,7 +60,9 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
       const id = w2.listAccounts()[0].id;
       expect((await w2.getPendingRotation(id)).phase).toBe("foreign-pending");
       const r = await w2.cancelRotation(id);
-      expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+      expect(r.status).toBe("included");
+      expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
+      expect(r.leaf).toBeLessThan(1023);
       expect(acct.pending).toBeNull();
       expect(net.reuse).toEqual([]);
     });
@@ -73,7 +75,10 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     await thief(net, key, a, NORMAL_LEAVES + 2, proposeData());
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
-    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1017 });
+    const r = await w2.cancelRotation(a.id);
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThan(1016);
+    expect(r.leaf).toBeLessThan(1023);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -91,26 +96,33 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
 });
 
 describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves", () => {
-  it("each rejected cancel burns only the leaf it signed; after a resync the next cancel still finds a free cancel-only leaf", async () => {
+  it("a rejected cancel burns only the leaf it signed; a later call resends that stored op instead of signing more leaves", async () => {
     const { net, storage, a, key, acct } = await setup();
     await d01Thief(net, key, a);
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     const signedLeaves: number[] = [];
     const realSend = net.send.bind(net);
-    let reject = 3;
+    let reject = true;
     net.send = async (op) => {
       if (op.callData === cancelData()) signedLeaves.push(Number((op.nonce >> 64n) & 0xffffffffn));
-      if (op.callData === cancelData() && reject > 0) { reject--; throw new Error("bundler rejected the UserOp"); }
+      if (op.callData === cancelData() && reject) throw new Error("bundler rejected the UserOp: AA24 signature error");
       return realSend(op);
     };
-    for (let i = 0; i < 3; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
-    expect(signedLeaves).toEqual([1016, 1017, 1018]);
-    for (const q of [1016, 1017, 1018]) expect(await used(net, a, q)).toBe(false);
+    for (let i = 0; i < 2; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
+    // call 1 signs one leaf; call 2 resends it (refused again, retried while the rotation is pending), then signs one
+    // more leaf: 2 bound leaves.
+    const distinct = [...new Set(signedLeaves)];
+    expect(signedLeaves.length).toBeGreaterThanOrEqual(3);
+    expect(distinct.length).toBe(2);
+    for (const q of distinct) expect(await used(net, a, q)).toBe(false);
+    reject = false;
     const w3 = newWallet(storage, net);
     await w3.unlock(PASS);
-    expect(await w3.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1019 });
-    expect(signedLeaves).toEqual([1016, 1017, 1018, 1019]);
+    const r = await w3.cancelRotation(a.id);
+    expect(r).toMatchObject({ status: "included", rebroadcast: true });
+    expect(distinct).toContain(r.leaf);
+    expect([...new Set(signedLeaves)].length).toBe(2);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -266,7 +278,7 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
   });
 
-  it("stops counting a pending send after the 30 minute TTL", async () => {
+  it("R4-08: keeps counting a pending send after 31 minutes (no timer), and stops once its leaf is used on chain", async () => {
     const { net, w, a } = await setup();
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     (net as any).accountFunds = async () => ({ balance: ((q.maxCostWei + 1n) * 3n) / 2n, deposit: 0n });
@@ -276,8 +288,14 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     const realNow = Date.now;
     try {
       Date.now = () => realNow() + 31 * 60_000;
-      expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      Date.now = () => realNow() + 30 * 24 * 3600_000;
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
     } finally { Date.now = realNow; }
+    const [p] = await w.pendingSends(a.id);
+    net.markUsed(a.address, 0n, p.leaf);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+    expect(await w.pendingSends(a.id)).toEqual([]);
   });
 });
 
@@ -371,11 +389,14 @@ describe("D-04: large calldata and the EIP-7623 floor", () => {
     expect(bundlerTxGasBound(op(40_000), BUNDLER_EXECUTOR_GAS_MULTIPLIER) < MAX_GAS_PER_OP).toBe(true);
   });
 
-  it("refuses a large-calldata send with GAS_LIMIT before signing", async () => {
+  it("R4-05: sends an 80 KB non-zero payload with verificationGasLimit raised to cover the floor, and refuses one whose floor exceeds 7M with GAS_LIMIT before signing", async () => {
     const { net, w, a } = await setup();
     net.estimate = (async (o: UserOperationV07) => ({ callGasLimit: 50_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n + BigInt((o.callData.length - 2) / 2) * 16n })) as typeof net.estimate;
+    const ok = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex });
+    expect(ok.status).toBe("included");
+    expect(net.sent.at(-1)!.verificationGasLimit > 320_000n).toBe(true);
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex }))).toBe("GAS_LIMIT");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(200_000)) as Hex }))).toBe("GAS_LIMIT");
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(4_000)) as Hex })).status).toBe("included");
@@ -420,12 +441,13 @@ describe("D-05: a submit failure after signing says the op may still land", () =
   });
 
   it("an explicit bundler rejection is rethrown, and the leaf it signed stays used", async () => {
-    const { CoreError } = await import("../src/errors.ts");
+    const { BundlerRejection } = await import("../src/errors.ts");
     const { net, w, a } = await setup();
-    net.send = async () => { throw new CoreError("BUNDLER", "eth_sendUserOperation: AA21 didn't pay prefund"); };
+    net.send = async () => { throw new BundlerRejection("eth_sendUserOperation: AA21 didn't pay prefund", -32500); };
     const before = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);
+    expect(await w.pendingSends(a.id)).toEqual([]);
   });
 });
 
