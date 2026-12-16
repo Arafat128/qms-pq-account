@@ -140,6 +140,19 @@
       "actualGasCostWei": "27756602220528",
       "success": true,
       "at": "2026-12-16T09:39:10.151Z"
+    },
+    {
+      "label": "no-op call",
+      "via": "bundler",
+      "leaf": 7,
+      "userOpHash": "0xfc8e6dddfdc113c1a2c7a578f6576e88058ef1b75fba94e0ed60487db23a2419",
+      "tx": "0xdc81521f0af96747ecf087ebca8251781bdf337459da0b07de43346df508de74",
+      "block": 139541,
+      "receiptGasUsed": 251704,
+      "userOpActualGasUsed": 269546,
+      "actualGasCostWei": "26954601886822",
+      "success": true,
+      "at": "2026-12-16T09:43:49.103Z"
     }
   ],
   "bundler": {
