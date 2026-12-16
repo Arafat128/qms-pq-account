@@ -117,8 +117,14 @@ export interface SecurityAlert {
 export interface AccountWatch {
   baseline: Baseline | null;
   alerts: SecurityAlert[];
-  /** leaf-burn alert dismissed by the owner, with the unexplained uses at that time; it returns only if more appear. */
-  burnAck?: { epoch: number; extra: number } | null;
+  /** leaf-burn alert dismissed by the owner, with the foreign key slots at that time; it returns if any foreign slot
+   *  appears that is not in that set (or the foreign count exceeds the slots that can be named). leaves absent: an old
+   *  count-only dismissal, which hides nothing (fail safe). */
+  burnAck?: { epoch: number; extra: number; leaves?: number[] } | null;
+  /** Foreign key slots named by the last complete check, recorded when the owner dismisses the burn alert. */
+  foreignLeaves?: number[];
+  /** Foreign uses the last complete check could count but not name by slot (leavesUsed above the attributed uses). */
+  foreignUnnamed?: number;
   /** Consecutive watch runs whose chain reads failed for this account. */
   failures?: number;
 }
@@ -153,6 +159,24 @@ export function unexplainedLeaves(chain: WatchChainState, signed: SignedLeaves |
   // Count check: leavesUsed above the used leaves this wallet signed means uses the scan did not attribute to us.
   const ownUsed = chain.usedLeaves.length - foreign;
   return Math.max(foreign, chain.leavesUsed - ownUsed);
+}
+
+/**
+ * The foreign key slots a complete check can name, plus how many foreign uses it could only count. null when the check
+ * cannot decide (scan missing). Dismissal compares these sets, never counts alone.
+ */
+export function foreignLeafSet(chain: WatchChainState, signed: SignedLeaves | null): { leaves: number[]; unnamed: number } | null {
+  if (!chain.usedLeaves) return null;
+  const uniq = (xs: number[]) => [...new Set(xs)].sort((p, q) => p - q);
+  if (signed?.unverified !== undefined) return { leaves: uniq(signed.foreign ?? []), unnamed: 0 };
+  if (!signed || !signed.known) {
+    if (!(chain.usedLeaves.length > 0 || chain.leavesUsed > 0)) return { leaves: [], unnamed: 0 };
+    return { leaves: uniq(chain.usedLeaves), unnamed: Math.max(0, chain.leavesUsed - chain.usedLeaves.length) };
+  }
+  const own = new Set(signed.leaves);
+  const leaves = uniq(signed.foreign ?? chain.usedLeaves.filter((q) => !own.has(q)));
+  const ownUsed = chain.usedLeaves.length - leaves.length;
+  return { leaves, unnamed: Math.max(0, chain.leavesUsed - ownUsed - leaves.length) };
 }
 
 export interface EvaluateInput {
@@ -209,13 +233,21 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
   if (takenOver) {
     alerts.push({ accountId: local.id, label: local.label, kind: "key-changed", since: since("key-changed"), executeAfter: null, chainTime: chain.chainTime, extraUses: 0 });
     keepKind("watch-degraded");
-    return { baseline: base, alerts, burnAck: prev?.burnAck ?? null, failures };
+    return { baseline: base, alerts, burnAck: prev?.burnAck ?? null, failures, ...(prev?.foreignLeaves ? { foreignLeaves: prev.foreignLeaves, foreignUnnamed: prev.foreignUnnamed ?? 0 } : {}) };
   }
 
   const hadBurn = kept.some((a) => a.kind === "leaf-burn");
   const extra = scanFailed ? null : unexplainedLeaves(chain, signed);
   const ack = prev?.burnAck && prev.burnAck.epoch === chain.epoch ? prev.burnAck : null;
-  const newBurn = extra !== null && extra > 0 && extra > (ack?.extra ?? 0);
+  const fset = scanFailed ? null : foreignLeafSet(chain, signed);
+  // Dismissal is by set: any foreign slot outside the dismissed set brings the alert back, even if the count did not grow
+  // (an old slot can leave the window or be reconciled as ours while a new foreign one appears).
+  const acked = ack && Array.isArray(ack.leaves) ? new Set(ack.leaves) : null;
+  const newBurn = extra !== null && extra > 0 && (fset
+    ? !acked || fset.leaves.some((q) => !acked.has(q)) || fset.unnamed > (ack?.extra ?? 0)
+    : extra > (ack?.extra ?? 0));
+  const foreignLeaves = fset ? fset.leaves : prev?.foreignLeaves;
+  const foreignUnnamed = fset ? fset.unnamed : prev?.foreignUnnamed;
   // A burn alert stays until the key changes (rotation) or the owner dismisses it.
   if (newBurn || hadBurn) {
     const before = kept.find((a) => a.kind === "leaf-burn")?.extraUses ?? 0;
@@ -230,7 +262,7 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
   if (scanFailed) keepKind("watch-degraded");
 
   const baseline: Baseline = { epoch: chain.epoch, chainUsed: chain.leavesUsed, highestUsed: chain.highestUsed, localNext: local.localNext, at: now };
-  return { baseline, alerts, burnAck: ack, failures: scanFailed ? failures : 0 };
+  return { baseline, alerts, burnAck: ack, failures: scanFailed ? failures : 0, ...(foreignLeaves ? { foreignLeaves, foreignUnnamed: foreignUnnamed ?? 0 } : {}) };
 }
 
 /**
@@ -273,14 +305,18 @@ export function noteFailure(prev: AccountWatch | undefined, account: { id: strin
     const i = alerts.findIndex((a) => a.kind === "watch-degraded");
     if (i >= 0) alerts[i] = { ...alerts[i]!, extraUses: failures };
   }
-  return { baseline: prev?.baseline ?? null, alerts, burnAck: prev?.burnAck ?? null, failures };
+  return { baseline: prev?.baseline ?? null, alerts, burnAck: prev?.burnAck ?? null, failures, ...(prev?.foreignLeaves ? { foreignLeaves: prev.foreignLeaves, foreignUnnamed: prev.foreignUnnamed ?? 0 } : {}) };
 }
 
-/** Owner dismissed the leaf-burn alert: remember how much was unexplained so the same burns do not re-raise it. */
+/** Owner dismissed the leaf-burn alert: remember which foreign slots were shown so the same burns do not re-raise it. */
 export function acknowledgeBurn(w: AccountWatch): AccountWatch {
   const burn = w.alerts.find((a) => a.kind === "leaf-burn");
   const epoch = w.baseline?.epoch ?? 0;
-  return { ...w, alerts: w.alerts.filter((a) => a.kind !== "leaf-burn"), burnAck: burn ? { epoch, extra: Math.max(burn.extraUses, w.burnAck?.extra ?? 0) } : w.burnAck ?? null };
+  if (!burn) return w;
+  const leaves = [...new Set(w.foreignLeaves ?? [])].sort((p, q) => p - q);
+  const prevAck = w.burnAck && w.burnAck.epoch === epoch && Array.isArray(w.burnAck.leaves) ? w.burnAck : null;
+  const unnamed = Math.max(w.foreignUnnamed ?? 0, prevAck?.extra ?? 0);
+  return { ...w, alerts: w.alerts.filter((a) => a.kind !== "leaf-burn"), burnAck: { epoch, extra: unnamed, leaves } };
 }
 
 export const isHalfPending = (a: Pick<SecurityAlert, "kind" | "executeAfter">) => a.kind === "foreign-rotation" && a.executeAfter === 0;

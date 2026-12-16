@@ -39,6 +39,7 @@ export const watchLabel = (address: string) => "Account " + address.slice(0, 6) 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const numOrNull = (v: unknown) => v === null || num(v);
+const leafList = (v: unknown) => Array.isArray(v) && v.length <= 4096 && v.every((q) => Number.isInteger(q) && q >= 0 && q < 65536);
 
 function stripLabels(state: WatchState): WatchState {
   const out: WatchState = {};
@@ -65,7 +66,9 @@ function validWatch(w: unknown, id: string): w is AccountWatch {
   const b = w.baseline;
   if (b !== null && b !== undefined && !(isObj(b) && num(b.epoch) && num(b.chainUsed) && num(b.highestUsed) && num(b.localNext) && num(b.at))) return false;
   const k = w.burnAck;
-  if (k !== null && k !== undefined && !(isObj(k) && num(k.epoch) && num(k.extra))) return false;
+  if (k !== null && k !== undefined && !(isObj(k) && num(k.epoch) && num(k.extra) && (k.leaves === undefined || leafList(k.leaves)))) return false;
+  if (w.foreignLeaves !== undefined && !leafList(w.foreignLeaves)) return false;
+  if (w.foreignUnnamed !== undefined && !num(w.foreignUnnamed)) return false;
   return w.failures === undefined || num(w.failures);
 }
 

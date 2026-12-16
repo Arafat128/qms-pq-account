@@ -361,7 +361,7 @@ try {
   check("R5 follow-up: readable logs clear the unverified note", !uv.alerts.some((a) => a.kind === "leaf-unverified") && badge2 === "", JSON.stringify(uv.alerts.map((a) => a.kind)) + " " + JSON.stringify(badge2));
 
   // Complete foreign evidence: key slot 800 is used on chain but this wallet never bound it, even with logs unreadable.
-  for (let q = 800; q < 832; q++) fake.usedLeaves.add(q); fake.leavesUsed = fake.usedLeaves.size; fake.block += 1;
+  fake.usedLeaves.add(800); fake.leavesUsed = fake.usedLeaves.size; fake.block += 1;
   fake.logsFail = true;
   await send(pop2, { type: "checkSecurity" });
   uv = (await send(pop2, { type: "getSecurityAlerts" })).data;
