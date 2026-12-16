@@ -1,8 +1,7 @@
 import type { Address } from "viem";
 
 // ---------------------------------------------------------------------------------------------
-// DEPLOYMENT PIN. This is the ONLY file to change when PQAccount is redeployed (a V2.2 redeploy is
-// expected after the leaf-burn finding). Update the four values below together, from the matching
+// DEPLOYMENT PIN. This is the ONLY file to change when PQAccount is redeployed. Update the four values below together, from the matching
 // deployments/<version>-pqaccount-creation-code.json, then run the wallet-core tests: userop.test.ts
 // checks the keccak of the creation code and reproduces the live test account address.
 // Pinned deployment: PQAccountV2.2.

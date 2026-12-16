@@ -8,7 +8,7 @@ export { checkPassphrase, MIN_PASSPHRASE_BITS, MIN_PASSPHRASE_CHARS } from "./pa
 export type { PassphraseCheck } from "./passphrase.ts";
 export { RpcChainReader, RpcBundlerClient } from "./chain.ts";
 export type { ChainReader, BundlerClient, AccountChainState, GasEstimate, GasPrice, UserOpReceipt } from "./chain.ts";
-export { userOpHash, packUserOp, toRpcUserOp, nonceForLeaf, predictAccountAddress } from "./userop.ts";
+export { ACCOUNT_ABI, userOpHash, packUserOp, toRpcUserOp, nonceForLeaf, predictAccountAddress } from "./userop.ts";
 export type { UserOperationV07, PackedUserOperation } from "./userop.ts";
 export * from "./constants.ts";
 export { PQ_ACCOUNT_DEPLOYMENT, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
