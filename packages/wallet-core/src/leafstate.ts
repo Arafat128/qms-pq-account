@@ -1,0 +1,158 @@
+import { hmac } from "@noble/hashes/hmac.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, canonicalJson, ctEqual, hexToBytes, randomBytes, utf8 } from "./bytes.ts";
+import { TOTAL_LEAVES } from "./constants.ts";
+import { WalletError, fail } from "./errors.ts";
+import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
+
+/** Marks a leaf whose two stored copies disagree about the signed message: it can never be signed again. */
+export const CONFLICT = "conflict";
+
+export interface LeafState {
+  root: string;
+  epoch: number;
+  /** Every leaf below next is consumed (signed, reserved and abandoned, or skipped). */
+  next: number;
+  seq: number;
+  /** leaf -> userOpHash (hex, no 0x) it is bound to. */
+  signed: Record<number, string>;
+}
+
+export type LeafLoad =
+  | { status: "ok"; state: LeafState }
+  | { status: "missing"; state: null; detail: string }
+  | { status: "unclear"; state: LeafState | null; detail: string };
+
+interface Rec { kind: "qms-pq-leaf"; v: 1; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
+
+const isHex64 = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+
+/**
+ * Write-ahead one-time-key state. Two MAC-authenticated copies per key (written A then B); a load merges the
+ * valid ones (highest counter wins, signed maps are unioned) and reports anything it cannot vouch for as unclear.
+ * Not secret (leaf indices are public on chain), but integrity matters: a rolled-back counter is how a leaf gets reused.
+ */
+export class LeafStore {
+  private closed = false;
+
+  private readonly storage: StorageAdapter;
+  private readonly macKey: Uint8Array;
+
+  constructor(storage: StorageAdapter, macKey: Uint8Array) {
+    if (macKey.length !== 32) throw new Error("leaf MAC key must be 32 bytes");
+    this.storage = storage;
+    this.macKey = macKey;
+  }
+
+  /** After lock(): every further read or write fails instead of using a wiped MAC key. */
+  close(): void { this.closed = true; }
+
+  private open(): void { if (this.closed) throw new WalletError("LOCKED", "wallet is locked"); }
+
+  private mac(r: Omit<Rec, "mac">): string {
+    return bytesToHex(hmac(sha256, this.macKey, utf8(canonicalJson(r))));
+  }
+
+  private parse(raw: string | null | undefined, root: string): Rec | "invalid" | null {
+    if (raw === null || raw === undefined) return null;
+    let r: Rec;
+    try { r = JSON.parse(raw); } catch { return "invalid"; }
+    if (!r || r.kind !== "qms-pq-leaf" || r.v !== 1 || r.root !== root || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return "invalid";
+    const { mac, ...body } = r;
+    if (!ctEqual(hexToBytes(mac), hexToBytes(this.mac(body)))) return "invalid";
+    if (!Number.isInteger(r.next) || r.next < 0 || r.next > TOTAL_LEAVES) return "invalid";
+    if (!Number.isInteger(r.seq) || r.seq < 0 || !Number.isInteger(r.epoch) || r.epoch < 0) return "invalid";
+    if (!r.signed || typeof r.signed !== "object") return "invalid";
+    for (const [k, v] of Object.entries(r.signed)) {
+      const q = Number(k);
+      if (!Number.isInteger(q) || q < 0 || q >= r.next || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
+    }
+    return r;
+  }
+
+  async load(root: string): Promise<LeafLoad> {
+    this.open();
+    const [ra, rb] = await Promise.all([this.storage.get(STORAGE_KEYS.leafA(root)), this.storage.get(STORAGE_KEYS.leafB(root))]);
+    const parsed = [this.parse(ra, root), this.parse(rb, root)];
+    if (parsed.every((p) => p === null)) return { status: "missing", state: null, detail: "no leaf state stored for this key" };
+    const valid = parsed.filter((p): p is Rec => p !== null && p !== "invalid");
+    const invalid = parsed.filter((p) => p === "invalid").length;
+    if (!valid.length) return { status: "unclear", state: null, detail: "stored leaf state failed authentication" };
+    const problems: string[] = [];
+    if (invalid) problems.push("one stored copy failed authentication");
+    if (new Set(valid.map((v) => v.epoch)).size > 1) problems.push("stored copies disagree on the key epoch");
+    const state: LeafState = { root, epoch: Math.max(...valid.map((v) => v.epoch)), next: Math.max(...valid.map((v) => v.next)), seq: Math.max(...valid.map((v) => v.seq)), signed: {} };
+    for (const v of valid) for (const [k, msg] of Object.entries(v.signed)) {
+      const q = Number(k), prev = state.signed[q];
+      if (prev !== undefined && prev !== msg) { state.signed[q] = CONFLICT; problems.push("stored copies disagree about leaf " + q); }
+      else state.signed[q] = msg;
+    }
+    return problems.length ? { status: "unclear", state, detail: problems.join("; ") } : { status: "ok", state };
+  }
+
+  private async loadOk(root: string): Promise<LeafState> {
+    const l = await this.load(root);
+    if (l.status !== "ok") throw new WalletError("LEAF_STATE", "leaf state is " + l.status + " (" + l.detail + "); resync from chain first");
+    return l.state;
+  }
+
+  /** Persist both copies, then read the primary back to catch a concurrent writer that slipped past the locks. */
+  async write(s: LeafState): Promise<void> {
+    this.open();
+    if (!Number.isInteger(s.next) || s.next < 0 || s.next > TOTAL_LEAVES) fail("LEAF_STATE", "invalid leaf counter");
+    const signed: Record<string, string> = {};
+    for (const [k, v] of Object.entries(s.signed)) signed[k] = v;
+    const body: Omit<Rec, "mac"> = { kind: "qms-pq-leaf", v: 1, root: s.root, epoch: s.epoch, next: s.next, seq: s.seq, signed, writer: bytesToHex(randomBytes(8)) };
+    const raw = JSON.stringify({ ...body, mac: this.mac(body) });
+    await this.storage.set(STORAGE_KEYS.leafA(s.root), raw);
+    await this.storage.set(STORAGE_KEYS.leafB(s.root), raw);
+    const back = await this.storage.get(STORAGE_KEYS.leafA(s.root));
+    if (back !== raw) fail("CONCURRENT_WRITE", "leaf state changed underneath this writer; refusing to continue");
+  }
+
+  /** First state of a brand-new key. Refuses if anything is stored already. */
+  async init(root: string, epoch: number): Promise<void> {
+    const l = await this.load(root);
+    if (l.status !== "missing") fail("LEAF_STATE", "leaf state already exists for this key");
+    await this.write({ root, epoch, next: 0, seq: 1, signed: {} });
+  }
+
+  /** Write-ahead reservation: the counter is durably past q before q is returned. */
+  async reserve(root: string, limit: number): Promise<number> {
+    const s = await this.loadOk(root);
+    const q = s.next;
+    if (q >= limit) {
+      fail("KEYS_EXHAUSTED",
+        limit >= TOTAL_LEAVES ? "all one-time leaves of this key are used" : "only the leaves kept for key rotation remain; rotate the key");
+    }
+    await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+    return q;
+  }
+
+  /** Durably bind a freshly reserved leaf to the exact message it will sign, before the signature exists. */
+  async bind(root: string, q: number, msgHex: string): Promise<void> {
+    if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");
+    const s = await this.loadOk(root);
+    if (!Number.isInteger(q) || q < 0 || q >= s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
+    const prev = s.signed[q];
+    if (prev === msgHex) return;
+    if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
+    await this.write({ ...s, signed: { ...s.signed, [q]: msgHex }, seq: s.seq + 1 });
+  }
+
+  /** Re-read persisted state and require that q is bound to exactly this message. Called right before signing. */
+  async assertBound(root: string, q: number, msgHex: string): Promise<void> {
+    const s = await this.loadOk(root);
+    if (!(q < s.next) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
+  }
+
+  /** Move the counter forward only (never backward). Used for chain resync, restores and imports. */
+  async fastForward(root: string, epoch: number, minNext: number): Promise<LeafState> {
+    const l = await this.load(root);
+    const cur = l.state;
+    const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext)));
+    const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed: { ...(cur?.signed ?? {}) } };
+    await this.write(s);
+    return s;
+  }
+}
