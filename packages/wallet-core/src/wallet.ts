@@ -600,6 +600,24 @@ export class WalletCore {
     return sig;
   }
 
+  /**
+   * R4-11: adopt a rotation of this wallet that landed without a receipt reaching it (finalize-pending). Runs the same
+   * reconciliation as signing: if the chain trusts a later key this wallet holds, that key becomes active and the old
+   * one is retired. If the chain trusts a key this wallet does not hold, nothing changes and false is returned.
+   * Never creates keys, signs or sends.
+   */
+  async syncRotation(id: string): Promise<boolean> {
+    const a = this.acct(id);
+    const before = a.keys.find((k) => k.status === "active")!;
+    try {
+      const { key } = await this.reconcile(a);
+      return key !== before;
+    } catch (e) {
+      if ((e as { code?: string })?.code === "KEY_MISMATCH") return false;
+      throw e;
+    }
+  }
+
   // ---------------------------------------------------------------- sending
 
   /** Signs and sends one call from the account, then waits for the receipt (status "pending" if it times out). */
