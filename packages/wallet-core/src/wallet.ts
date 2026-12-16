@@ -740,11 +740,12 @@ export class WalletCore {
   }
 
   private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<{ prefund: bigint; value: bigint }> {
-    if (typeof this.chain.accountFunds !== "function") fail("PREFUND_UNAVAILABLE", "the chain reader cannot report the account's balance and EntryPoint deposit, so the prefund check cannot run; nothing was signed");
+    const readFunds = this.chain.accountFunds?.bind(this.chain);
+    if (!readFunds) fail("PREFUND_UNAVAILABLE", "the chain reader cannot report the account's balance and EntryPoint deposit, so the prefund check cannot run; nothing was signed");
     const own = totalGas * maxFeePerGas;
     const pend = await this.pendingCharges(account);
     const prefund = own + pend.prefund;
-    const f = await this.chain.accountFunds(account);
+    const f = await readFunds!(account);
     if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");
     value += pend.value;
     const fromBalance = prefund > f.deposit ? prefund - f.deposit : 0n;

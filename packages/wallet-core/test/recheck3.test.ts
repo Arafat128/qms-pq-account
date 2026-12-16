@@ -317,3 +317,12 @@ describe("A-01: the margin clamp shrinks the verification margin first", () => {
     expect(bound(net.sent.at(-1)!) <= MAX_GAS_PER_OP).toBe(true);
   });
 });
+
+describe("A-05: the committed bundler config matches the core's per-UserOp limit", () => {
+  it("bundler/alto.config.json sets max-gas-per-user-op to MAX_GAS_PER_OP (7M)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const cfg = JSON.parse(readFileSync(new URL("../../../bundler/alto.config.json", import.meta.url), "utf8"));
+    expect(BigInt(cfg["max-gas-per-user-op"])).toBe(MAX_GAS_PER_OP);
+    expect(MAX_GAS_PER_OP).toBe(7_000_000n);
+  });
+});
