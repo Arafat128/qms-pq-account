@@ -3,8 +3,12 @@
 // checks the security watch stays quiet and saves real screenshots. Passphrases are random and never printed;
 // they are saved only to the local live folder (outside the repo) so the testnet wallet stays recoverable.
 // Usage: node e2e/live.mjs <live-folder> <recipient> <amount>
+// Resume: node e2e/live.mjs --resume [--dry] <live-folder> <recipient> <amount>
+//   Reuses the saved wallet, Edge profile and funding in the run folder (outside the repo). Passphrases are read from
+//   that folder's secrets.json only and never logged. Creation and funding are skipped; the run continues from the
+//   first send. --dry stops on the home screen after unlock and signs nothing.
 import { chromium } from "playwright-core";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -12,18 +16,31 @@ import { randomBytes } from "node:crypto";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const EXT = resolve(here, "../dist");
 const SHOTS = resolve(here, "../../../docs/extension/real");
-const [LIVE, RECIPIENT, AMOUNT] = process.argv.slice(2);
-if (!LIVE || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT ?? "") || !AMOUNT) throw new Error("usage: node e2e/live.mjs <live-folder> <recipient> <amount>");
+const argv = process.argv.slice(2);
+const RESUME = argv.includes("--resume");
+const DRY = argv.includes("--dry");
+const [LIVE, RECIPIENT, AMOUNT] = argv.filter((a) => !a.startsWith("--"));
+if (!LIVE || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT ?? "") || !AMOUNT) throw new Error("usage: node e2e/live.mjs [--resume [--dry]] <live-folder> <recipient> <amount>");
+if (DRY && !RESUME) throw new Error("--dry only applies to --resume");
 mkdirSync(SHOTS, { recursive: true });
 mkdirSync(LIVE, { recursive: true });
 const RPC = "https://rpc.testnet.qms.finance";
 const WORDS = ["amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper", "kelp", "lumen", "maple", "nectar", "onyx", "prism", "quartz", "raven", "sierra", "tundra"];
 const randomPass = () => { const b = randomBytes(8); return [...b.subarray(0, 5)].map((x) => WORDS[x % WORDS.length]).join("-") + "-" + b.readUInt16BE(5) + "-" + randomBytes(6).toString("base64url"); };
-const PASS = randomPass(), BACKUP_PASS = randomPass();
+let PASS = randomPass(), BACKUP_PASS = randomPass();
+let savedAddress = null;
+if (RESUME) {
+  for (const f of ["secrets.json", "address.txt", "profile"]) if (!existsSync(join(LIVE, f))) throw new Error("resume: the run folder is missing its saved wallet data");
+  const saved = JSON.parse(readFileSync(join(LIVE, "secrets.json"), "utf8"));
+  if (typeof saved.passphrase !== "string" || !saved.passphrase) throw new Error("resume: no saved passphrase in the run folder");
+  PASS = saved.passphrase; BACKUP_PASS = typeof saved.backupPassphrase === "string" ? saved.backupPassphrase : "";
+  savedAddress = readFileSync(join(LIVE, "address.txt"), "utf8").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(savedAddress)) throw new Error("resume: saved address is not an address");
+}
 const redact = (s) => String(s).split(PASS).join("<pass>").split(BACKUP_PASS).join("<backup-pass>");
 const results = [];
 const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok, detail: redact(detail) }); console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " — " + redact(detail) : "")); };
-let n = 0;
+let n = RESUME && existsSync(SHOTS) ? Math.max(0, ...readdirSync(SHOTS).map((f) => Number(/^(\d+)-/.exec(f)?.[1] ?? 0))) : 0;
 const shot = async (page, name) => { n += 1; await page.waitForTimeout(600); await page.screenshot({ path: join(SHOTS, String(n).padStart(2, "0") + "-" + name + ".png") }); };
 const tid = (p, id) => p.getByTestId(id);
 const send = (page, msg) => page.evaluate((m) => chrome.runtime.sendMessage(m), msg);
@@ -41,7 +58,31 @@ if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 20000 });
 const id = new URL(sw.url()).host;
 const url = (p) => "chrome-extension://" + id + "/" + p;
 const summary = { address: null, txHash: null, userOpHash: null };
+let pop = null;
+async function resumeFromHome() {
+  pop = await ctx.newPage(); await pop.setViewportSize({ width: 360, height: 600 }); await pop.goto(url("popup.html"));
+  const locked = await Promise.race([
+    tid(pop, "unlock-pass").waitFor({ timeout: 60000 }).then(() => true).catch(() => new Promise(() => {})),
+    tid(pop, "balance").waitFor({ timeout: 60000 }).then(() => false).catch(() => new Promise(() => {})),
+  ]).catch(() => { throw new Error("resume: neither the unlock screen nor Home appeared"); });
+  if (locked) { await tid(pop, "unlock-pass").fill(PASS); await tid(pop, "unlock").click(); }
+  await tid(pop, "balance").getByText("QMS").waitFor({ timeout: 90000 });
+  await pop.waitForTimeout(1500);
+  const v0 = (await send(pop, { type: "getAccountView" })).data;
+  summary.address = v0.address;
+  check("resume: saved wallet unlocked, same account as the first run", v0.address?.toLowerCase() === savedAddress.toLowerCase(), v0.address);
+  check("resume: account still undeployed with no key used", v0.status?.deployed === false && v0.leaf.used === 0, "deployed=" + v0.status?.deployed + " used=" + v0.leaf.used);
+  const bal = BigInt(await rpc("eth_getBalance", [v0.address, "latest"]) ?? "0x0");
+  check("resume: account already funded", bal > 0n, String(bal) + " wei");
+  if (bal === 0n) throw new Error("resume: account is not funded");
+  const alerts = (await send(pop, { type: "getSecurityAlerts" })).data;
+  check("resume: no security alerts before the first send", (alerts?.alerts ?? []).length === 0 && (await tid(pop, "security-alerts").count()) === 0, JSON.stringify(alerts?.alerts));
+  await shot(pop, "popup-home-resumed");
+}
 try {
+  if (RESUME) {
+    await resumeFromHome();
+  } else {
   const ob = await ctx.newPage(); await ob.setViewportSize({ width: 1280, height: 900 }); await ob.goto(url("onboarding.html"));
   await tid(ob, "welcome").waitFor();
   await shot(ob, "onboarding-welcome");
@@ -63,7 +104,7 @@ try {
   await tid(ob, "done").waitFor();
   await shot(ob, "onboarding-done");
 
-  const pop = await ctx.newPage(); await pop.setViewportSize({ width: 360, height: 600 }); await pop.goto(url("popup.html"));
+  pop = await ctx.newPage(); await pop.setViewportSize({ width: 360, height: 600 }); await pop.goto(url("popup.html"));
   await tid(pop, "balance").getByText("QMS").waitFor({ timeout: 30000 });
   const v0 = (await send(pop, { type: "getAccountView" })).data;
   summary.address = v0.address;
@@ -86,6 +127,10 @@ try {
   await pop.waitForTimeout(1500);
   await shot(pop, "popup-home-funded");
 
+  }
+  if (DRY) {
+    console.log("DRY resume: stopped on the home screen, nothing signed");
+  } else {
   await tid(pop, "go-send").click();
   await tid(pop, "send-to").fill(RECIPIENT);
   await tid(pop, "send-amount").fill(AMOUNT);
@@ -142,11 +187,12 @@ try {
   await tid(pop, "unlock-pass").fill(PASS);
   await tid(pop, "unlock").click();
   await tid(pop, "balance").getByText("QMS").waitFor({ timeout: 60000 });
+  }
 } catch (e) {
   check("live run completed", false, String(e?.message ?? e).split("\n")[0]);
 }
 await ctx.close();
-writeFileSync(join(LIVE, "summary.json"), JSON.stringify({ ...summary, results }, null, 2));
+writeFileSync(join(LIVE, RESUME ? (DRY ? "summary-resume-dry.json" : "summary-resume.json") : "summary.json"), JSON.stringify({ ...summary, results }, null, 2));
 const failed = results.filter((r) => !r.ok).length;
 console.log("SUMMARY " + JSON.stringify(summary));
 console.log("\n" + (results.length - failed) + "/" + results.length + " checks passed");
