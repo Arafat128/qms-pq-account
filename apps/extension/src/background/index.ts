@@ -11,9 +11,14 @@ import { ChromeStorageAdapter } from "./storageAdapter";
 import { createWatchChain, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
 import {
-  acknowledgeBurn, alertKey, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
+  acknowledgeBurn, alertKey, chainKeyIdMissing, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
   type AccountWatch, type ForeignSeen, type LocalAccount, type SecurityAlert, type SignedLeaves, type WatchAccountState, type WatchChainState, type WatchState,
 } from "./watch";
+
+/** See chainKeyIdMissing in watch.ts: only a zero chain key identifier lets a leaf record stand in for keyHeld. */
+async function chainKeyUnidentified(chain: WatchAccountState | null): Promise<boolean> {
+  return chainKeyIdMissing(chain) && (await readSignedLeaves(chain?.root)).known;
+}
 
 class UserError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
@@ -321,7 +326,7 @@ const handlers: Handlers = {
     }
     void runWatch([id]);
     await recordActivity(id, { kind: "send", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
-    return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount };
+    return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount, warning: res.status === "pending" ? res.warning ?? null : null };
   },
 
   async getActivity() {
@@ -386,13 +391,16 @@ const handlers: Handlers = {
     void runWatch([id]);
     if (r.send) {
       // finalize-failed is recorded as reverted even when the op was included: the new key did not become active.
-      const status = r.phase === "finalize-failed" ? "reverted" : r.send.status;
+      const status = r.phase === "finalize-failed" ? "reverted" : r.phase === "finalize-pending" ? "pending" : r.send.status;
       await recordActivity(id, { kind: r.phase === "proposed" || r.phase === "half-pending" ? "rotation-proposed" : "rotation", status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send.leaf, at: Date.now() });
     }
-    const message = r.phase === "finalize-failed"
+    const message = r.phase === "finalize-pending"
+      ? "The activation was submitted, but no receipt arrived yet, so the new key is not confirmed active. Check the rotation status again later; don't start another rotation meanwhile."
+      : r.phase === "finalize-failed"
       ? "The activation was included, but the new key is not active. It used one of the new key's one-time signatures (leaf " + (r.send?.leaf ?? "?") + "). Check the rotation status and try again."
       : null;
-    const pending = r.send?.status === "pending";
+    // finalize-pending: the core has no receipt for the finalize yet. Never shown as success.
+    const pending = r.send?.status === "pending" || r.phase === "finalize-pending";
     // B-06: the core reports "proposed" even when the included proposal is no longer pending (cleared in the same
     // block) or a different key is pending. Never label that as a successful proposal.
     // Core API note: if wallet-core later returns a distinct phase (propose-cleared / foreign-pending), map it here.
@@ -506,9 +514,10 @@ async function localAccounts(): Promise<LocalAccount[]> {
     const pr = status.deployed ? await core.getPendingRotation(a.id).catch(() => null) : null;
     const pendingKey: LocalAccount["pendingKey"] = pr?.isOurs && pr.I && pr.root ? { I: pr.I.toLowerCase(), root: pr.root.toLowerCase() } : null;
     out.push({ id: a.id, label: a.label, address: a.address, epoch: leaf.epoch, localNext: leaf.used, pendingKey, keyHeld: status.keyHeld,
-      // B-04: keyHeld only means something once the account is deployed. If the chain's active key has a leaf record
-      // on this device, this wallet created that key, so treat it as held (covers chains/fakes that report a zero lmsI).
-      keyHeldKnown: status.deployed && (status.keyHeld || !(await readSignedLeaves((await watchChainReader.readAccount(a.address).catch(() => null))?.root)).known),
+      // B-04: keyHeld only means something once the account is deployed. A chain key identifier of all zeros is not a
+      // real chain state; only then does a leaf record for the chain root on this device count as "held" (test chains).
+      // A real key someone else activated has a non-zero I and a root this wallet never created, so it is still foreign.
+      keyHeldKnown: status.deployed && (status.keyHeld || !chainKeyUnidentified(await watchChainReader.readAccount(a.address).catch(() => null))),
     });
   }
   return out;
@@ -574,11 +583,33 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
     console.warn("watch leaf scan failed", String((e as Error)?.message ?? e));
   }
   const chain: WatchChainState = withLeaves(acct, used);
-  const signed: SignedLeaves | null = scanFailed ? null : await readSignedLeaves(acct.root);
   const local: LocalAccount = t.local ?? { ...t, address: t.address, localNext: prev?.baseline?.localNext ?? 0 };
+  let signed: SignedLeaves | null = null;
+  let keyMismatch = false;
+  let usageChain = chain;
+  if (!scanFailed && !locked) {
+    // Unlocked: the core's read-only leaf usage report is the source of truth for signed-set accounting.
+    try {
+      const u = await core.getLeafUsage(t.id);
+      signed = { known: true, leaves: u.signedHere, epoch: u.epoch, foreign: u.foreign };
+      usageChain = { ...chain, usedLeaves: u.usedOnChain, highestUsed: u.usedOnChain.length ? Math.max(...u.usedOnChain) : -1 };
+    } catch (e) {
+      if ((e as { code?: string })?.code === "KEY_MISMATCH") {
+        // The chain trusts a key this wallet does not hold: key-changed. Test chains with a zero I are the exception.
+        signed = await readSignedLeaves(acct.root);
+        keyMismatch = !(chainKeyIdMissing(acct) && signed.known);
+      } else {
+        scanFailed = true;
+        console.warn("watch leaf usage failed", String((e as Error)?.message ?? e));
+      }
+    }
+  } else if (!scanFailed) {
+    // Locked: the core has no session, so read the same leaf records from storage.
+    signed = await readSignedLeaves(acct.root);
+  }
   let watch = locked
-    ? evaluateLocked(prev, chain, t, now, signed, scanFailed)
-    : evaluateAccount({ local, chain, prev, now, signed, scanFailed });
+    ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed)
+    : evaluateAccount({ local, chain: usageChain, prev, now, signed, scanFailed, keyMismatch });
   if (scanFailed) watch = noteFailure(watch, t, now);
   const foreign = isForeignPending(acct.pending, t);
   const seen: ForeignSeen | null | undefined = acct.pending && foreign ? { root: acct.pending.root, executeAfter: acct.pending.executeAfter, since: now } : null;

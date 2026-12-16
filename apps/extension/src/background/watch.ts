@@ -24,6 +24,8 @@ export interface WatchChainState {
   usedLeaves?: number[];
   /** lmsRoot of the key the chain currently trusts (lower case), if read. */
   root?: string | null;
+  /** lmsI of the key the chain currently trusts (lower case), if read. */
+  keyI?: string | null;
 }
 
 export interface WatchAccountState {
@@ -33,6 +35,8 @@ export interface WatchAccountState {
   pending: WatchPending | null;
   chainTime: number;
   root: string | null;
+  /** lmsI of the key the chain currently trusts (lower case), if read. */
+  keyI?: string | null;
 }
 
 export interface WatchChain {
@@ -48,7 +52,19 @@ export interface WatchChain {
  * Leaves this wallet bound (signed) for the key that is active on chain, from the core's leaf records.
  * known=false: the record could not be read reliably; nothing is explained then (fail closed).
  */
-export interface SignedLeaves { known: boolean; leaves: number[]; epoch: number | null }
+export interface SignedLeaves {
+  known: boolean; leaves: number[]; epoch: number | null;
+  /** Unlocked path (core getLeafUsage): usedOnChain minus signedHere, as the core computed it. */
+  foreign?: number[];
+}
+
+/**
+ * A deployed account whose chain key identifier is all zeros is not a real chain state: a v2_2 account always stores
+ * the I of its key. Test chains that only report the root produce it. Never true for a key someone else activated.
+ */
+export function chainKeyIdMissing(chain: Pick<WatchChainState, "keyI"> | null | undefined): boolean {
+  return !!chain?.keyI && /^0x0{32,64}$/.test(chain.keyI);
+}
 
 export interface LocalAccount {
   id: string;
@@ -61,7 +77,8 @@ export interface LocalAccount {
   pendingKey: { I: string; root: string } | null;
   /** Unlocked only: the chain's active key is one this wallet holds (core AccountStatus.keyHeld). */
   keyHeld?: boolean;
-  /** False while the account is undeployed: the chain then reports zero root/I, so keyHeld=false means nothing (B-04). */
+  /** False while the account is undeployed: the chain then reports zero root/I, so keyHeld=false means nothing (B-04).
+   *  Also false when the chain reports a zero key identifier and this device holds a leaf record for the chain root. */
   keyHeldKnown?: boolean;
 }
 
@@ -111,8 +128,9 @@ export function isForeignPending(pending: WatchPending | null, local: Pick<Local
 export function unexplainedLeaves(chain: WatchChainState, signed: SignedLeaves | null): number | null {
   if (!chain.usedLeaves) return null;
   if (!signed || !signed.known) return chain.usedLeaves.length > 0 || chain.leavesUsed > 0 ? Math.max(chain.usedLeaves.length, chain.leavesUsed) : 0;
+  // The core's own foreign list (getLeafUsage) is used when present; otherwise the same set difference is computed here.
   const own = new Set(signed.leaves);
-  const foreign = chain.usedLeaves.filter((q) => !own.has(q)).length;
+  const foreign = signed.foreign ? signed.foreign.length : chain.usedLeaves.filter((q) => !own.has(q)).length;
   // Count check: leavesUsed above the used leaves this wallet signed means uses the scan did not attribute to us.
   const ownUsed = chain.usedLeaves.length - foreign;
   return Math.max(foreign, chain.leavesUsed - ownUsed);
@@ -127,11 +145,13 @@ export interface EvaluateInput {
   signed?: SignedLeaves | null;
   /** Leaf scan failed: keep leaf-burn state as it was. */
   scanFailed?: boolean;
+  /** Unlocked: core getLeafUsage reported KEY_MISMATCH (chain key is not one this wallet holds). */
+  keyMismatch?: boolean;
   /** Locked: compare epochs instead of asking the core whether the chain key is held. */
   locked?: boolean;
 }
 
-export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false }: EvaluateInput): AccountWatch {
+export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false, keyMismatch = false }: EvaluateInput): AccountWatch {
   // A completed rotation to a key this wallet holds retires the old key: its burn alert and dismissal no longer apply.
   const rotated = !!chain?.deployed && !!prev?.baseline && chain.epoch > prev.baseline.epoch && (locked || local.keyHeld !== false);
   const kept = (prev?.alerts ?? []).filter((a) => a.accountId === local.id && !(rotated && a.kind === "leaf-burn"));
@@ -150,7 +170,7 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
   // The chain trusts a key this wallet does not hold: someone else activated a key. Independent of any baseline (B-04).
   const takenOver = locked
     ? !!base && chain.epoch > Math.min(base.epoch, local.epoch)
-    : (local.keyHeld === false && local.keyHeldKnown !== false) || chain.epoch > local.epoch;
+    : keyMismatch || (local.keyHeld === false && local.keyHeldKnown !== false) || chain.epoch > local.epoch;
   if (takenOver) {
     alerts.push({ accountId: local.id, label: local.label, kind: "key-changed", since: since("key-changed"), executeAfter: null, chainTime: chain.chainTime, extraUses: 0 });
     keepKind("watch-degraded");

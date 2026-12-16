@@ -19,7 +19,7 @@ type CoreAccountState = Awaited<ReturnType<RpcChainReader["accountState"]>>;
 export function toAccountState(st: CoreAccountState, chainTime: number): WatchAccountState | null {
   if (!st.deployed) return null;
   const pending = st.pending ? { I: st.pending.I.toLowerCase(), root: st.pending.root.toLowerCase(), executeAfter: st.pending.executeAfter } : null;
-  return { deployed: true, epoch: Number(st.epoch), leavesUsed: st.leavesUsed, pending, chainTime, root: st.root ? st.root.toLowerCase() : null };
+  return { deployed: true, epoch: Number(st.epoch), leavesUsed: st.leavesUsed, pending, chainTime, root: st.root ? st.root.toLowerCase() : null, keyI: st.I ? st.I.toLowerCase() : null };
 }
 
 /** Maps the core's account state plus a leaf scan (boolean per leaf) to the watch's view. null when not deployed. */

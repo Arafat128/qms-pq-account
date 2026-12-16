@@ -174,7 +174,7 @@ describe("v2_2 pending decoding", () => {
   const st = (pending: { I: string; root: string; executeAfter: number } | null) => ({ deployed: true, epoch: 1n, root: KEY_A.root, I: KEY_A.I, leavesUsed: 3, pending, gasCostCapWei: null }) as never;
   it("keeps a core pending rotation with executeAfter 0 as half-pending", () => {
     const s = toWatchState(st({ I: "0x" + "B".repeat(32), root: "0x" + "C".repeat(64), executeAfter: 0 }), [true, true, false, true], 50);
-    expect(s).toEqual({ deployed: true, epoch: 1, leavesUsed: 3, highestUsed: 3, pending: { I: "0x" + "b".repeat(32), root: "0x" + "c".repeat(64), executeAfter: 0 }, chainTime: 50, usedLeaves: [0, 1, 3], root: KEY_A.root });
+    expect(s).toEqual({ deployed: true, epoch: 1, leavesUsed: 3, highestUsed: 3, pending: { I: "0x" + "b".repeat(32), root: "0x" + "c".repeat(64), executeAfter: 0 }, chainTime: 50, usedLeaves: [0, 1, 3], root: KEY_A.root, keyI: KEY_A.I.toLowerCase() });
     expect(isHalfPending({ kind: "foreign-rotation", executeAfter: 0 })).toBe(true);
   });
   it("maps no pending rotation and an undeployed account", () => {
