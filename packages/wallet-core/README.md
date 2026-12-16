@@ -85,9 +85,12 @@ promoted only once the chain shows its root and epoch. A rotation that lands whi
 wallet is closed is adopted on the next use. A chain key that matches none of the wallet's keys stops all signing.
 
 **Backup** (the only recovery method; no guardians). Same envelope with its own format tag, fresh DEK, salt and nonce,
-containing every live key plus leaf counters. Import reads the chain first and fails closed if it cannot; each
-account's counter becomes `max(backup, local, highest used on chain + 1) + 16`. Accounts whose on-chain key is not
-in the backup are skipped.
+containing every live key plus leaf counters and leaf bindings. Import reads the chain first and fails closed if it
+cannot. Every key that can still sign, the active key and a pending rotation key alike, moves to
+max(backup counter, local counter, highest leaf used on chain + 1) + 16 + a random skip in [0, 128), and the backup's
+leaf bindings are merged in (a leaf bound to two messages is never signable). Only a key with no history anywhere
+starts at 0. The random skip gives two devices restored from one backup different starting leaves. Accounts whose
+on-chain key is not in the backup are skipped.
 
 **Other checks.** Testnet-only chain id (19480, also checked against `eth_chainId`); the account address is computed
 from embedded PQAccount creation code whose hash is pinned and which reproduces the live account address in tests;

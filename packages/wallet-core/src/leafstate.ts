@@ -146,13 +146,25 @@ export class LeafStore {
     if (!(q < s.next) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
   }
 
-  /** Move the counter forward only (never backward). Used for chain resync, restores and imports. */
-  async fastForward(root: string, epoch: number, minNext: number): Promise<LeafState> {
+  /**
+   * Move the counter forward only (never backward). Used for chain resync, restores and imports. mergeSigned adds
+   * bindings from another copy (a backup); a leaf bound to two different messages becomes CONFLICT (never signable).
+   */
+  async fastForward(root: string, epoch: number, minNext: number, mergeSigned?: Record<string, string>): Promise<LeafState> {
     const l = await this.load(root);
     const cur = l.state;
-    const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext)));
-    const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed: { ...(cur?.signed ?? {}) } };
+    const signed: Record<number, string> = { ...(cur?.signed ?? {}) };
+    let floor = 0;
+    for (const [k, v] of Object.entries(mergeSigned ?? {})) {
+      const q = Number(k);
+      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
+      signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
+      floor = Math.max(floor, q + 1);
+    }
+    const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
+    const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };
     await this.write(s);
     return s;
   }
+
 }

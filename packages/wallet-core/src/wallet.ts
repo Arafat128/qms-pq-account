@@ -763,7 +763,7 @@ export class WalletCore {
     } catch (e) { return asBackupError(e); }
 
     await this.checkChain();
-    const plans: { a: AccountRecord; active: KeyRecord; cs: AccountChainState; maxUsed: number; backupNext: number }[] = [];
+    const plans: { a: AccountRecord; active: KeyRecord; cs: AccountChainState; maxUsed: number; backupNext: number; scans: Map<string, number> }[] = [];
     const skipped: ImportResult["skipped"] = [];
     for (const a of backup.accounts) {
       const cs = await this.chain.accountState(a.address);
@@ -771,8 +771,10 @@ export class WalletCore {
       if (!cs.deployed) active = a.keys.find((k) => k.epoch === 0 && k.seed);
       else active = a.keys.find((k) => k.seed && eqHex(k.root, cs.root) && eqHex(k.I, cs.I) && BigInt(k.epoch) === cs.epoch);
       if (!active) { skipped.push({ address: a.address, reason: "the backup does not hold the key the chain currently trusts for this account" }); continue; }
-      const maxUsed = await this.scanMaxUsed(a.address, active.epoch);
-      plans.push({ a, active, cs, maxUsed, backupNext: backup.leaves?.[active.root]?.next ?? 0 });
+      // Every key that can still sign (active, pending, any newer one) is checked on chain before anything is written.
+      const scans = new Map<string, number>();
+      for (const k of a.keys) if (k.seed && k.epoch >= active.epoch) scans.set(k.root, await this.scanMaxUsed(a.address, k.epoch));
+      plans.push({ a, active, cs, maxUsed: scans.get(active.root)!, backupNext: backup.leaves?.[active.root]?.next ?? 0, scans });
     }
 
     if (!hasVault) {
@@ -786,11 +788,6 @@ export class WalletCore {
     const s = this.session();
     const imported: ImportResult["imported"] = [];
     for (const p of plans) {
-      const root = rootKey(p.active);
-      const local = await s.leaves.load(root);
-      const base = Math.max(p.backupNext, local.state?.next ?? 0, p.maxUsed + 1) + this.margin;
-      const st = await s.leaves.fastForward(root, p.active.epoch, base + randomSkip(this.restoreSkipSpan, base));
-      s.synced.add(root);
       const existing = s.data.accounts.find((x) => x.address === p.a.address);
       let rec: AccountRecord;
       if (existing) {
@@ -811,9 +808,23 @@ export class WalletCore {
       const active = rec.keys.find((k) => k.root === p.active.root)!;
       setStatuses(rec.keys, active);
       rec.keys = rec.keys.filter((k) => k.seed || k.epoch === 0);
-      const pend = rec.keys.find((k) => k.status === "pending");
-      if (pend && (await s.leaves.load(rootKey(pend))).status === "missing") await s.leaves.init(rootKey(pend), pend.epoch);
-      imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
+      // QMS-02: every seeded key (active and pending alike) moves to max(backup, local, chain + 1) + margin + random
+      // skip, keeping the backup's leaf bindings. Only a key with no history anywhere starts at 0.
+      let st: LeafState | null = null;
+      for (const k of rec.keys) {
+        if (!k.seed || k.status === "retired") continue;
+        const root = rootKey(k);
+        const snap = backup.leaves?.[k.root];
+        const local = await s.leaves.load(root);
+        const chainMax = p.scans.get(k.root) ?? (k.epoch >= p.active.epoch ? await this.scanMaxUsed(rec.address, k.epoch) : -1);
+        if (!snap && local.status === "missing" && chainMax < 0) { await s.leaves.init(root, k.epoch); s.synced.add(root); continue; }
+        const base = Math.max(snap?.next ?? 0, local.state?.next ?? 0, chainMax + 1) + this.margin;
+        const ff = await s.leaves.fastForward(root, k.epoch, base + randomSkip(this.restoreSkipSpan, base), snap?.signed);
+        s.synced.add(root);
+        if (k.root === p.active.root) st = ff;
+      }
+      if (!st) fail("LEAF_STATE", "the active key's leaf state was not restored");
+      imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
     }
     if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
     await this.persistVault();
