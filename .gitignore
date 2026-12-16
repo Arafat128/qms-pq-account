@@ -18,3 +18,13 @@ release/
 bundler/*.log
 signer/service*.log
 signer/backups/
+
+# live-run wallets (testnet): passphrases, backups, run folders and rollback markers
+secrets.json
+backup.json
+**/secrets.json
+**/backup.json
+live-run/
+live-runs/
+**/live-run/
+**/*.run-marker.json
