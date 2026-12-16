@@ -84,15 +84,17 @@ describe("R4-06 through WalletCore: gateway errors after signing never invite a 
       expect(r.status).toBe("pending");
       expect(r.warning).toMatch(/may still land/);
       const before = net.sent.length;
-      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
       expect(net.sent.length).toBe(before);
     });
   }
-  it("another BundlerClient: an error with an AAxx reason is a rejection (no charge); one without is pending", async () => {
+  it("another BundlerClient: an error with an AAxx reason is a rejection (no charge) once the chain refuses too; one without is pending", async () => {
     const { net, w, a } = await setup();
     net.send = async () => { throw new CoreError("BUNDLER", "AA25 invalid account nonce"); };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA25 invalid account nonce" });
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect(await w.pendingSends(a.id)).toEqual([]);
+    delete (net as any).simulateHandleOps;
     net.send = async () => { throw new Error("socket hang up"); };
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
     expect(await w.pendingSends(a.id)).toHaveLength(1);
@@ -102,8 +104,22 @@ describe("R4-06 through WalletCore: gateway errors after signing never invite a 
     const { net, w, a } = await setup();
     const err = await sendError(REJECTED[0][1]);
     net.send = async () => { throw err; };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA23 reverted" });
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect(await w.pendingSends(a.id)).toEqual([]);
+  });
+
+  it("R5 review (HIGH-2): a rejection the chain does not confirm keeps the op pending and its charge held", async () => {
+    const { net, w, a } = await setup();
+    const err = await sendError(REJECTED[0][1]);
+    net.send = async () => { throw err; };
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("pending");
+    expect(r.warning).toMatch(/Do not send it again/);
+    expect(await w.pendingSends(a.id)).toHaveLength(1);
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "max fee per gas less than block base fee" });
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
+    expect(await w.pendingSends(a.id)).toHaveLength(2);
   });
 });
 
@@ -118,7 +134,7 @@ describe("R4-07: pending charges are persisted through the StorageAdapter", () =
     await w2.unlock(PASS);
     const before = net.sent.length, next = (await w2.getLeafStatus(a.id)).used;
     const e = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/still pending/);
     expect(net.sent.length).toBe(before);
     expect((await w2.getLeafStatus(a.id)).used).toBe(next);
@@ -181,7 +197,7 @@ describe("R4-07: pending charges are persisted through the StorageAdapter", () =
 });
 
 describe("Info I-1: estimate() runs the send's prefund check", () => {
-  it("reports ok with the funds, then not ok (CHAIN) while an earlier send is pending, matching what send does", async () => {
+  it("reports ok with the funds, then not ok (INSUFFICIENT_FUNDS) while an earlier send is pending, matching what send does", async () => {
     const { net, w, a } = await setup();
     const req = { accountId: a.id, to: RECIPIENT, valueWei: 1n };
     const q = await w.estimate(req);
@@ -190,8 +206,8 @@ describe("Info I-1: estimate() runs the send's prefund check", () => {
     net.dropNext = 1;
     await w.buildAndSend(req);
     const q2 = await w.estimate(req);
-    expect(q2.prefund).toMatchObject({ ok: false, code: "CHAIN" });
-    expect(await code(w.buildAndSend(req))).toBe("CHAIN");
+    expect(q2.prefund).toMatchObject({ ok: false, code: "INSUFFICIENT_FUNDS" });
+    expect(await code(w.buildAndSend(req))).toBe("INSUFFICIENT_FUNDS");
   });
   it("reports PREFUND_UNAVAILABLE when the reader has no accountFunds", async () => {
     const { net, w, a } = await setup();

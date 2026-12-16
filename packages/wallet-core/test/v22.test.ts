@@ -6,6 +6,8 @@ import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
 import { CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PROPOSE_LEAVES } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+// R5 review: proposals walk free propose leaves in a per-install order, like cancels.
+const expectProposeLeaf = (q: number) => { expect(q).toBeGreaterThanOrEqual(NORMAL_LEAVES); expect(q).toBeLessThan(CANCEL_ONLY_LEAVES_START); };
 
 const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? String(e); } };
 const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
@@ -53,12 +55,14 @@ describe("PQAccountV2.2 leaf classes and allocation", () => {
     const { net, w, a, root } = await setup(3);
     const r = await w.executeRotation(a.id);
     expect(r.phase).toBe("proposed");
-    expect(r.send!.leaf).toBe(NORMAL_LEAVES);
+    expectProposeLeaf(r.send!.leaf);
     const op = net.sent.at(-1)!;
     expect(op.callData.slice(0, 10)).toBe(proposeData().slice(0, 10));
     expect((op.callData.length - 2) / 2).toBe(68);
     expect(op.verificationGasLimit >= 400_000n).toBe(true);
-    expect(await nextOf(w, root)).toBe(NORMAL_LEAVES + 1);
+    // B-08: a propose leaf is claimed by its binding; the ordinary counter stays, so sends go on during the delay.
+    expect(await nextOf(w, root)).toBe(3);
+    expect(await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).toMatchObject({ status: "included", leaf: 3 });
     expect(net.events.map((e) => e.name)).toEqual(["KeyRotationRecorded", "KeyRotationProposed"]);
   });
 
@@ -78,23 +82,43 @@ describe("PQAccountV2.2 leaf classes and allocation", () => {
     expect(acct.pending).toBeNull();
   });
 
-  it("cancel on a propose leaf while pending, then the next proposal uses the following propose leaf", async () => {
+  it("B-08: with no ordinary leaves left a cancel takes a cancel-only leaf, never a propose leaf; proposing then uses a free propose leaf", async () => {
     const { net, w, a, acct } = await setup(NORMAL_LEAVES + 2);
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: NORMAL_LEAVES + 2 });
+    { const c0 = await w.cancelRotation(a.id); expect(c0.status).toBe("included"); expect(c0.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START); } // R5-1: per-install cancel-only order
+    for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) expect(await used(net, a, q)).toBe(false);
     const p = await w.executeRotation(a.id);
     expect(p.phase).toBe("proposed");
-    expect(p.send!.leaf).toBe(NORMAL_LEAVES + 3);
+    expect(p.send!.leaf).toBeGreaterThanOrEqual(NORMAL_LEAVES);
+    expect(p.send!.leaf).toBeLessThan(CANCEL_ONLY_LEAVES_START);
+    expect(net.reuse).toEqual([]);
   });
 
-  it("cancel on a cancel-only leaf; proposing is impossible once propose leaves are gone", async () => {
-    const { net, w, a, acct } = await setup(CANCEL_ONLY_LEAVES_START + 1);
+  it("B-08: proposing is refused without signing only once all 8 propose leaves are used on chain", async () => {
+    const { net, w, a } = await setup(5);
+    for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) net.markUsed(a.address, 0n, q);
+    const before = net.sent.length;
     expect(await code(w.executeRotation(a.id))).toBe("KEYS_EXHAUSTED");
+    expect(net.sent.length).toBe(before);
+    expect(await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).toMatchObject({ status: "included", leaf: 5 });
+  });
+
+  it("B-08: a counter past 1016 (resync or restore) can still propose on a free propose leaf, and cancels use cancel-only leaves", async () => {
+    const { net, w, a, acct } = await setup(CANCEL_ONLY_LEAVES_START + 1);
+    const p = await w.executeRotation(a.id);
+    expect(p.phase).toBe("proposed");
+    expect(p.send!.leaf).toBeGreaterThanOrEqual(NORMAL_LEAVES);
+    expect(p.send!.leaf).toBeLessThan(CANCEL_ONLY_LEAVES_START);
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    // R4-09: leaves at or above the counter go first, in order; 1016 (skipped, never signed, free) stays available.
-    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 1 });
+    // R5-1: each install walks the free cancel-only leaves in its own fixed order; 1016 (skipped, never signed) is one of them.
+    const c1 = await w.cancelRotation(a.id);
+    expect(c1.status).toBe("included");
+    expect(c1.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 2 });
+    const c2 = await w.cancelRotation(a.id);
+    expect(c2.status).toBe("included");
+    expect(c2.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
+    expect(c2.leaf).not.toBe(c1.leaf);
     expect(net.reuse).toEqual([]);
   });
 });
@@ -139,10 +163,13 @@ describe("PQAccountV2.2 thief scenario", () => {
     const st = await w.getPendingRotation(a.id);
     expect(st).toMatchObject({ pending: true, halfPending: false, isOurs: false, phase: "foreign-pending", root: FOREIGN.root });
     expect(await code(w.executeRotation(a.id))).toBe("ROTATION_PENDING_FOREIGN");
-    // The owner's counter (30) is behind: the guard sees thief leaves, resyncs, and must not jump past 1016..1023.
+    // The owner's counter (30) is behind: the guard sees the thief's ordinary leaves (40..46) and resyncs. B-08: only
+    // ordinary leaves move the counter, so the owner keeps its ordinary leaves and cancels on one of them.
     expect(await code(w.cancelRotation(a.id))).toBe("ROLLBACK_DETECTED");
     const r = await w.cancelRotation(a.id);
-    expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThan(46);
+    expect(r.leaf).toBeLessThan(NORMAL_LEAVES);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -168,14 +195,13 @@ describe("PQAccountV2.2 thief scenario", () => {
       if (i < 7) await thief(net, w, a, CANCEL_ONLY_LEAVES_START + i, cancelData());
     }
     expect(acct.pending).toMatchObject({ root: FOREIGN.root });
-    // Leaf 1008 is used by the thief, so the guard detects it, resyncs, and stops at the first unused cancel-only leaf.
-    expect(await code(w.cancelRotation(a.id))).toBe("ROLLBACK_DETECTED");
+    // No ordinary leaves left: the cancel-only scan finds the one unused cancel-only leaf directly.
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1023 });
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
 
-  it("after unlock the resync also stops at the first unused cancel-only leaf", async () => {
+  it("after unlock the resync moves past the thief's ordinary leaves only (B-08), and the owner cancels on an ordinary leaf", async () => {
     const { net, storage, w, a, acct } = await setup(30);
     let c = 40;
     for (let i = 0; i < 8; i++) {
@@ -184,7 +210,10 @@ describe("PQAccountV2.2 thief scenario", () => {
     }
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
-    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    const r = await w2.cancelRotation(a.id);
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThan(46);
+    expect(r.leaf).toBeLessThan(NORMAL_LEAVES);
     expect(acct.pending).toBeNull();
   });
 });

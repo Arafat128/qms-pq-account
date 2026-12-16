@@ -27,7 +27,8 @@ describe("QMS-02: pending-key leaf state on backup import", () => {
     const w2 = newWallet(new MemoryStorage(), net);
     const res = await w2.importBackup(blob, PASS2);
     const fin2 = await w2.executeRotation(res.imported[0].id);
-    expect(fin2.send!.leaf).toBe(1 + 16);
+    // R5 review: the backup's stored finalize binds leaf 0 and is resent unchanged (same hash), so no new leaf is signed.
+    expect(fin2.send).toMatchObject({ leaf: 0, userOpHash: fin1.send!.userOpHash, rebroadcast: true });
     expect(fin2.phase).toBe("finalized");
     expect(net.reuse).toEqual([]);
   });

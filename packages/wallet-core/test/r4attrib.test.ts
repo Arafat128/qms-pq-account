@@ -81,11 +81,15 @@ describe("R4-03: getLeafUsage attributes a used leaf by the landed userOpHash", 
     expect(u.foreign).toEqual([r.leaf]);
   });
 
-  it("a bound leaf used on chain with no UserOperationEvent fails closed (foreign)", async () => {
+  it("a bound leaf used on chain with no UserOperationEvent is unverified (R5: incomplete logs are not proof of theft, nor safe)", async () => {
     const { net, w, a } = await setup();
     const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     net.landed = net.landed.filter((l) => l.userOpHash !== r.userOpHash.toLowerCase());
-    expect((await w.getLeafUsage(a.id)).foreign).toEqual([r.leaf]);
+    const u = await w.getLeafUsage(a.id);
+    expect(u.foreign).toEqual([]);
+    expect(u.unverified).toEqual([r.leaf]);
+    expect(u.attributed).toBe(false);
+    expect(u.alert).toBe("unverified");
   });
 
   it("a reader without landedUserOps keeps the leaf-only rule and says so", async () => {
@@ -94,6 +98,8 @@ describe("R4-03: getLeafUsage attributes a used leaf by the landed userOpHash", 
     const u = await w.getLeafUsage(a.id);
     expect(u.attributed).toBe(false);
     expect(u.foreign).toEqual([]);
+    expect(u.unverified).toEqual(u.signedHere.filter((q) => u.usedOnChain.includes(q)));
+    expect(u.warnings.join(" ")).toMatch(/Couldn't verify who used key slot/);
   });
 
   it("landedByLeaf / landedIsOurs", () => {

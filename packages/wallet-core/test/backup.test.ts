@@ -24,6 +24,11 @@ describe("encrypted backup (the only recovery path)", () => {
     expect(res.skipped).toEqual([]);
     expect(res.imported[0]).toMatchObject({ address: a.address, backupNext: 3, onchainMaxUsed: 9, nextLeaf: 10 + 16 });
     expect(w2.isLocked()).toBe(false);
+    // R5-1: leaves 3..9 were signed after this backup by another holder of the key (here, the old device): flagged.
+    const id2 = res.imported[0].id;
+    await expect(w2.buildAndSend({ accountId: id2, to: RECIPIENT, valueWei: v() })).rejects.toMatchObject({ code: "FOREIGN_SIGNER" });
+    expect((await w2.getForeignLeafAlert(id2)).flagged).toEqual([3, 4, 5, 6, 7, 8, 9]);
+    expect(await w2.acknowledgeForeignLeaves(id2)).toBe(7);
     const r = await w2.buildAndSend({ accountId: res.imported[0].id, to: RECIPIENT, valueWei: v() });
     expect(r.leaf).toBe(26);
     expect(r.txHash).toMatch(/^0x[0-9a-f]{64}$/);

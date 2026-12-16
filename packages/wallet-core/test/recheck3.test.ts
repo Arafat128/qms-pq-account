@@ -50,7 +50,7 @@ async function d01Thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any)
 
 describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023", () => {
   for (const variant of ["relaunch", "restore"] as const) {
-    it(`${variant}: the cancel lands on a free cancel-only leaf below the counter, not KEYS_EXHAUSTED`, async () => {
+    it(`${variant}: the cancel lands on a free leaf (B-08: an ordinary one after a relaunch, else a free cancel-only one), not KEYS_EXHAUSTED`, async () => {
       const { net, storage, a, backup, key, acct } = await setup();
       await d01Thief(net, key, a);
       expect(acct.pending).toMatchObject({ root: FOREIGN2.root });
@@ -61,8 +61,16 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
       expect((await w2.getPendingRotation(id)).phase).toBe("foreign-pending");
       const r = await w2.cancelRotation(id);
       expect(r.status).toBe("included");
-      expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
-      expect(r.leaf).toBeLessThan(1023);
+      if (variant === "relaunch") {
+        // B-08: thief leaves 1008, 1009 and 1023 say nothing about ordinary leaves, so the counter (1) is not pushed
+        // past the ordinary leaves and the cancel uses the next ordinary leaf.
+        expect(r.leaf).toBe(1);
+      } else {
+        // R5 integration: a restore follows the same B-08 rule; only used ordinary leaves (and the backup's counter)
+        // move the counter, so the cancel uses an ordinary leaf past the restore margin, not a cancel-only one.
+        expect(r.leaf).toBeGreaterThan(1);
+        expect(r.leaf).toBeLessThan(NORMAL_LEAVES);
+      }
       expect(acct.pending).toBeNull();
       expect(net.reuse).toEqual([]);
     });
@@ -75,6 +83,8 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     await thief(net, key, a, NORMAL_LEAVES + 2, proposeData());
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    // No ordinary leaves left, so the cancel must come from 1016..1023.
+    await (w2 as any).s.leaves.fastForward(activeKey(w2, a.id).root.slice(2), 0, NORMAL_LEAVES);
     const r = await w2.cancelRotation(a.id);
     expect(r.status).toBe("included");
     expect(r.leaf).toBeGreaterThan(1016);
@@ -89,6 +99,7 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    await (w2 as any).s.leaves.fastForward(activeKey(w2, a.id).root.slice(2), 0, NORMAL_LEAVES);
     const before = net.sent.length;
     expect(await code(w2.cancelRotation(a.id))).toBe("KEYS_EXHAUSTED");
     expect(net.sent.length).toBe(before);
@@ -109,7 +120,8 @@ describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves"
       if (op.callData === cancelData() && reject) throw new Error("bundler rejected the UserOp: AA24 signature error");
       return realSend(op);
     };
-    for (let i = 0; i < 2; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
+    // R5 review: without a chain simulator a refusal is not proof, so each new cancel stays pending (charge held).
+    for (let i = 0; i < 2; i++) await code(w2.cancelRotation(a.id));
     // call 1 signs one leaf; call 2 resends it (refused again, retried while the rotation is pending), then signs one
     // more leaf: 2 bound leaves.
     const distinct = [...new Set(signedLeaves)];
@@ -136,6 +148,8 @@ describe("B-02: leaves a thief used stay foreign after a resync", () => {
     await thief(net, key, a, 6, exec, { verificationGasLimit: 400_000n });
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("FOREIGN_SIGNER");
+    expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(2);
     const mine = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(mine.status).toBe("included");
     const u = await w2.getLeafUsage(a.id);
@@ -170,7 +184,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     (net as any).accountFunds = async () => ({ balance: 0n, deposit: 10n ** 18n });
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 5n * 10n ** 16n }).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/deposit cannot pay/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -182,7 +196,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     const deposit = prefund / 3n;
     let balance = prefund - deposit + value - 1n;
     (net as any).accountFunds = async () => ({ balance, deposit });
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value }))).toBe("INSUFFICIENT_FUNDS");
     balance += 1n;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value })).status).toBe("included");
   });
@@ -191,7 +205,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     const { net, w, a, prefund } = await deployed();
     let balance = 99n;
     (net as any).accountFunds = async () => ({ balance, deposit: prefund * 2n });
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n }))).toBe("INSUFFICIENT_FUNDS");
     balance = 100n;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n })).status).toBe("included");
   });
@@ -199,7 +213,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
   it("fails closed on a reader that still returns one combined number", async () => {
     const { net, w, a } = await deployed();
     (net as any).accountFunds = async () => 10n ** 18n;
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("PREFUND_UNAVAILABLE");
   });
 });
 
@@ -248,7 +262,7 @@ describe("D-02 / A-04: the prefund check fails closed and also guards cancels", 
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.cancelRotation(a.id).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/insufficient funds/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -269,7 +283,7 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     expect(first.status).toBe("pending");
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/still pending/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -284,13 +298,13 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     (net as any).accountFunds = async () => ({ balance: ((q.maxCostWei + 1n) * 3n) / 2n, deposit: 0n });
     net.dropNext = 1;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     const realNow = Date.now;
     try {
       Date.now = () => realNow() + 31 * 60_000;
-      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
       Date.now = () => realNow() + 30 * 24 * 3600_000;
-      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     } finally { Date.now = realNow; }
     const [p] = await w.pendingSends(a.id);
     net.markUsed(a.address, 0n, p.leaf);
@@ -444,6 +458,7 @@ describe("D-05: a submit failure after signing says the op may still land", () =
     const { BundlerRejection } = await import("../src/errors.ts");
     const { net, w, a } = await setup();
     net.send = async () => { throw new BundlerRejection("eth_sendUserOperation: AA21 didn't pay prefund", -32500); };
+    (net as any).simulateHandleOps = async () => ({ ok: false, reason: "AA21 didn't pay prefund" });
     const before = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);
