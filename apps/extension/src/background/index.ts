@@ -28,7 +28,7 @@ class UserError extends Error {
 interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; restoredAt: number | null }
 interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
-interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean }
+interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null }
 
 const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
@@ -297,14 +297,18 @@ const handlers: Handlers = {
     const own = core.listAccounts().map((a) => a.address.toLowerCase());
     const self = lower === from.toLowerCase();
     const total = valueWei + quote.maxCostWei;
-    const insufficient = balance !== null && total > balance;
+    // The core's prefund check is authoritative: it counts the EntryPoint deposit and this account's sends that may
+    // still land. The send itself runs the same check again before signing.
+    const fundsProblem = quote.prefund.ok ? null : quote.prefund.code === "PREFUND_UNAVAILABLE" ? "unavailable" as const : "insufficient" as const;
+    const insufficient = fundsProblem !== null;
+    const pendingHeldWei = quote.prefund.ok ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei : 0n;
     const reviewId = randomHex(16);
     const expiresAt = Date.now() + REVIEW_TTL_MS;
-    reviews.set(reviewId, { params, expiresAt, insufficient });
+    reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
     return {
       reviewId, from, fromLabel: labelOf(id), to: check.address,
       valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
-      totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, nextLeaf: quote.leaf, expiresAt,
+      totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
       deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
       warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self },
     };
@@ -318,7 +322,10 @@ const handlers: Handlers = {
     reviews.delete(reviewId);
     if (!review || Date.now() > review.expiresAt) throw new UserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
     if (review.params.accountId !== id) throw new UserError("ACCOUNT_CHANGED", "The active account changed. Review the transaction again.");
-    if (review.insufficient) throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount and the maximum network fee");
+    if (review.insufficient) {
+      if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Couldn't read this account's balance from the network, so nothing was signed. Try again.");
+      throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
+    }
     const res = await exclusive(() => core.buildAndSend(review.params));
     touch();
     const to = review.params.to.toLowerCase();
@@ -395,31 +402,34 @@ const handlers: Handlers = {
     if (r.send) {
       // finalize-failed is recorded as reverted even when the op was included: the new key did not become active.
       const status = r.phase === "finalize-failed" ? "reverted" : r.phase === "finalize-pending" ? "pending" : r.send.status;
-      await recordActivity(id, { kind: r.phase === "proposed" || r.phase === "half-pending" ? "rotation-proposed" : "rotation", status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send.leaf, at: Date.now() });
+      await recordActivity(id, { kind: r.phase === "proposed" || r.phase === "propose-pending" || r.phase === "half-pending" ? "rotation-proposed" : "rotation", status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send.leaf, at: Date.now() });
     }
-    const message = r.phase === "finalize-pending"
+    const resent = r.send?.rebroadcast === true;
+    const message = r.phase === "propose-pending"
+      ? "The rotation proposal was submitted, but no receipt arrived yet, so it is not confirmed on chain. Check the rotation status again later. Trying again sends the same signed proposal; it doesn't use another one-time signature while the first can still land."
+      : r.phase === "finalize-pending"
       ? "The activation was submitted, but no receipt arrived yet, so the new key is not confirmed active. Check the rotation status again later; don't start another rotation meanwhile."
       : r.phase === "finalize-failed"
       ? "The activation was included, but the new key is not active. It used one of the new key's one-time signatures (leaf " + (r.send?.leaf ?? "?") + "). Check the rotation status and try again."
       : null;
     // finalize-pending: the core has no receipt for the finalize yet. Never shown as success.
-    const pending = r.send?.status === "pending" || r.phase === "finalize-pending";
+    const pending = r.send?.status === "pending" || r.phase === "finalize-pending" || r.phase === "propose-pending";
     // B-06: the core reports "proposed" even when the included proposal is no longer pending (cleared in the same
     // block) or a different key is pending. Never label that as a successful proposal.
     // Core API note: if wallet-core later returns a distinct phase (propose-cleared / foreign-pending), map it here.
     if (r.phase === "proposed" && !pending) {
       const pr = await core.getPendingRotation(id).catch(() => null);
-      if (!pr) return { phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: null, pending: false, message: "Could not confirm on chain that the proposal is pending. Check the rotation status." };
+      if (!pr) return { phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: null, pending: false, resent, message: "Could not confirm on chain that the proposal is pending. Check the rotation status." };
       if (!pr.pending || !pr.isOurs) {
         return {
-          phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: pr.pending ? pr.executeAfter : null, pending: false,
+          phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: pr.pending ? pr.executeAfter : null, pending: false, resent,
           message: pr.pending
             ? "Your proposal is not the one pending on chain: a different key was proposed. Check the rotation status."
             : "The proposal was included, but no rotation is pending now. It was cancelled, possibly in the same block. Propose again if you still want to rotate.",
         };
       }
     }
-    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending, message };
+    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending, resent, message: withResent(message, resent) };
   },
 
   async cancelRotation() {
@@ -466,6 +476,22 @@ const handlers: Handlers = {
 
   async getSettings() {
     return { ...settings };
+  },
+
+  async getPendingSends() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const list = await exclusive(() => core.pendingSends(id));
+    return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })) };
+  },
+
+  /** Stops holding every pending send of the active account against its funds. Only for sends that can no longer land. */
+  async releasePendingSends() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const released = await exclusive(() => core.releasePendingSends(id));
+    touch();
+    return { released };
   },
 
   async updateSettings(req) {
@@ -718,11 +744,19 @@ async function forgetForeignNotification(id: string) {
   await clearWatchNotification(id, "foreign-rotation");
 }
 /** B-05: after a cancel, re-read the chain; a re-proposal (possibly in the same block) must not be reported as "cancelled". */
-async function cancelOutcome(id: string, res: { status: string; txHash?: string | null }): Promise<RotationStepView> {
+function withResent(message: string | null, resent: boolean): string | null {
+  if (!resent) return message;
+  return [message, "This sent your earlier signed request again unchanged, so no new one-time signature was used."].filter(Boolean).join(" ");
+}
+
+async function cancelOutcome(id: string, res: { status: string; txHash?: string | null; rebroadcast?: boolean }): Promise<RotationStepView> {
   await forgetForeignNotification(id);
   void runWatch([id]);
-  const base = { txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending" };
-  if (res.status === "pending") return { phase: "cancelled", ...base, message: null };
+  const resent = res.rebroadcast === true;
+  const base = { txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending", resent };
+  if (res.status === "pending") {
+    return { phase: "cancelled", ...base, message: withResent("The cancel was submitted, but no receipt arrived yet. Check the rotation status again later; cancelling again resends the same signed cancel instead of using another one-time signature.", resent) };
+  }
   const pr = await core.getPendingRotation(id).catch(() => null);
   if (!pr) return { phase: "cancelled", ...base, message: "Could not re-check the chain after the cancel. Check the rotation status before relying on it." };
   if (pr.pending) {

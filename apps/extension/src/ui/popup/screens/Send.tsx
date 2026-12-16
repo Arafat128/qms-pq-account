@@ -143,7 +143,9 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
         </Notice>
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
-      {review.insufficient && <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee.</Notice>}
+      {review.insufficient && (review.fundsProblem === "unavailable"
+        ? <Notice tone="danger" title="Balance unavailable">Couldn't read this account's balance from the network. Try again in a moment.</Notice>
+        : <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee{BigInt(review.pendingHeldWei) > 0n ? " and your sends that are still pending" : ""}.</Notice>)}
       {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>

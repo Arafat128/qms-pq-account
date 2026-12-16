@@ -25,7 +25,9 @@ export type Request =
   | { type: "getSecurityAlerts" }
   | { type: "checkSecurity" }
   | { type: "dismissSecurityAlert"; accountId: string; kind: AlertKind }
-  | { type: "cancelRotationFor"; accountId: string };
+  | { type: "cancelRotationFor"; accountId: string }
+  | { type: "getPendingSends" }
+  | { type: "releasePendingSends"; confirm: true };
 
 export type RequestType = Request["type"];
 
@@ -48,6 +50,10 @@ export interface AccountView { id: string; label: string; address: string; balan
 export interface ReviewView {
   reviewId: string; fromLabel: string; from: string; to: string; valueWei: string; feeWei: string; gasLimit: string; maxFeePerGasWei: string;
   totalWei: string; balanceWei: string | null; insufficient: boolean; nextLeaf: number; expiresAt: number; deploysAccount: boolean;
+  /** insufficient only: why the core's prefund check (balance, EntryPoint deposit and sends still pending) refused this send. */
+  fundsProblem: "insufficient" | "unavailable" | null;
+  /** Prefund plus value of this account's earlier sends that may still land, held against its balance (wei). */
+  pendingHeldWei: string;
   remainingTodayWei: string | null;
   warnings: { newRecipient: boolean; contract: boolean; self: boolean };
 }
@@ -67,11 +73,17 @@ export interface RotationView {
   /** B-08: propose leaf 1015 is used on chain and nothing is pending, so this key can no longer propose a rotation. null: could not check. */
   proposeBlocked?: boolean | null;
 }
-/** pending: submitted but not yet included (never shown as success). message: finalize-failed only, what happened and what to do. */
+/**
+ * pending: submitted but not yet included (never shown as success). message: what happened and what to do, when that is
+ * not obvious from the phase. resent: the wallet sent its earlier signed request again unchanged, so no new one-time
+ * signature was used.
+ */
 export interface RotationStepView {
-  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed" | "finalize-pending" | "propose-cleared" | "cancelled-but-repending"; txHash: string | null; executeAfter: number | null;
-  pending: boolean; message: string | null;
+  phase: "proposed" | "propose-pending" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed" | "finalize-pending" | "propose-cleared" | "cancelled-but-repending"; txHash: string | null; executeAfter: number | null;
+  pending: boolean; message: string | null; resent?: boolean;
 }
+/** Sends of the active account that may still land and are held against its funds. */
+export interface PendingSendsView { items: { userOpHash: string; leaf: number; prefundWei: string; valueWei: string; since: number }[] }
 export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;
@@ -90,6 +102,7 @@ export interface ResponseMap {
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView;
   getSettings: SettingsView; updateSettings: SettingsView;
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
+  getPendingSends: PendingSendsView; releasePendingSends: { released: number };
 }
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
@@ -115,6 +128,8 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getSecurityAlerts: {}, checkSecurity: {},
   dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" || v === "watch-degraded" } },
   cancelRotationFor: { accountId: { check: id } },
+  getPendingSends: {},
+  releasePendingSends: { confirm: { check: (v) => v === true } },
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },
