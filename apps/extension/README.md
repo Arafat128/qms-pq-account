@@ -73,10 +73,13 @@ early:
 
 * **When it checks.** After every unlock, after this device signs, and every 5 minutes through `chrome.alarms`. Checks
   are read-only RPC calls (`pendingKeyRotation()`, account state, EntryPoint nonces) with rate-limit backoff.
+  While unlocked, whether a pending key is this wallet's own comes from the wallet core (`getPendingRotation().isOurs`).
+  Locked checks read the chain directly, because the core cannot answer without the unlocked vault.
 * **Foreign proposal.** A pending rotation is foreign unless it names exactly the key this wallet prepared. The alert
   shows the time left before it can activate and a **Cancel this rotation** action, which uses the normal cancel flow
   after one confirmation. A recorded proposal whose delay has not started (`executeAfter == 0`, "half-pending") is
   alerted too, with advice to cancel it and propose your own key.
+  If your own proposal ends up half-pending, the Key rotation screen says so and offers to cancel it and propose again.
 * **Key use elsewhere.** The watch remembers, per account, the chain's leaf usage and this device's own counter. If the
   chain advances further than this device's counter explains, it alerts "Your key may be in use elsewhere" with advice
   to cancel any pending rotation and rotate to a fresh key from a clean device. A key change on chain that this wallet

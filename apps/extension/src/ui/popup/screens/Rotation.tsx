@@ -7,7 +7,24 @@ import { Button, Countdown, LeafRing, Notice, Row } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { ScreenHead } from "./Send";
 
-const PHASE_LABEL = { "not-proposed": "No rotation pending", proposed: "Waiting for the security delay", ready: "Ready to activate", "foreign-pending": "Unknown key proposed" } as const;
+const PHASE_LABEL = {
+  "not-proposed": "No rotation pending", proposed: "Waiting for the security delay", ready: "Ready to activate", "foreign-pending": "Unknown key proposed",
+  "half-pending": "Proposal stuck: delay not started", "foreign-half-pending": "Unknown key recorded",
+} as const;
+const FOREIGN = new Set(["foreign-pending", "foreign-half-pending"]);
+
+function stepTone(s: RotationStepView): "ok" | "info" | "warn" | "danger" {
+  if (s.phase === "finalize-failed") return "danger";
+  if (s.phase === "half-pending") return "warn";
+  return s.pending ? "info" : "ok";
+}
+
+function stepTitle(s: RotationStepView): string {
+  if (s.phase === "finalize-failed") return "New key not activated";
+  if (s.phase === "half-pending") return "Proposal recorded, delay not started";
+  if (s.pending) return s.phase === "finalized" ? "Activation submitted" : s.phase === "cancelled" ? "Cancel submitted" : "Proposal submitted";
+  return s.phase === "proposed" ? "Rotation proposed" : s.phase === "cancelled" ? "Rotation cancelled" : "New key active";
+}
 
 export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; onDone: () => void }) {
   const [view, setView] = useState<RotationView | null>(null);
@@ -46,10 +63,15 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
   return (
     <div className="screen stack">
       <ScreenHead title="Key rotation" onBack={() => nav({ name: "home" })} />
-      {phase === "foreign-pending" && (
+      {phase && FOREIGN.has(phase) && (
         <Notice tone="danger" title="A key you don't hold was proposed" icon="alert">
           Someone proposed a new signing key for this account. If it wasn't you, your current key may be exposed. Cancel it now: it could take over
-          {executeAfter && view ? <> in <Countdown until={executeAfter} chainTime={view.status.rotation.chainTime} /></> : null}. Then move your funds to a fresh account.
+          {executeAfter && view ? <> in <Countdown until={executeAfter} chainTime={view.status.rotation.chainTime} /></> : phase === "foreign-half-pending" ? " once its security delay starts" : null}. Then move your funds to a fresh account.
+        </Notice>
+      )}
+      {phase === "half-pending" && (
+        <Notice tone="warn" title="Your proposal is stuck" icon="alert">
+          Your new key was recorded on chain, but the 48-hour security delay never started, so it can't activate. Cancel it, then start the rotation again.
         </Notice>
       )}
       {view && (
@@ -58,7 +80,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           <div className="stack-sm">
             <Row k="Used" v={view.leaf.used} mono />
             <Row k="Left" v={view.leaf.remaining} mono />
-            <Row k="Status" v={<span className={phase === "foreign-pending" ? "warn-text" : phase === "not-proposed" && !view.leaf.warn ? "ok-text" : "warn-text"} data-testid="rotation-phase">{phase ? PHASE_LABEL[phase] : "…"}</span>} />
+            <Row k="Status" v={<span className={phase && FOREIGN.has(phase) ? "warn-text" : phase === "not-proposed" && !view.leaf.warn ? "ok-text" : "warn-text"} data-testid="rotation-phase">{phase ? PHASE_LABEL[phase] : "…"}</span>} />
             {(phase === "proposed" || phase === "foreign-pending") && executeAfter && <Row k="Activates in" v={<Countdown until={executeAfter} chainTime={view.status.rotation.chainTime} />} />}
           </div>
         </div>
@@ -67,17 +89,22 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
       {view && !deployed && <Notice tone="info" title="Account not deployed yet">Your first send deploys the account. Key rotation is available after that.</Notice>}
       {view?.backupStale && <Notice tone="warn" title="Back up the new key first" action={<button className="link strong" onClick={() => nav({ name: "backup" })} data-testid="rotation-backup">Update backup →</button>}>A new signing key was prepared. Your backup must contain it before the rotation can go ahead.</Notice>}
       {step && step.phase !== "waiting" && (
-        <Notice tone="ok" title={step.phase === "proposed" ? "Rotation proposed" : step.phase === "cancelled" ? "Rotation cancelled" : "New key active"}>
-          {step.txHash ? <a href={txUrl(step.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(step.txHash)}</a> : "Waiting for inclusion."}
-          {step.phase === "finalized" ? " Make a fresh backup now." : null}
+        <Notice tone={stepTone(step)} title={stepTitle(step)}>
+          <span data-testid="rotation-step">
+            {step.txHash ? <a href={txUrl(step.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(step.txHash)}</a> : "Waiting for inclusion."}
+            {step.message ? " " + step.message : null}
+            {step.phase === "half-pending" ? " The security delay didn't start. Cancel it, then start the rotation again." : null}
+            {step.phase === "finalized" && !step.pending ? " Make a fresh backup now." : null}
+            {step.pending ? " Submitted; not included yet. Check again in a minute." : null}
+          </span>
         </Notice>
       )}
       {blocked && <Notice tone="danger" title="Backup required">Create an encrypted backup before rotating keys.</Notice>}
       {error && <p className="err" role="alert" data-testid="rotation-error">{error.text}{error.code === "BACKUP_REQUIRED" && <> <button className="link strong" onClick={() => nav({ name: "backup" })}>Back up now →</button></>}</p>}
       <div className="grow" />
-      {(phase === "proposed" || phase === "ready" || phase === "foreign-pending") && (
-        <Button variant={phase === "foreign-pending" ? "danger" : "ghost"} icon="x" busy={busy === "cancel"} disabled={!!busy} onClick={() => void run("cancel")} data-testid="rotation-cancel">
-          {phase === "foreign-pending" ? "Cancel this key change now" : "Cancel rotation"}
+      {(phase === "proposed" || phase === "ready" || phase === "half-pending" || (phase && FOREIGN.has(phase))) && (
+        <Button variant={phase && FOREIGN.has(phase) ? "danger" : phase === "half-pending" ? "primary" : "ghost"} icon="x" busy={busy === "cancel"} disabled={!!busy} onClick={() => void run("cancel")} data-testid="rotation-cancel">
+          {phase && FOREIGN.has(phase) ? "Cancel this key change now" : phase === "half-pending" ? "Cancel stuck proposal" : "Cancel rotation"}
         </Button>
       )}
       {action && (confirming ? (

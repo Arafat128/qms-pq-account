@@ -39,7 +39,7 @@ export interface StateView {
 }
 export interface AccountSummary { id: string; label: string; address: string; active: boolean }
 export interface LeafView { used: number; total: number; warn: boolean; remaining: number; mustRotate: boolean }
-export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending";
+export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
   rotation: { phase: RotationPhase; executeAfter: number | null; chainTime: number };
@@ -59,7 +59,11 @@ export interface ActivityItem {
 }
 export interface BackupView { blob: string; filename: string }
 export interface RotationView { leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean }
-export interface RotationStepView { phase: "proposed" | "waiting" | "finalized" | "cancelled"; txHash: string | null; executeAfter: number | null }
+/** pending: submitted but not yet included (never shown as success). message: finalize-failed only, what happened and what to do. */
+export interface RotationStepView {
+  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed"; txHash: string | null; executeAfter: number | null;
+  pending: boolean; message: string | null;
+}
 export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;

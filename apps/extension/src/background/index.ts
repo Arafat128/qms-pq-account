@@ -260,7 +260,7 @@ const handlers: Handlers = {
     const from = core.getAddress(id);
     const [leaf, status, known] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id), knownRecipients()]);
     if (leaf.mustRotate) throw new CoreError("KEYS_EXHAUSTED", "ordinary leaves used up");
-    if (status.rotation.phase === "foreign-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
+    if (status.rotation.phase === "foreign-pending" || status.rotation.phase === "foreign-half-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
     if (!status.keyHeld) throw new CoreError("KEY_MISMATCH", "chain key not held");
     const params: SendParams = { accountId: id, to: check.address, valueWei, data: "0x" };
     const [balance, quote, contract] = await Promise.all([
@@ -366,10 +366,15 @@ const handlers: Handlers = {
     });
     touch();
     void runWatch([id]);
-    if (r.phase !== "waiting") {
-      await recordActivity(id, { kind: r.phase === "proposed" ? "rotation-proposed" : "rotation", status: r.send?.status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send?.leaf ?? null, at: Date.now() });
+    if (r.send) {
+      // finalize-failed is recorded as reverted even when the op was included: the new key did not become active.
+      const status = r.phase === "finalize-failed" ? "reverted" : r.send.status;
+      await recordActivity(id, { kind: r.phase === "proposed" || r.phase === "half-pending" ? "rotation-proposed" : "rotation", status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send.leaf, at: Date.now() });
     }
-    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null };
+    const message = r.phase === "finalize-failed"
+      ? "The activation was included, but the new key is not active. It used one of the new key's one-time signatures (leaf " + (r.send?.leaf ?? "?") + "). Check the rotation status and try again."
+      : null;
+    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending: r.send?.status === "pending", message };
   },
 
   async cancelRotation() {
@@ -378,7 +383,7 @@ const handlers: Handlers = {
     touch();
     void runWatch([id]);
     await recordActivity(id, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
-    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null };
+    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending", message: null };
   },
 
   getSecurityAlerts: () => securityAlertsView(),
@@ -408,7 +413,7 @@ const handlers: Handlers = {
     touch();
     void runWatch([accountId]);
     await recordActivity(accountId, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
-    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null };
+    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending", message: null };
   },
 
   async getSettings() {
@@ -454,16 +459,9 @@ async function localAccounts(): Promise<LocalAccount[]> {
   const out: LocalAccount[] = [];
   for (const a of core.listAccounts()) {
     const [leaf, status] = await Promise.all([core.getLeafStatus(a.id), core.getAccountStatus(a.id)]);
-    let pendingKey: LocalAccount["pendingKey"] = null;
-    if (a.pendingRotation) {
-      // planRotation returns the prepared key's public (I, root) and never writes; it is only called once a key exists.
-      const plan = await core.planRotation(a.id).catch(() => null);
-      if (plan) pendingKey = { I: plan.newI, root: plan.newRoot };
-    } else if (status.rotation.phase === "proposed" || status.rotation.phase === "ready") {
-      // Proposed elsewhere by a holder of this wallet's prepared key (e.g. another device with the same backup).
-      const cs = await watchChainReader.read(a.address, leaf.epoch).catch(() => null);
-      if (cs?.pending) pendingKey = { I: cs.pending.I, root: cs.pending.root };
-    }
+    // The core decides whether the on-chain pending key is this wallet's planned key (isOurs). Read-only: never creates keys.
+    const pr = status.deployed ? await core.getPendingRotation(a.id).catch(() => null) : null;
+    const pendingKey: LocalAccount["pendingKey"] = pr?.isOurs && pr.I && pr.root ? { I: pr.I.toLowerCase(), root: pr.root.toLowerCase() } : null;
     out.push({ id: a.id, label: a.label, address: a.address, epoch: leaf.epoch, localNext: leaf.used, pendingKey });
   }
   return out;

@@ -4,7 +4,7 @@ import { CORE_ERROR_MESSAGES, describeCoreError } from "./coreErrors";
 const CORE_CODES = [
   "BAD_PASSPHRASE", "BAD_BACKUP", "LOCKED", "KEYS_EXHAUSTED", "INVALID_INPUT", "WEAK_PASSPHRASE", "NO_VAULT", "VAULT_EXISTS", "CORRUPTED",
   "NOT_FOUND", "LEAF_STATE", "ROLLBACK_DETECTED", "LEAF_REUSE_REFUSED", "DAILY_LIMIT", "ROTATION_PENDING_FOREIGN", "BACKUP_REQUIRED",
-  "KEY_MISMATCH", "CONCURRENT_WRITE", "CHAIN", "BUNDLER", "GAS_CAP",
+  "KEY_MISMATCH", "CONCURRENT_WRITE", "CHAIN", "BUNDLER", "GAS_CAP", "ZERO_FEE", "CANCEL_GAS_CAPPED",
 ];
 
 describe("core error messages", () => {
@@ -12,7 +12,18 @@ describe("core error messages", () => {
     for (const c of CORE_CODES) expect(CORE_ERROR_MESSAGES[c], c).toBeTruthy();
   });
   it("says nothing was signed for the refusals that happen before signing", () => {
-    for (const c of ["ROLLBACK_DETECTED", "DAILY_LIMIT", "GAS_CAP", "LEAF_REUSE_REFUSED"]) expect(describeCoreError(c, "").message).toMatch(/Nothing was signed|nothing was signed/);
+    for (const c of ["ROLLBACK_DETECTED", "DAILY_LIMIT", "GAS_CAP", "LEAF_REUSE_REFUSED", "ZERO_FEE"]) expect(describeCoreError(c, "").message).toMatch(/Nothing was signed|nothing was signed/);
+  });
+  it("explains a capped cancel as high fees with retry, top-up or sponsor advice", () => {
+    const m = describeCoreError("CANCEL_GAS_CAPPED", "a cancel with tight limits (1 gas at 2 wei) would cost 2 wei").message;
+    expect(m).toMatch(/fees are too high/);
+    expect(m).toMatch(/gas cap/);
+    expect(m).toMatch(/Retry shortly/);
+    expect(m).toMatch(/sponsor/);
+    expect(m).not.toMatch(/wei/);
+  });
+  it("maps an RPC rate limit to its own hint", () => {
+    expect(describeCoreError("CHAIN", "batch: the RPC endpoint is rate limiting requests; nothing was signed").code).toBe("RATE_LIMITED");
   });
   it("turns an unfunded-account rejection into a funding hint and never leaks internals", () => {
     expect(describeCoreError("BUNDLER", "eth_estimateUserOperationGas: AA21 didn't pay prefund").code).toBe("INSUFFICIENT_FUNDS");

@@ -12,7 +12,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   return (
     <div className="screen stack">
       <SecurityAlerts locked={false} />
-      {phase === "foreign-pending" && (
+      {(phase === "foreign-pending" || phase === "foreign-half-pending") && (
         <Notice tone="danger" title="Key change you didn't start" icon="alert" action={<button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="foreign-cta">Review and cancel it →</button>}>
           Someone proposed a new signing key for this account. If it wasn't you, your key may be exposed. Cancel it before{" "}
           {status?.rotation.executeAfter ? <Countdown until={status.rotation.executeAfter} chainTime={status.rotation.chainTime} /> : "it activates"}.
@@ -61,6 +61,11 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </Notice>
       )}
 
+      {phase === "half-pending" && (
+        <Notice tone="warn" title="Key rotation stuck" icon="key" action={<button className="link strong" onClick={() => nav({ name: "rotation" })}>Open key rotation →</button>}>
+          Your proposal was recorded but its security delay never started. Cancel it and propose again.
+        </Notice>
+      )}
       {(phase === "proposed" || phase === "ready") && status && (
         <Notice tone="info" title={phase === "ready" ? "New key ready to activate" : "Key rotation pending"} icon="key" action={<button className="link strong" onClick={() => nav({ name: "rotation" })}>Open key rotation →</button>}>
           {phase === "ready" ? "The security delay is over." : <>Activates in <Countdown until={status.rotation.executeAfter ?? 0} chainTime={status.rotation.chainTime} />.</>}

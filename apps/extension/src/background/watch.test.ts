@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decodePending } from "../core/watchChain";
+import { toWatchState } from "../core/watchChain";
 import { evaluateAccount, isHalfPending, evaluateLocked, formatDuration, isForeignPending, timeLeft, unexplainedUses, type AccountWatch, type LocalAccount, type WatchChainState } from "./watch";
 
 const KEY_A = { I: "0x" + "a".repeat(32), root: "0x" + "1".repeat(64) };
@@ -87,14 +87,15 @@ describe("time left", () => {
 });
 
 describe("v2_2 pending decoding", () => {
-  const w = (h: string) => h.padStart(64, "0");
-  it("treats a non-zero root with executeAfter 0 as half-pending", () => {
-    const p = decodePending("0x" + "b".repeat(32) + "0".repeat(32) + "c".repeat(64) + w("0"));
-    expect(p).toEqual({ I: "0x" + "b".repeat(32), root: "0x" + "c".repeat(64), executeAfter: 0 });
+  const st = (pending: { I: string; root: string; executeAfter: number } | null) => ({ deployed: true, epoch: 1n, root: KEY_A.root, I: KEY_A.I, leavesUsed: 3, pending, gasCostCapWei: null }) as never;
+  it("keeps a core pending rotation with executeAfter 0 as half-pending", () => {
+    const s = toWatchState(st({ I: "0x" + "B".repeat(32), root: "0x" + "C".repeat(64), executeAfter: 0 }), [true, true, false, true], 50);
+    expect(s).toEqual({ deployed: true, epoch: 1, leavesUsed: 3, highestUsed: 3, pending: { I: "0x" + "b".repeat(32), root: "0x" + "c".repeat(64), executeAfter: 0 }, chainTime: 50 });
     expect(isHalfPending({ kind: "foreign-rotation", executeAfter: 0 })).toBe(true);
   });
-  it("treats a zero root as no pending rotation", () => {
-    expect(decodePending("0x" + "0".repeat(192))).toBeNull();
+  it("maps no pending rotation and an undeployed account", () => {
+    expect(toWatchState(st(null), [], 1)!.pending).toBeNull();
+    expect(toWatchState({ deployed: false, epoch: 0n, root: null, I: null, leavesUsed: 0, pending: null, gasCostCapWei: null } as never, [], 1)).toBeNull();
   });
   it("flags a foreign half-pending proposal", () => {
     const r = evaluateAccount({ local: local(), chain: chain({ pending: { ...KEY_B, executeAfter: 0 } }), prev: base(), now: 2 });
