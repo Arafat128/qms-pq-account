@@ -1537,26 +1537,43 @@ export class WalletCore {
   }
 
   /**
-   * Stops holding the given pending sends (all of them, or a record that failed authentication, when no hashes are
-   * given) against the account's funds. Only for sends the owner knows can no longer land: if one still lands, a later
-   * send may be refused on chain for lack of funds and burn its leaf. Returns how many entries were dropped.
+   * Stops holding the given pending sends (all of them when no hashes are given) against the account's funds, but only
+   * those the chain proves can no longer land: the chain trusts a newer key epoch than the one that signed the op, or the
+   * op's leaf nonce is used on chain (by this op, which then landed, or by another op). Never releases on the owner's
+   * word, a timer or a bundler's word. If any targeted send could still land, nothing is released and the call fails
+   * with PENDING_MAY_LAND. A record that fails authentication is kept (CORRUPTED). Never touches leaf records or stored
+   * ops: the leaf stays used by this wallet. Returns how many entries were dropped.
    */
   async releasePendingSends(accountId: string, userOpHashes?: Hex[]): Promise<number> {
     const a = this.acct(accountId);
     return withLock("account:" + a.address, async () => {
-      if (!userOpHashes) {
-        const n = pendingLedgerName(a.address);
-        const had = await this.storage.get(STORAGE_KEYS.app(n));
-        if (!had) return 0;
-        const count = await this.readPending(a.address).then((l) => l.length, () => 1);
-        await this.storage.remove(STORAGE_KEYS.app(n));
-        return count;
-      }
-      const drop = new Set(userOpHashes.map((h) => String(h).toLowerCase()));
       const list = await this.readPending(a.address);
-      const keep = list.filter((p) => !drop.has(p.hash));
-      if (keep.length !== list.length) await this.writePending(a.address, keep);
-      return list.length - keep.length;
+      if (!list.length) return 0;
+      const want = userOpHashes ? new Set(userOpHashes.map((h) => String(h).toLowerCase())) : null;
+      const targets = want ? list.filter((p) => want.has(p.hash)) : list;
+      if (!targets.length) return 0;
+      const stillPossible = () => fail("PENDING_MAY_LAND", "This send could still go through. Wait, or resend it.");
+      let chainEpoch: bigint | undefined;
+      try {
+        await this.checkChain();
+        const cs = await this.chain.accountState(a.address);
+        chainEpoch = cs.deployed ? cs.epoch : undefined;
+      } catch (e) {
+        if (e instanceof CoreError && e.code === "LOCKED") throw e;
+        return stillPossible();
+      }
+      const proven = new Set<string>();
+      for (const p of targets) {
+        if (chainEpoch !== undefined && p.epoch < chainEpoch) { proven.add(p.hash); continue; }
+        let used: boolean | undefined;
+        try { [used] = await this.chain.leafUsage(a.address, p.epoch, [p.leaf]); } catch (e) {
+          if (e instanceof CoreError && e.code === "LOCKED") throw e;
+        }
+        if (used === true) proven.add(p.hash);
+      }
+      if (proven.size !== targets.length) return stillPossible();
+      await this.writePending(a.address, list.filter((p) => !proven.has(p.hash)));
+      return proven.size;
     });
   }
 

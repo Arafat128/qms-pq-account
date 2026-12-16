@@ -169,7 +169,7 @@ describe("R4-07: pending charges are persisted through the StorageAdapter", () =
     expect(await w.pendingSends(a.id)).toEqual([]);
   });
 
-  it("a tampered ledger fails closed with CORRUPTED before signing; releasePendingSends clears it", async () => {
+  it("a tampered ledger fails closed with CORRUPTED before signing; releasePendingSends keeps it (it cannot prove anything)", async () => {
     const { storage, net, w, a } = await setup();
     await tight(net, w, a);
     net.dropNext = 1;
@@ -179,8 +179,8 @@ describe("R4-07: pending charges are persisted through the StorageAdapter", () =
     const before = net.sent.length;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CORRUPTED");
     expect(net.sent.length).toBe(before);
-    expect(await w.releasePendingSends(a.id)).toBe(1);
-    expect(storage.data.has(key)).toBe(false);
+    expect(await code(w.releasePendingSends(a.id))).toBe("CORRUPTED");
+    expect(storage.data.has(key)).toBe(true);
   });
 
   it("releasePendingSends drops only the named sends; app data names starting with _ are reserved", async () => {
@@ -189,6 +189,9 @@ describe("R4-07: pending charges are persisted through the StorageAdapter", () =
     net.dropNext = 1;
     const p = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(await w.releasePendingSends(a.id, [("0x" + "00".repeat(32)) as Hex])).toBe(0);
+    expect(await code(w.releasePendingSends(a.id, [p.userOpHash]))).toBe("PENDING_MAY_LAND");
+    expect(await w.pendingSends(a.id)).toHaveLength(1);
+    net.markUsed(a.address, 0n, p.leaf);
     expect(await w.releasePendingSends(a.id, [p.userOpHash])).toBe(1);
     expect(await w.pendingSends(a.id)).toEqual([]);
     expect(await code(w.putAppData(pendingLedgerName(a.address), "{}"))).toBe("INVALID_INPUT");

@@ -302,8 +302,11 @@ describe("R5-3: pending charges are cleared only when the chain proves they can 
     expect(await storage.get(STORAGE_KEYS.app(pendingLedgerName(a.address)))).toBeFalsy();
   });
 
-  it("manual release still drops a held charge on the owner's request", async () => {
-    const { w, a, p } = await dropped();
+  it("manual release refuses a held charge that could still land, and drops it once its leaf is used on chain", async () => {
+    const { net, w, a, p } = await dropped();
+    expect(await code(w.releasePendingSends(a.id, [p.userOpHash]))).toBe("PENDING_MAY_LAND");
+    expect(await w.pendingSends(a.id)).toHaveLength(1);
+    net.markUsed(a.address, 0n, p.leaf);
     expect(await w.releasePendingSends(a.id, [p.userOpHash])).toBe(1);
     expect(await w.pendingSends(a.id)).toEqual([]);
   });
