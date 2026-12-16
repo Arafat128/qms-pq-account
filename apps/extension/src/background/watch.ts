@@ -58,6 +58,13 @@ export interface SignedLeaves {
   foreign?: number[];
   /** R4-03 locked path: leaf -> userOpHash (hex, no 0x) this wallet bound to it. */
   hashes?: Record<number, string>;
+  /**
+   * R5 core attribution (attributeLeaves / getLeafUsage). When present, foreign holds only complete-evidence foreign
+   * leaves, unverified the used leaves whose user could not be verified, and incomplete is true when any read was
+   * incomplete or inconsistent. Only foreign raises leaf-burn.
+   */
+  unverified?: number[];
+  incomplete?: boolean;
 }
 
 /**
@@ -86,7 +93,11 @@ export interface LocalAccount {
 
 export interface Baseline { epoch: number; chainUsed: number; highestUsed: number; localNext: number; at: number }
 
-export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";
+/**
+ * leaf-burn: complete evidence that someone else used this key (red). leaf-unverified: used key slots whose user could
+ * not be verified (logs unreadable or incomplete); not proof of a problem, never shown as one, never shown as safe (amber).
+ */
+export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded" | "leaf-unverified";
 export interface SecurityAlert {
   accountId: string;
   label: string;
@@ -95,8 +106,12 @@ export interface SecurityAlert {
   /** foreign-rotation: when the pending key can activate (chain seconds) and the chain time at detection; 0 = half-pending. */
   executeAfter: number | null;
   chainTime: number | null;
-  /** leaf-burn: how many more uses the chain shows than this device accounts for. watch-degraded: consecutive failed checks. */
+  /** leaf-burn: how many more uses the chain shows than this device accounts for. watch-degraded: consecutive failed checks.
+   *  leaf-unverified: used key slots whose user could not be verified (0: only the overall check was incomplete). */
   extraUses: number;
+  /** foreign-rotation, locked only: the pending key matches the prepared key in an on-disk copy that cannot be verified
+   *  while locked. Still raised (never trusted to clear an alert); the wording asks the owner to unlock and confirm. */
+  unconfirmed?: boolean;
 }
 
 export interface AccountWatch {
@@ -129,6 +144,8 @@ export function isForeignPending(pending: WatchPending | null, local: Pick<Local
  */
 export function unexplainedLeaves(chain: WatchChainState, signed: SignedLeaves | null): number | null {
   if (!chain.usedLeaves) return null;
+  // R5: with core attribution, only complete-evidence foreign leaves count; missing or unreadable evidence is unverified.
+  if (signed?.unverified !== undefined) return (signed.foreign ?? []).length;
   if (!signed || !signed.known) return chain.usedLeaves.length > 0 || chain.leavesUsed > 0 ? Math.max(chain.usedLeaves.length, chain.leavesUsed) : 0;
   // The core's own foreign list (getLeafUsage) is used when present; otherwise the same set difference is computed here.
   const own = new Set(signed.leaves);
@@ -156,9 +173,14 @@ export interface EvaluateInput {
    * snapshot, or a key this device holds a leaf record for). An epoch advance to it is our own rotation landing.
    */
   ownKey?: boolean;
+  /** Locked from an on-disk copy that cannot be verified while locked: a key change to a key without a local leaf record is
+   *  key-changed whatever the copy's baseline says. */
+  untrusted?: boolean;
+  /** Locked from an unverified copy: the prepared key it claims (only used to word a foreign-rotation alert). */
+  claimedKey?: LocalAccount["pendingKey"];
 }
 
-export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false, keyMismatch = false, ownKey = false }: EvaluateInput): AccountWatch {
+export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false, keyMismatch = false, ownKey = false, untrusted = false, claimedKey = null }: EvaluateInput): AccountWatch {
   // A completed rotation to a key this wallet holds retires the old key: its burn alert and dismissal no longer apply.
   const rotated = !!chain?.deployed && !!prev?.baseline && chain.epoch > prev.baseline.epoch && (locked || local.keyHeld !== false);
   const kept = (prev?.alerts ?? []).filter((a) => a.accountId === local.id && !(rotated && a.kind === "leaf-burn"));
@@ -170,7 +192,8 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
   const keepKind = (kind: AlertKind) => { const a = kept.find((x) => x.kind === kind); if (a) alerts.push(a); };
 
   if (isForeignPending(chain.pending, local)) {
-    alerts.push({ accountId: local.id, label: local.label, kind: "foreign-rotation", since: since("foreign-rotation"), executeAfter: chain.pending!.executeAfter, chainTime: chain.chainTime, extraUses: 0 });
+    const unconfirmed = !!claimedKey && !isForeignPending(chain.pending, { pendingKey: claimedKey });
+    alerts.push({ accountId: local.id, label: local.label, kind: "foreign-rotation", since: since("foreign-rotation"), executeAfter: chain.pending!.executeAfter, chainTime: chain.chainTime, extraUses: 0, ...(unconfirmed ? { unconfirmed } : {}) });
   }
 
   const base = prev?.baseline ?? null;
@@ -181,7 +204,7 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
   // shown to be ours again; it is never relabelled as leaf-burn.
   const keptKeyChanged = kept.some((a) => a.kind === "key-changed");
   const takenOver = locked
-    ? ownKey ? false : keptKeyChanged || (!!base && chain.epoch > Math.min(base.epoch, local.epoch))
+    ? ownKey ? false : keptKeyChanged || (untrusted && chain.epoch > 0) || (!!base && chain.epoch > Math.min(base.epoch, local.epoch))
     : keyMismatch || (local.keyHeld === false && local.keyHeldKnown !== false) || (chain.epoch > local.epoch && local.keyHeld !== true);
   if (takenOver) {
     alerts.push({ accountId: local.id, label: local.label, kind: "key-changed", since: since("key-changed"), executeAfter: null, chainTime: chain.chainTime, extraUses: 0 });
@@ -198,6 +221,11 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
     const before = kept.find((a) => a.kind === "leaf-burn")?.extraUses ?? 0;
     alerts.push({ accountId: local.id, label: local.label, kind: "leaf-burn", since: since("leaf-burn"), executeAfter: null, chainTime: chain.chainTime, extraUses: Math.max(extra ?? 0, before) });
   }
+  // R5: used key slots whose user could not be verified: amber, cleared by the next complete check.
+  const unverified = scanFailed || signed?.unverified === undefined ? null : signed.unverified.length;
+  if (unverified !== null && (unverified > 0 || signed?.incomplete)) {
+    alerts.push({ accountId: local.id, label: local.label, kind: "leaf-unverified", since: since("leaf-unverified"), executeAfter: null, chainTime: chain.chainTime, extraUses: unverified });
+  } else if (scanFailed) keepKind("leaf-unverified");
   // A successful check clears the "watch degraded" warning.
   if (scanFailed) keepKind("watch-degraded");
 
@@ -209,11 +237,18 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
  * Locked wallet: the vault is unreadable, so the prepared key and keyHeld come from the last unlocked snapshot, and the
  * signed set from the core's leaf records (readable while locked; they hold no secrets).
  */
-export function evaluateLocked(prev: AccountWatch | undefined, chain: WatchChainState | null, account: { id: string; label: string; pendingKey: LocalAccount["pendingKey"] }, now: number, signed: SignedLeaves | null, scanFailed = false): AccountWatch {
+export function evaluateLocked(prev: AccountWatch | undefined, chain: WatchChainState | null, account: { id: string; label: string; pendingKey: LocalAccount["pendingKey"] }, now: number, signed: SignedLeaves | null, scanFailed = false, trusted = true): AccountWatch {
   if (!prev?.baseline && !chain) return prev ?? { baseline: null, alerts: [] };
+  // R5 (review MED): an on-disk copy cannot be verified while locked, so its prepared key never makes a pending rotation
+  // or the chain key "ours", and its burn dismissal never hides key use elsewhere. Unlocking re-checks against the vault.
+  const pendingKey = trusted ? account.pendingKey : null;
+  if (!trusted && prev) prev = { ...prev, burnAck: null };
   const epoch = prev?.baseline?.epoch ?? chain!.epoch;
-  const ownKey = lockedChainKeyIsOurs(chain, account.pendingKey, signed);
-  return evaluateAccount({ local: { ...account, address: "", epoch, localNext: prev?.baseline?.localNext ?? 0 }, chain, prev, now, signed, scanFailed, locked: true, ownKey });
+  const ownKey = lockedChainKeyIsOurs(chain, pendingKey, signed);
+  return evaluateAccount({
+    local: { ...account, pendingKey, address: "", epoch, localNext: prev?.baseline?.localNext ?? 0 }, chain, prev, now, signed, scanFailed, locked: true, ownKey,
+    untrusted: !trusted, claimedKey: trusted ? null : account.pendingKey,
+  });
 }
 
 /**

@@ -5,12 +5,20 @@
 // chrome.storage.local: account ids, addresses, the public values of a prepared rotation key, the watch counters,
 // alerts and notification memory. It holds no key material, passphrase, label, amount, recipient or history. Labels are
 // stripped before writing; alerts raised from it name the account by its short address until the next unlock.
+//
+// R5 (review MED): anything that can write local storage can rewrite this copy, and while locked nothing secret is
+// available to verify it. So a copy read back from disk is always marked untrusted: it only says which addresses to
+// watch. Its prepared key never clears a rotation alert, its burn dismissal is ignored, a key change to a key with no
+// local leaf record is key-changed whatever its baseline says, and the badge shows at least "?" until an unlocked
+// check (which compares everything with the vault) writes a trusted snapshot again.
 import type { AccountWatch, ForeignSeen, LocalAccount, SecurityAlert, WatchState } from "./watch";
 
 export interface WatchSnapshot {
   state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number;
   /** B-05: the foreign proposal seen at the last successful check per account (null: none pending then). */
   foreignSeen?: Record<string, ForeignSeen | null>;
+  /** Read back from the on-disk copy: unverifiable while locked (see above). Absent on snapshots an unlocked check wrote. */
+  untrusted?: boolean;
 }
 
 export const PERSIST_VERSION = 1;
@@ -23,7 +31,7 @@ export interface PersistedWatch {
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const HEXV = /^(0x)?[0-9a-fA-F]{1,128}$/;
-const KINDS = new Set(["foreign-rotation", "leaf-burn", "key-changed", "watch-degraded"]);
+const KINDS = new Set(["foreign-rotation", "leaf-burn", "key-changed", "watch-degraded", "leaf-unverified"]);
 const MAX_ACCOUNTS = 20;
 
 export const watchLabel = (address: string) => "Account " + address.slice(0, 6) + "…" + address.slice(-4);
@@ -49,7 +57,7 @@ export function toPersisted(snap: WatchSnapshot): PersistedWatch {
 
 function validAlert(a: unknown, id: string): a is SecurityAlert {
   return isObj(a) && a.accountId === id && typeof a.label === "string" && a.label.length <= 64 && typeof a.kind === "string" && KINDS.has(a.kind)
-    && num(a.since) && numOrNull(a.executeAfter) && numOrNull(a.chainTime) && num(a.extraUses);
+    && num(a.since) && numOrNull(a.executeAfter) && numOrNull(a.chainTime) && num(a.extraUses) && (a.unconfirmed === undefined || typeof a.unconfirmed === "boolean");
 }
 
 function validWatch(w: unknown, id: string): w is AccountWatch {
@@ -90,7 +98,7 @@ export function fromPersisted(raw: unknown): WatchSnapshot | null {
     if (!ids.has(id) || !validSeen(s)) return null;
     foreignSeen[id] = s as ForeignSeen | null;
   }
-  return { state, accounts, notified: raw.notified as string[], checkedAt: raw.checkedAt, foreignSeen };
+  return { state, accounts, notified: raw.notified as string[], checkedAt: raw.checkedAt, foreignSeen, untrusted: true };
 }
 
 /** Puts this wallet's own labels back on alerts raised while locked (unlocked only). */
@@ -101,9 +109,12 @@ export function relabel(state: WatchState, labels: Record<string, string>): Watc
 }
 
 const URGENT = new Set(["foreign-rotation", "leaf-burn", "key-changed"]);
-/** Toolbar badge: "!" red for a key change or key use elsewhere, "?" amber when only the watch itself is failing. */
-export function badgeFor(alerts: Pick<SecurityAlert, "kind">[]): { text: string; color: string } {
+/**
+ * Toolbar badge: "!" red for a key change or key use elsewhere; "?" amber when key use could not be verified, the watch
+ * itself is failing, or the watch runs from an on-disk copy that is unverifiable until the next unlock.
+ */
+export function badgeFor(alerts: Pick<SecurityAlert, "kind">[], untrusted = false): { text: string; color: string } {
   if (alerts.some((a) => URGENT.has(a.kind))) return { text: "!", color: "#d92d20" };
-  if (alerts.length) return { text: "?", color: "#b54708" };
+  if (alerts.length || untrusted) return { text: "?", color: "#b54708" };
   return { text: "", color: "#00000000" };
 }

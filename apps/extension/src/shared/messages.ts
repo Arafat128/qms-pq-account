@@ -85,14 +85,17 @@ export interface RotationStepView {
 }
 /** Sends of the active account that may still land and are held against its funds. */
 export interface PendingSendsView { items: { userOpHash: string; leaf: number; prefundWei: string; valueWei: string; since: number }[] }
-export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";
+export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded" | "leaf-unverified";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;
   /** 0: half-pending (recorded, delay not started). */
   executeAfter: number | null; chainTime: number | null; extraUses: number;
+  /** foreign-rotation while locked: matches the prepared key of an on-disk copy that can't be verified until unlock. */
+  unconfirmed?: boolean;
 }
 /** locked: the wallet is locked, so alerts come from the snapshot of the last unlocked check (kept across restarts when watchAfterRestart is on). */
-export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: number | null; locked: boolean; watching: boolean }
+/** verified false: the locked watch runs from an on-disk copy that can't be verified until the next unlock. */
+export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: number | null; locked: boolean; watching: boolean; verified: boolean }
 /** watchAfterRestart: the locked security watch keeps a label-free copy in local storage so it survives a browser restart. */
 /**
  * rpcFallbackUrls: backup RPCs of chain 19480 the wallet uses to read transaction logs when the main RPC fails.

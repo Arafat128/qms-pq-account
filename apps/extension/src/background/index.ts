@@ -1,6 +1,6 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus } from "../core";
 import { checkBundler, fetchChainId } from "../core/chain";
-import { ENTRYPOINT_V07 } from "@qms-pq/wallet-core";
+import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
@@ -11,7 +11,7 @@ import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from ".
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
-import { createWatchChain, foreignByHash, withLeaves } from "../core/watchChain";
+import { createWatchChain, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
 import {
   acknowledgeBurn, alertKey, chainKeyIdMissing, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
@@ -643,11 +643,11 @@ async function readSnapshot(): Promise<WatchSnapshot | null> {
 async function writeSnapshot(snap: WatchSnapshot) {
   await session().set({ [SNAPSHOT_KEY]: snap });
   if (settings.watchAfterRestart) await ext.set(PERSIST_KEY, toPersisted(snap));
-  await showBadge(Object.values(snap.state).flatMap((w) => w.alerts));
+  await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
 }
 
-async function showBadge(alerts: SecurityAlert[]) {
-  const b = badgeFor(alerts);
+async function showBadge(alerts: SecurityAlert[], untrusted = false) {
+  const b = badgeFor(alerts, untrusted);
   try {
     await chrome.action.setBadgeText({ text: b.text });
     if (b.text) await chrome.action.setBadgeBackgroundColor({ color: b.color });
@@ -669,8 +669,12 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
     if (keep.includes(k)) continue;
     keep.push(k);
     const left = timeLeft(a.executeAfter, a.chainTime, Date.now(), Date.now());
-    const title = a.kind === "foreign-rotation" ? "Key change you didn't start" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : a.kind === "watch-degraded" ? "Security check can't reach the network" : "Your account's signing key changed";
-    const message = a.kind === "foreign-rotation"
+    const title = a.kind === "foreign-rotation" ? (a.unconfirmed ? "Key change pending: unlock to confirm it's yours" : "Key change you didn't start") : a.kind === "leaf-unverified" ? "Couldn't verify recent key use" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : a.kind === "watch-degraded" ? "Security check can't reach the network" : "Your account's signing key changed";
+    const message = a.kind === "foreign-rotation" && a.unconfirmed
+      ? a.label + ": a new signing key is pending. The wallet is locked, so it can't confirm this is the rotation you started. Unlock to check; if you didn't start it, cancel it" + (left !== null ? " within " + formatDuration(left) : "") + "."
+      : a.kind === "leaf-unverified"
+      ? a.label + ": " + (a.extraUses > 0 ? a.extraUses + " key use(s) on chain couldn't be matched to this wallet" : "the key-use check was incomplete") + ", because the network's transaction history couldn't be read completely. This isn't proof of a problem. Add a backup RPC in Settings if it continues."
+      : a.kind === "foreign-rotation"
       ? a.label + ": someone proposed a new signing key. " + (isHalfPending(a) ? "It is recorded but its delay has not started; cancel it and propose your own key." : "Cancel it before it activates" + (left !== null ? " (in " + formatDuration(left) + ")" : "") + ".")
       : a.kind === "leaf-burn"
         ? a.label + ": the chain shows " + a.extraUses + " more key use(s) than this device signed. Cancel any pending rotation and rotate to a fresh key from a clean device."
@@ -687,7 +691,7 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
   return keep;
 }
 
-interface CheckTarget { id: string; label: string; address: string; epoch: number; pendingKey: LocalAccount["pendingKey"]; local?: LocalAccount }
+interface CheckTarget { id: string; label: string; address: string; epoch: number; pendingKey: LocalAccount["pendingKey"]; local?: LocalAccount; trusted?: boolean }
 
 /**
  * One account check. B-03: the account state (with the pending rotation) is read first and on its own, so the
@@ -719,7 +723,8 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
     // Unlocked: the core's read-only leaf usage report is the source of truth for signed-set accounting.
     try {
       const u = await core.getLeafUsage(t.id);
-      signed = { known: true, leaves: u.signedHere, epoch: u.epoch, foreign: u.foreign };
+      // R5: the core's attribution: foreign only on complete evidence, unverified when logs or records are incomplete.
+      signed = { known: true, leaves: u.signedHere, epoch: u.epoch, foreign: u.foreign, unverified: u.unverified, incomplete: !u.attributed };
       usageChain = { ...chain, usedLeaves: u.usedOnChain, highestUsed: u.usedOnChain.length ? Math.max(...u.usedOnChain) : -1 };
     } catch (e) {
       if ((e as { code?: string })?.code === "KEY_MISMATCH") {
@@ -734,19 +739,26 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
   } else if (!scanFailed) {
     // Locked: the core has no session, so read the same leaf records from storage.
     signed = await readSignedLeaves(acct.root);
-    // R4-03: a used leaf this wallet bound counts as ours only if the UserOp that landed on it carries the userOpHash
-    // this wallet bound. If the landed ops cannot be read, keep the previous leaf-burn state (as for a failed scan).
-    if (signed.known && used && used.some((q) => signed!.leaves.includes(q))) {
-      try {
-        signed = { ...signed, foreign: foreignByHash(used, signed, await watchChainReader.readLandedUserOps(t.address), acct.epoch) };
-      } catch (e) {
-        scanFailed = true;
-        console.warn("watch landed UserOp read failed", String((e as Error)?.message ?? e));
+    // R5: the core's attributeLeaves, the same rule the unlocked check uses. A used leaf this wallet never bound is
+    // foreign; a bound one is ours only if the UserOp that landed on it carries the userOpHash this wallet bound. When the
+    // logs cannot be read (or have no event for a used leaf) the leaf is unverified (amber), never foreign or safe.
+    // Logs are only needed for leaves this wallet bound, so they are read only then.
+    if (used) {
+      const s = signed;
+      let landed: LandedUserOp[] | null = [];
+      if (s.known && used.some((q) => s.leaves.includes(q))) {
+        try { landed = await watchChainReader.readLandedUserOps(t.address); } catch (e) {
+          landed = null;
+          console.warn("watch landed UserOp read failed", String((e as Error)?.message ?? e));
+        }
       }
+      const bound: Record<number, string> | null = s.known && s.hashes ? s.hashes : null;
+      const a = attributeLeaves({ epoch: acct.epoch, usedOnChain: used, signed: bound, landed, leavesUsed: acct.leavesUsed });
+      signed = { ...s, foreign: a.foreign, unverified: a.unverified, incomplete: !a.complete };
     }
   }
   let watch = locked
-    ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed)
+    ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed, t.trusted !== false)
     : evaluateAccount({ local, chain: usageChain, prev, now, signed, scanFailed, keyMismatch });
   if (scanFailed) watch = noteFailure(watch, t, now);
   const foreign = isForeignPending(acct.pending, t);
@@ -779,11 +791,13 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
       const state = await readSealed<WatchState>("watch", {});
       const snap = await readSnapshot();
       // Carry over alerts raised while locked (a dismissal is written to both stores, so nothing dismissed returns).
+      // R5: from an unverified on-disk copy only its alerts are carried (they can only add warnings); its baseline and
+      // burn dismissal are ignored in favour of the vault's own record.
       if (snap) for (const [id, w] of Object.entries(snap.state)) {
-        if (!state[id]) { state[id] = w; continue; }
+        if (!state[id]) { state[id] = snap.untrusted ? { baseline: null, alerts: w.alerts, burnAck: null } : w; continue; }
         if (w.alerts.length) {
           const have = new Set(state[id]!.alerts.map((a) => a.kind));
-          state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: w.burnAck ?? state[id]!.burnAck ?? null };
+          state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: (snap.untrusted ? null : w.burnAck) ?? state[id]!.burnAck ?? null };
         }
       }
       // Alerts raised from the restart copy name accounts by address; put this wallet's labels back.
@@ -804,7 +818,7 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
     const snap = await readSnapshot();
     if (!snap) return;
     for (const a of snap.accounts) {
-      const r = await checkAccount({ ...a, epoch: snap.state[a.id]?.baseline?.epoch ?? 0 }, snap.state[a.id], true, now);
+      const r = await checkAccount({ ...a, epoch: snap.state[a.id]?.baseline?.epoch ?? 0, trusted: !snap.untrusted }, snap.state[a.id], true, now);
       snap.state[a.id] = r.watch;
       if (!r.ok) allOk = false;
       track(a.id, r.seen);
@@ -859,7 +873,7 @@ async function securityAlertsView() {
   const snap = await readSnapshot();
   const state = locked ? snap?.state ?? {} : { ...(await readSealed<WatchState>("watch", {})), ...(snap?.state ?? {}) };
   const alerts = Object.values(state).flatMap((w: AccountWatch) => w.alerts);
-  return { alerts, checkedAt: snap?.checkedAt ?? null, locked, watching: !!snap };
+  return { alerts, checkedAt: snap?.checkedAt ?? null, locked, watching: !!snap, verified: !snap?.untrusted };
 }
 
 async function clearWatchNotification(accountId: string, kind: string) {
@@ -876,7 +890,7 @@ async function onWake() {
     if (!a || a.periodInMinutes !== WATCH_PERIOD_MIN) scheduleWatch(1);
   } catch { scheduleWatch(1); }
   const snap = await readSnapshot().catch(() => null);
-  if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts));
+  if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
 }
 void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
