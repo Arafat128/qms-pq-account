@@ -31,6 +31,10 @@ await core.executeRotation(a.id);             // propose -> { phase: "proposed",
                                               // a finalize sent but not yet included -> { phase: "finalize-pending" }
 await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
 await core.getPendingRotation(a.id);         // read-only pending rotation: { pending, halfPending, isOurs, phase, ... }
+await core.recoverLeafState(a.id);            // after LEAF_STATE: rebuild from the chain and stored ops; unproven propose slots are blocked
+await core.getForeignLeafAlert(a.id);         // { flagged, unverified, ... }; acknowledgeForeignLeaves(a.id, leaves) clears both
+core.setSelfBundler(eoaSelfBundler | null);   // attach after unlock (detached again by lock); EoaSelfBundler takes maxGasPriceWei
+await core.executeRotation(a.id, { allowNewLeaf: true }); // likewise cancelRotation: consent to sign a new rotation op when a stored one is underpriced
 ```
 
 `StorageAdapter` is `{ get(key), set(key, value), remove(key) }` over strings; each `set` must be atomic per key
@@ -180,6 +184,18 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   any more and funds must be moved to a new account with the ordinary leaves left; `KEYS_EXHAUSTED` says so. A backup
   restore or resync moves the ordinary counter only past used ordinary leaves (0-1007); used or bound propose and
   cancel-only leaves are tracked by their bindings and the chain scan, so they never end ordinary sends early.
+- **R5 review hardening.** Missing or unauthenticated leaf records fail closed (`LEAF_STATE`) until
+  `recoverLeafState` rebuilds them from the chain scan and the stored rotation and unsettled ops (every stored op binds
+  its leaf; two hashes for one leaf block it). Export refuses damaged records. A receipt or a self-bundle counts only
+  when the chain shows the leaf used and our userOpHash's event; a bundler rejection drops a held charge only when
+  `simulateHandleOps` also refuses the op for a non-fee reason. A used leaf that cannot be attributed (logs unreadable)
+  pauses ordinary sends with `LEAF_UNVERIFIED` until a re-check shows it ours or the owner acknowledges it; foreign use
+  found by `getLeafUsage` is flagged at once. A higher bundler quote never signs a new rotation op on its own
+  (`FEE_CHANGED` unless `allowNewLeaf`). Backups and the vault are format v2 (with unsettled ops, the pending ledger and
+  peer install ids), so pre-R5 builds refuse to open them. The next rotation key is deliberately not derived from the
+  current seed (a thief with the current key would also get the next one); a restored device instead avoids each
+  peer install's first proposal and cancel slot. Two devices restored from the same backup that both propose before
+  either lands still collide with a small probability.
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.

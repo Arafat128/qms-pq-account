@@ -1,5 +1,5 @@
 export { WalletCore, foreignRecordName, pendingLedgerName } from "./wallet.ts";
-export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport, PendingSend, PrefundStatus, PendingReconcileReport, PendingClearReason, ForeignLeafAlert } from "./wallet.ts";
+export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport, PendingSend, PrefundStatus, PendingReconcileReport, PendingClearReason, ForeignLeafAlert, GasCaps } from "./wallet.ts";
 export { MemoryStorage, chromeStorageAdapter, STORAGE_KEYS } from "./storage.ts";
 export type { StorageAdapter, ChromeStorageArea } from "./storage.ts";
 export { BundlerRejection, BundlerUncertain, CoreError, WalletError } from "./errors.ts";

@@ -396,7 +396,9 @@ export class WalletCore {
   private readonly resyncJitterSpan: number;
   private readonly onKdfProgress?: KdfProgress;
   private readonly gasLimits: BundlerGasLimits;
-  private readonly selfBundler?: SelfBundler;
+  private selfBundler?: SelfBundler;
+  /** True while selfBundler was attached by setSelfBundler: it is detached again on lock. */
+  private sessionSelfBundler = false;
   private readonly censorshipBlocks: number;
   readonly chainId = QMS_TESTNET_CHAIN_ID;
   private s: Session | null = null;
@@ -493,6 +495,7 @@ export class WalletCore {
     const s = this.s;
     this.s = null;
     this.lastReconcile = null;
+    if (this.sessionSelfBundler) { this.selfBundler = undefined; this.sessionSelfBundler = false; }
     if (!s) return;
     zeroize(s.dek, s.macKey);
     for (const t of s.trees.values()) zeroize(t.nodes);
@@ -671,6 +674,18 @@ export class WalletCore {
    * R4-03: a used leaf this wallet bound counts as ours only if the UserOp that landed on it carries the userOpHash
    * this wallet computed and bound (leaf state "signed" map); a different landed hash makes the leaf foreign.
    */
+  /**
+   * Attach (or, with null, detach) the self-bundle account after unlock, so an EOA kept sealed in the vault never has
+   * to exist while the wallet is locked. A self-bundler attached here is detached again by lock(); one given to the
+   * constructor stays until replaced.
+   */
+  setSelfBundler(b: SelfBundler | null): void {
+    this.session();
+    if (b !== null && (typeof b?.submit !== "function" || typeof b.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(b.address))) fail("INVALID_INPUT", "self-bundler needs an address and a submit function");
+    this.selfBundler = b ?? undefined;
+    this.sessionSelfBundler = b !== null;
+  }
+
   async getLeafUsage(id: string): Promise<LeafUsageReport> {
     const s = this.session();
     const a = this.acct(id);
@@ -687,6 +702,13 @@ export class WalletCore {
     const usedOnChain = usage.flatMap((u, q) => (u ? [q] : []));
     const att = await this.attribute(a.address, k.epoch, usedOnChain, signed, cs.deployed, cs.deployed ? cs.leavesUsed : undefined);
     if (l.status !== "ok") att.gaps.push("leaf records: " + l.detail);
+    // Integration: complete evidence of foreign use (a used leaf whose event is not ours, wherever it sits) pauses
+    // ordinary sends at once. Leaves the owner already acknowledged stay acknowledged.
+    if (att.foreign.length) {
+      const acked = new Set((await this.readForeign(a.address, k.epoch)).acked);
+      const fresh = att.foreign.filter((q) => !acked.has(q));
+      if (fresh.length) await this.flagForeign(a.address, k.epoch, [], {}, fresh);
+    }
     return {
       accountId: a.id, address: a.address, deployed: cs.deployed, epoch: k.epoch, localNext: l.state?.next ?? 0,
       usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: att.foreign, unverified: att.unverified, attributed: att.complete,
