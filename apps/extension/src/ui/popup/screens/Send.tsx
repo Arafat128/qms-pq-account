@@ -163,7 +163,9 @@ export function Sent({ sent, review, nav }: { sent: SentView; review: ReviewView
       <h2 className="center-text" data-testid="sent-title">{sent.status === "included" ? "Confirmed on chain" : sent.status === "reverted" ? "Included, but the call failed" : "Waiting for inclusion"}</h2>
       <p className="lead center-text">{formatUnits(BigInt(review.valueWei), 18)} QMS signed with LMS key #{sent.leaf}.{sent.deployedAccount ? " Your account is now deployed." : ""}</p>
       {sent.status === "reverted" && <Notice tone="danger" title="The transfer did not go through">The UserOp was included and its key is used, but the call reverted. No QMS moved except the network fee.</Notice>}
-      {sent.status === "pending" && <Notice tone="warn" title="Not included yet">The bundler accepted it but no receipt arrived within 3 minutes. Check Activity later; don't send it again from another device.</Notice>}
+      {sent.status === "pending" && (sent.warning
+        ? <Notice tone="warn" title="Delivery not confirmed">{sent.warning} The signed transaction may still be included. Check its status in Activity before sending again, so you don't pay twice.</Notice>
+        : <Notice tone="warn" title="Not included yet">The bundler accepted it but no receipt arrived within 3 minutes. Check Activity later; don't send it again from another device.</Notice>)}
       <div className="card tight">
         {sent.txHash && <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono" data-testid="sent-tx">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />}
         <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />

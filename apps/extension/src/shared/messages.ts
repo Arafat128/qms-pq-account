@@ -52,7 +52,11 @@ export interface ReviewView {
   warnings: { newRecipient: boolean; contract: boolean; self: boolean };
 }
 export type SendStatus = "included" | "reverted" | "pending";
-export interface SentView { txHash: string | null; userOpHash: string; leaf: number; status: SendStatus; deployedAccount: boolean }
+export interface SentView {
+  txHash: string | null; userOpHash: string; leaf: number; status: SendStatus; deployedAccount: boolean;
+  /** pending only: the core's note that the signed op may still land (uncertain submit). */
+  warning?: string | null;
+}
 export interface ActivityItem {
   kind: "send" | "rotation" | "rotation-proposed" | "rotation-cancelled"; txHash: string | null; userOpHash: string | null; to: string | null;
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
@@ -65,7 +69,7 @@ export interface RotationView {
 }
 /** pending: submitted but not yet included (never shown as success). message: finalize-failed only, what happened and what to do. */
 export interface RotationStepView {
-  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed" | "propose-cleared" | "cancelled-but-repending"; txHash: string | null; executeAfter: number | null;
+  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed" | "finalize-pending" | "propose-cleared" | "cancelled-but-repending"; txHash: string | null; executeAfter: number | null;
   pending: boolean; message: string | null;
 }
 export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";

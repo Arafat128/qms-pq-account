@@ -15,7 +15,7 @@ const FOREIGN = new Set(["foreign-pending", "foreign-half-pending"]);
 
 function stepTone(s: RotationStepView): "ok" | "info" | "warn" | "danger" {
   if (s.phase === "finalize-failed") return "danger";
-  if (s.phase === "half-pending") return "warn";
+  if (s.phase === "half-pending" || s.phase === "finalize-pending") return "warn";
   if (s.phase === "propose-cleared" || s.phase === "cancelled-but-repending") return "danger";
   if (s.phase === "proposed" && s.executeAfter === null) return "warn";
   return s.pending ? "info" : "ok";
@@ -24,6 +24,7 @@ function stepTone(s: RotationStepView): "ok" | "info" | "warn" | "danger" {
 function stepTitle(s: RotationStepView): string {
   if (s.phase === "finalize-failed") return "New key not activated";
   if (s.phase === "half-pending") return "Proposal recorded, delay not started";
+  if (s.phase === "finalize-pending") return "Activation submitted, not confirmed";
   if (s.phase === "propose-cleared") return "Rotation not proposed";
   if (s.phase === "cancelled-but-repending") return "Cancelled, but a rotation is pending again";
   if (s.pending) return s.phase === "finalized" ? "Activation submitted" : s.phase === "cancelled" ? "Cancel submitted" : "Proposal submitted";
