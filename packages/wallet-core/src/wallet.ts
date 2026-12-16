@@ -7,7 +7,7 @@ import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerC
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, PENDING_CHARGE_TTL_MS, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
@@ -655,19 +655,24 @@ export class WalletCore {
       draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
       draft.callGasLimit = CANCEL_CALL_GAS;
       draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
+    } else if (mode === "propose") {
+      // R4-02: PQAccountV2.2 records a proposal in validation only after the LMS signature verifies, so a gas estimate
+      // with the dummy signature always reverts (RotationNotRecorded, 0x4bd042b4). Use fixed limits, as cancels do.
+      draft.verificationGasLimit = deploy ? VERIFICATION_GAS_WITH_DEPLOY + VERIFICATION_GAS_PROPOSE - VERIFICATION_GAS_DEPLOYED : VERIFICATION_GAS_PROPOSE;
+      draft.callGasLimit = PROPOSE_CALL_GAS;
+      draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
     } else {
       const est = await this.bundler.estimate(draft);
       const base = {
         callGasLimit: est.callGasLimit,
         preVerificationGas: est.preVerificationGas,
         verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
-          : mode === "propose" ? (est.verificationGasLimit > VERIFICATION_GAS_PROPOSE ? est.verificationGasLimit : VERIFICATION_GAS_PROPOSE)
           : draft.verificationGasLimit,
       };
       const margined = {
         callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
         preVerificationGas: (est.preVerificationGas * 11n) / 10n,
-        verificationGasLimit: deploy || mode === "propose" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
+        verificationGasLimit: deploy ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
       };
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
@@ -703,7 +708,7 @@ export class WalletCore {
       draft.verificationGasLimit = chosen.verificationGasLimit;
     }
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
-    if (mode === "cancel") {
+    if (mode === "cancel" || mode === "propose") {
       const g = bundlerTxGasBound(draft, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
       if (g > MAX_GAS_PER_OP) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit");
     }
