@@ -1,7 +1,7 @@
 import {
   concat, encodeAbiParameters, encodeFunctionData, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
-import { ENTRYPOINT_V07, MAX_GAS_PER_OP, PQ_ACCOUNT_FACTORY } from "./constants.ts";
+import { BUNDLER_EXECUTOR_GAS_MULTIPLIER, ENTRYPOINT_V07, MAX_GAS_PER_OP, PQ_ACCOUNT_FACTORY } from "./constants.ts";
 import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
 import { WALLET_SIG_LEN } from "./lms.ts";
 
@@ -111,28 +111,80 @@ const HANDLE_OPS_ABI = [{
   type: "function", name: "handleOps", stateMutability: "nonpayable", inputs: [{ ...PACKED_TUPLE, name: "ops", type: "tuple[]" }, { name: "beneficiary", type: "address" }], outputs: [],
 }] as const satisfies Abi;
 
+/** The bundler limits the core mirrors (Alto max-gas-per-user-op and executor-gas-multiplier). */
+export interface BundlerGasLimits { maxGasPerOp: bigint; executorGasMultiplier: bigint }
+export const DEFAULT_BUNDLER_GAS_LIMITS: BundlerGasLimits = { maxGasPerOp: MAX_GAS_PER_OP, executorGasMultiplier: BUNDLER_EXECUTOR_GAS_MULTIPLIER };
+
+export interface BundleGasFigures {
+  /** Never below Alto's bundle gas limit for this op (what Alto checks against max-gas-per-user-op). */
+  altoUpper: bigint;
+  /** Never above Alto's bundle gas limit for this op (the gas the bundle transaction actually gets). */
+  altoLower: bigint;
+  /** Never below the EIP-7623 calldata floor of the bundle transaction (Prague: gasLimit must reach it). */
+  floor7623: bigint;
+}
+
+/** handleOps([op], beneficiary) calldata, as the bundler sends it to the EntryPoint. */
+export const handleOpsCalldata = (op: UserOperationV07, beneficiary: Address): Hex =>
+  encodeFunctionData({ abi: HANDLE_OPS_ABI, functionName: "handleOps", args: [[packUserOp(op)], beneficiary] });
+
+const U256_MAX = (1n << 256n) - 1n;
+const handleOpsData = (op: UserOperationV07, fill: 0 | 255): Hex => {
+  const sigLen = (op.signature.length - 2) / 2;
+  const signature = toHex(new Uint8Array(sigLen).fill(fill));
+  const beneficiary = fill ? "0xffffffffffffffffffffffffffffffffffffffff" : "0x0000000000000000000000000000000000000000";
+  return handleOpsCalldata({ ...op, nonce: fill ? U256_MAX : 0n, signature }, beneficiary);
+};
+
 /**
- * Upper bound on the bundle transaction gas the Alto bundler checks a single UserOp against (its AA95 gas floor,
- * scaled by the executor multiplier, default 105%). Alto rejects the UserOp when this exceeds max-gas-per-user-op.
- * The handleOps calldata cost depends on the bundler's beneficiary address, so every calldata byte is counted at
- * 16 gas; the bound is therefore never below Alto's own figure (by at most 12 gas per beneficiary byte).
+ * Bounds on the bundle transaction Alto 0.0.21 builds for this single op (calculateAA95GasFloor x executor multiplier:
+ * zero calldata bytes at 4 gas, others at 16) and on its EIP-7623 floor (21000 + 10 x (zero bytes + 4 x others)).
+ * Bytes the core does not know when it prepares the op (the signature, the nonce, which follows the leaf reserved
+ * later, and the bundler's beneficiary) count at 16 gas for altoUpper, 4 gas for altoLower and as non-zero for the floor.
  */
-export function bundlerTxGasBound(op: UserOperationV07, executorGasMultiplier: bigint): bigint {
-  const data = encodeFunctionData({ abi: HANDLE_OPS_ABI, functionName: "handleOps", args: [[packUserOp(op)], "0xffffffffffffffffffffffffffffffffffffffff"] });
-  const calldataCost = BigInt(((data.length - 2) / 2) * 16);
-  const floor = ((op.callGasLimit + 10_000n) * 64n) / 63n + op.verificationGasLimit + 30_000n + calldataCost;
-  const alto = (floor * executorGasMultiplier) / 100n;
-  // D-04: on a chain with EIP-7623 (Prague) a transaction needs gasLimit >= 21000 + 10 x tokens, with tokens =
-  // zero bytes + 4 x non-zero bytes of its calldata. Alto sets the bundle gas limit from its AA95 floor, so when the
-  // 7623 floor is higher the bundle transaction fails ("GasFloorMoreThanGasLimit") after the op was signed. Count the
-  // floor, over calldata encoded with the all-0xff beneficiary (every beneficiary byte non-zero, so never fewer
-  // tokens than the real one), and never report less than it.
-  let tokens = 0;
-  for (let i = 2; i < data.length; i += 2) tokens += data[i] === "0" && data[i + 1] === "0" ? 1 : 4;
-  const eip7623 = 21_000n + 10n * BigInt(tokens);
-  // Above Alto's own limit the bundle cannot carry the floor: report more than MAX_GAS_PER_OP so the op is refused.
-  if (eip7623 > alto) return eip7623 > MAX_GAS_PER_OP ? eip7623 : MAX_GAS_PER_OP + 1n;
-  return alto;
+export function bundleGasFigures(op: UserOperationV07, executorGasMultiplier: bigint): BundleGasFigures {
+  const a = handleOpsData(op, 0), b = handleOpsData(op, 255);
+  let zero = 0, nonZero = 0, unknown = 0;
+  for (let i = 2; i < a.length; i += 2) {
+    if (a[i] !== b[i] || a[i + 1] !== b[i + 1]) unknown++;
+    else if (a[i] === "0" && a[i + 1] === "0") zero++;
+    else nonZero++;
+  }
+  const exec = ((op.callGasLimit + 10_000n) * 64n) / 63n + op.verificationGasLimit + 30_000n;
+  const known = BigInt(zero * 4 + nonZero * 16);
+  return {
+    altoUpper: ((exec + known + BigInt(unknown * 16)) * executorGasMultiplier) / 100n,
+    altoLower: ((exec + known + BigInt(unknown * 4)) * executorGasMultiplier) / 100n,
+    floor7623: 21_000n + 10n * BigInt(zero + 4 * (nonZero + unknown)),
+  };
+}
+
+/**
+ * R4-04 / R4-05: on a chain with EIP-7623 the bundle transaction fails (GasFloorMoreThanGasLimit) when Alto's gas limit
+ * is below the calldata floor, after the op was signed. Raise verificationGasLimit (unused verification gas is not
+ * charged a penalty in EntryPoint v0.7) until even the lowest possible Alto limit covers the floor. Changes nothing
+ * when it already does.
+ */
+export function fitEip7623Floor<T extends UserOperationV07>(op: T, executorGasMultiplier: bigint): T {
+  let out = op;
+  for (let i = 0; i < 8; i++) {
+    const f = bundleGasFigures(out, executorGasMultiplier);
+    if (f.floor7623 <= f.altoLower) return out;
+    const need = (f.floor7623 * 100n + executorGasMultiplier - 1n) / executorGasMultiplier - (f.altoLower * 100n) / executorGasMultiplier;
+    out = { ...out, verificationGasLimit: out.verificationGasLimit + need + 64n };
+  }
+  throw new Error("could not fit the EIP-7623 calldata floor");
+}
+
+/**
+ * Gas the bundler checks a single UserOp against max-gas-per-user-op (altoUpper, never below Alto's own figure).
+ * When the EIP-7623 floor is above the lowest possible Alto bundle gas limit, the op cannot land on a Prague chain
+ * as it is: report more than maxGasPerOp so it is refused (prepare raises verificationGasLimit first, see fitEip7623Floor).
+ */
+export function bundlerTxGasBound(op: UserOperationV07, executorGasMultiplier: bigint = BUNDLER_EXECUTOR_GAS_MULTIPLIER, maxGasPerOp: bigint = MAX_GAS_PER_OP): bigint {
+  const f = bundleGasFigures(op, executorGasMultiplier);
+  if (f.floor7623 > f.altoLower) return f.floor7623 > maxGasPerOp ? f.floor7623 : maxGasPerOp + 1n;
+  return f.altoUpper;
 }
 
 /** PQAccountV2 binds the leaf to the 2D nonce: key = keyEpoch << 32 | q, sequence 0. */

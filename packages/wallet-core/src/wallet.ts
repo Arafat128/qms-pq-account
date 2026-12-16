@@ -6,8 +6,8 @@ import { utf8 } from "./bytes.ts";
 import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
-  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, PENDING_CHARGE_TTL_MS, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
+  ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, PENDING_CHARGE_TTL_MS, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
@@ -17,7 +17,7 @@ import { withLock } from "./lock.ts";
 import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
 import { checkPassphrase } from "./passphrase.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
-import { ACCOUNT_ABI, FACTORY_ABI, bundlerTxGasBound, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type UserOperationV07 } from "./userop.ts";
+import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
 import { decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
 
 export interface WalletCoreOptions {
@@ -42,6 +42,8 @@ export interface WalletCoreOptions {
   resyncJitterSpan?: number;
   /** Called with 0..1 while Argon2id runs (create, unlock, backup export and import). */
   onKdfProgress?: KdfProgress;
+  /** The bundler's max-gas-per-user-op and executor-gas-multiplier (percent). Default: MAX_GAS_PER_OP and BUNDLER_EXECUTOR_GAS_MULTIPLIER, Alto's committed config. */
+  bundlerGasLimits?: Partial<BundlerGasLimits>;
 }
 
 /** Read-only chain view of one account: never generates keys, never writes, never signs. */
@@ -231,6 +233,7 @@ export class WalletCore {
   private readonly restoreSkipSpan: number;
   private readonly resyncJitterSpan: number;
   private readonly onKdfProgress?: KdfProgress;
+  private readonly gasLimits: BundlerGasLimits;
   readonly chainId = QMS_TESTNET_CHAIN_ID;
   private s: Session | null = null;
   private chainChecked = false;
@@ -247,6 +250,11 @@ export class WalletCore {
     validateKdf(this.kdf);
     this.margin = Math.max(MIN_SAFETY_MARGIN, Math.floor(opts.safetyMargin ?? DEFAULT_SAFETY_MARGIN));
     this.maxGasCostWei = opts.maxGasCostWei ?? DEFAULT_MAX_GAS_COST_WEI;
+    const gl = { ...DEFAULT_BUNDLER_GAS_LIMITS, ...opts.bundlerGasLimits };
+    if (typeof gl.maxGasPerOp !== "bigint" || gl.maxGasPerOp <= 0n || typeof gl.executorGasMultiplier !== "bigint" || gl.executorGasMultiplier < 100n) {
+      throw new WalletError("INVALID_INPUT", "bundlerGasLimits: maxGasPerOp must be a positive bigint and executorGasMultiplier a bigint percent >= 100");
+    }
+    this.gasLimits = gl;
     this.receiptTimeoutMs = opts.receiptTimeoutMs ?? 180_000;
     this.receiptPollMs = opts.receiptPollMs ?? 3_000;
     const span = (v: number | undefined, d: number) => Math.max(0, Math.min(512, Math.floor(v ?? d)));
@@ -673,12 +681,13 @@ export class WalletCore {
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
       // A-01: shrink the verificationGasLimit margin first and keep the callGasLimit and preVerificationGas margins,
       // which the bundler's estimate does not pad; only if the full margins there still do not fit are they shrunk too.
-      const fits = (g: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }) =>
-        bundlerTxGasBound({ ...draft, ...g }, BUNDLER_EXECUTOR_GAS_MULTIPLIER) <= MAX_GAS_PER_OP;
+      // R4-04 / R4-05: every candidate is first fitted to the EIP-7623 floor (verificationGasLimit raised when Alto's
+      // lowest bundle gas limit would not cover it), then held to the bundler's per-UserOp limit.
+      const fits = (g: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }) => this.bundleGas({ ...draft, ...g }) <= this.gasLimits.maxGasPerOp;
       let chosen = margined;
       if (!fits(margined)) {
-        const rawGas = bundlerTxGasBound({ ...draft, ...base }, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
-        if (rawGas > MAX_GAS_PER_OP) fail("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit; nothing was signed");
+        const rawGas = this.bundleGas({ ...draft, ...base });
+        if (rawGas > this.gasLimits.maxGasPerOp) fail("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + this.gasLimits.maxGasPerOp + " per-UserOp limit; nothing was signed");
         const search = (at: (t: bigint) => typeof margined) => {
           let lo = 0n, hi = 1000n;
           while (lo < hi) {
@@ -702,11 +711,10 @@ export class WalletCore {
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
     }
+    draft.verificationGasLimit = fitEip7623Floor(draft, this.gasLimits.executorGasMultiplier).verificationGasLimit;
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
-    if (mode === "cancel") {
-      const g = bundlerTxGasBound(draft, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
-      if (g > MAX_GAS_PER_OP) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit");
-    }
+    const g = this.bundleGas(draft);
+    if (g > this.gasLimits.maxGasPerOp) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + this.gasLimits.maxGasPerOp + " per-UserOp limit; nothing was signed");
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
     if (mode === "cancel" && totalGas > capWei / draft.maxFeePerGas) {
@@ -717,6 +725,11 @@ export class WalletCore {
     draft.nonce = nonceForLeaf(epoch, leaf);
     draft.signature = dummySignature(leaf);
     return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf, cancelOnly, spend };
+  }
+
+  /** Bundle gas Alto checks for this op once its verificationGasLimit is fitted to the EIP-7623 floor (altoUpper). */
+  private bundleGas(op: UserOperationV07): bigint {
+    return bundleGasFigures(fitEip7623Floor(op, this.gasLimits.executorGasMultiplier), this.gasLimits.executorGasMultiplier).altoUpper;
   }
 
   /**

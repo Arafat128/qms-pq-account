@@ -371,11 +371,14 @@ describe("D-04: large calldata and the EIP-7623 floor", () => {
     expect(bundlerTxGasBound(op(40_000), BUNDLER_EXECUTOR_GAS_MULTIPLIER) < MAX_GAS_PER_OP).toBe(true);
   });
 
-  it("refuses a large-calldata send with GAS_LIMIT before signing", async () => {
+  it("R4-05: sends an 80 KB non-zero payload with verificationGasLimit raised to cover the floor, and refuses one whose floor exceeds 7M with GAS_LIMIT before signing", async () => {
     const { net, w, a } = await setup();
     net.estimate = (async (o: UserOperationV07) => ({ callGasLimit: 50_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n + BigInt((o.callData.length - 2) / 2) * 16n })) as typeof net.estimate;
+    const ok = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex });
+    expect(ok.status).toBe("included");
+    expect(net.sent.at(-1)!.verificationGasLimit > 320_000n).toBe(true);
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex }))).toBe("GAS_LIMIT");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(200_000)) as Hex }))).toBe("GAS_LIMIT");
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(4_000)) as Hex })).status).toBe("included");
