@@ -3,13 +3,17 @@ import { fetchChainId } from "../core/chain";
 import { CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  parseRequest, type ActivityItem, type LeafView, type Request, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
+  parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { ChromeStorageAdapter } from "./storageAdapter";
-import { createWatchChain } from "../core/watchChain";
-import { alertKey, evaluateAccount, isHalfPending, evaluateLocked, formatDuration, timeLeft, type AccountWatch, type LocalAccount, type SecurityAlert, type WatchState } from "./watch";
+import { createWatchChain, withLeaves } from "../core/watchChain";
+import { readSignedLeaves } from "./signedLeaves";
+import {
+  acknowledgeBurn, alertKey, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
+  type AccountWatch, type ForeignSeen, type LocalAccount, type SecurityAlert, type SignedLeaves, type WatchAccountState, type WatchChainState, type WatchState,
+} from "./watch";
 
 class UserError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
@@ -163,6 +167,20 @@ async function afterVaultReady(patch: Partial<Meta>) {
   touch();
 }
 
+/**
+ * B-08: a used propose leaf 1015 (the last of 1008-1015) makes the current core fast-forward past the propose leaves,
+ * so this key can no longer propose. Shown as its own state instead of a generic failure.
+ * Core API note: if wallet-core later proposes on the lowest free propose leaf or reports this state, use that instead.
+ */
+const LAST_PROPOSE_LEAF = 1015;
+async function proposeBlocked(id: string, leaf: LeafStatus, status: AccountStatus): Promise<boolean | null> {
+  if (!status.deployed || status.rotation.phase !== "not-proposed") return false;
+  if (leaf.used > LAST_PROPOSE_LEAF) return true;
+  try {
+    const [used] = await watchChain.readLeafUsage(core.getAddress(id), status.epoch, [LAST_PROPOSE_LEAF]);
+    return !!used;
+  } catch { return null; }
+}
 // ---- handlers ----------------------------------------------------------------
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
@@ -352,7 +370,7 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const [leaf, status] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id)]);
     const info = core.listAccounts().find((a) => a.id === id)!;
-    return { leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale };
+    return { leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale, proposeBlocked: await proposeBlocked(id, leaf, status) };
   },
 
   async executeRotation() {
@@ -374,17 +392,33 @@ const handlers: Handlers = {
     const message = r.phase === "finalize-failed"
       ? "The activation was included, but the new key is not active. It used one of the new key's one-time signatures (leaf " + (r.send?.leaf ?? "?") + "). Check the rotation status and try again."
       : null;
-    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending: r.send?.status === "pending", message };
+    const pending = r.send?.status === "pending";
+    // B-06: the core reports "proposed" even when the included proposal is no longer pending (cleared in the same
+    // block) or a different key is pending. Never label that as a successful proposal.
+    // Core API note: if wallet-core later returns a distinct phase (propose-cleared / foreign-pending), map it here.
+    if (r.phase === "proposed" && !pending) {
+      const pr = await core.getPendingRotation(id).catch(() => null);
+      if (!pr) return { phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: null, pending: false, message: "Could not confirm on chain that the proposal is pending. Check the rotation status." };
+      if (!pr.pending || !pr.isOurs) {
+        return {
+          phase: "propose-cleared", txHash: r.txHash ?? null, executeAfter: pr.pending ? pr.executeAfter : null, pending: false,
+          message: pr.pending
+            ? "Your proposal is not the one pending on chain: a different key was proposed. Check the rotation status."
+            : "The proposal was included, but no rotation is pending now. It was cancelled, possibly in the same block. Propose again if you still want to rotate.",
+        };
+      }
+    }
+    return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending, message };
   },
 
   async cancelRotation() {
     const id = await activeAccountId();
     const res = await exclusive(() => core.cancelRotation(id));
     touch();
-    void runWatch([id]);
     await recordActivity(id, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
-    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending", message: null };
+    return cancelOutcome(id, res);
   },
+
 
   getSecurityAlerts: () => securityAlertsView(),
 
@@ -395,7 +429,11 @@ const handlers: Handlers = {
 
   async dismissSecurityAlert({ accountId, kind }) {
     requireUnlocked();
-    const drop = (st: WatchState) => { const w = st[accountId]; if (w) st[accountId] = { ...w, alerts: w.alerts.filter((a) => a.kind !== kind) }; return st; };
+    const drop = (st: WatchState) => {
+        const w = st[accountId];
+        if (w) st[accountId] = kind === "leaf-burn" ? acknowledgeBurn(w) : { ...w, alerts: w.alerts.filter((a) => a.kind !== kind) };
+        return st;
+      };
     await exclusive(async () => {
       await core.putAppData("watch", JSON.stringify(drop(await readSealed<WatchState>("watch", {}))));
       const snap = await readSnapshot();
@@ -411,9 +449,8 @@ const handlers: Handlers = {
     if (!core.listAccounts().some((a) => a.id === accountId)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
     const res = await exclusive(() => core.cancelRotation(accountId));
     touch();
-    void runWatch([accountId]);
     await recordActivity(accountId, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
-    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending", message: null };
+    return cancelOutcome(accountId, res);
   },
 
   async getSettings() {
@@ -451,7 +488,13 @@ const handlers: Handlers = {
 const WATCH_ALARM = "qms-security-watch";
 const WATCH_PERIOD_MIN = 5;
 const SNAPSHOT_KEY = "watchSnapshot";
-interface WatchSnapshot { state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number }
+interface WatchSnapshot {
+  state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number;
+  /** B-05: the foreign proposal seen at the last successful check per account (null: none pending then). */
+  foreignSeen?: Record<string, ForeignSeen | null>;
+}
+/** foreignSeen of the run in progress, saved with the snapshot. */
+let foreignSeenRun: Record<string, ForeignSeen | null> = {};
 const session = () => chrome.storage.session;
 const watchChainReader = watchChain;
 
@@ -462,7 +505,11 @@ async function localAccounts(): Promise<LocalAccount[]> {
     // The core decides whether the on-chain pending key is this wallet's planned key (isOurs). Read-only: never creates keys.
     const pr = status.deployed ? await core.getPendingRotation(a.id).catch(() => null) : null;
     const pendingKey: LocalAccount["pendingKey"] = pr?.isOurs && pr.I && pr.root ? { I: pr.I.toLowerCase(), root: pr.root.toLowerCase() } : null;
-    out.push({ id: a.id, label: a.label, address: a.address, epoch: leaf.epoch, localNext: leaf.used, pendingKey });
+    out.push({ id: a.id, label: a.label, address: a.address, epoch: leaf.epoch, localNext: leaf.used, pendingKey, keyHeld: status.keyHeld,
+      // B-04: keyHeld only means something once the account is deployed. If the chain's active key has a leaf record
+      // on this device, this wallet created that key, so treat it as held (covers chains/fakes that report a zero lmsI).
+      keyHeldKnown: status.deployed && (status.keyHeld || !(await readSignedLeaves((await watchChainReader.readAccount(a.address).catch(() => null))?.root)).known),
+    });
   }
   return out;
 }
@@ -471,9 +518,9 @@ async function readSnapshot(): Promise<WatchSnapshot | null> {
   return ((await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined) ?? null;
 }
 
-async function saveWatch(state: WatchState, accounts: LocalAccount[], notified: string[]) {
+async function saveWatch(state: WatchState, accounts: LocalAccount[], notified: string[], checkedAt: number) {
   await core.putAppData("watch", JSON.stringify(state));
-  const snap: WatchSnapshot = { state, accounts: accounts.map(({ id, label, address, pendingKey }) => ({ id, label, address, pendingKey })), notified, checkedAt: Date.now() };
+  const snap: WatchSnapshot = { state, accounts: accounts.map(({ id, label, address, pendingKey }) => ({ id, label, address, pendingKey })), notified, checkedAt, foreignSeen: foreignSeenRun };
   await session().set({ [SNAPSHOT_KEY]: snap });
 }
 
@@ -485,12 +532,14 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
     if (keep.includes(k)) continue;
     keep.push(k);
     const left = timeLeft(a.executeAfter, a.chainTime, Date.now(), Date.now());
-    const title = a.kind === "foreign-rotation" ? "Key change you didn't start" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : "Your account's signing key changed";
+    const title = a.kind === "foreign-rotation" ? "Key change you didn't start" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : a.kind === "watch-degraded" ? "Security check can't reach the network" : "Your account's signing key changed";
     const message = a.kind === "foreign-rotation"
       ? a.label + ": someone proposed a new signing key. " + (isHalfPending(a) ? "It is recorded but its delay has not started; cancel it and propose your own key." : "Cancel it before it activates" + (left !== null ? " (in " + formatDuration(left) + ")" : "") + ".")
       : a.kind === "leaf-burn"
         ? a.label + ": the chain shows " + a.extraUses + " more key use(s) than this device signed. Cancel any pending rotation and rotate to a fresh key from a clean device."
-        : a.label + ": a key this wallet does not hold is now active. Move funds from a clean device if you can.";
+        : a.kind === "watch-degraded"
+          ? a.label + ": the security watch failed " + a.extraUses + " checks in a row, so new key changes or key use elsewhere may not be detected. Check your connection and the RPC setting."
+          : a.label + ": a key this wallet does not hold is now active. Move funds from a clean device if you can.";
     try {
       await chrome.notifications.create("qms-watch:" + a.accountId + ":" + a.kind, {
         type: "basic", iconUrl: chrome.runtime.getURL("icons/icon-128.png"), title, message, priority: 2, requireInteraction: true,
@@ -501,40 +550,129 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
   return keep;
 }
 
+interface CheckTarget { id: string; label: string; address: string; epoch: number; pendingKey: LocalAccount["pendingKey"]; local?: LocalAccount }
+
+/**
+ * One account check. B-03: the account state (with the pending rotation) is read first and on its own, so the
+ * foreign-rotation alert is evaluated even when the 1,024-leaf scan fails. Returns whether every read succeeded.
+ */
+async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, locked: boolean, now: number): Promise<{ watch: AccountWatch; ok: boolean; seen: ForeignSeen | null | undefined }> {
+  let acct: WatchAccountState | null;
+  try {
+    acct = await watchChainReader.readAccount(t.address);
+  } catch (e) {
+    console.warn("watch read failed", String((e as Error)?.message ?? e));
+    return { watch: noteFailure(prev, t, now), ok: false, seen: undefined };
+  }
+  if (!acct) return { watch: evaluateAccount({ local: t.local ?? { ...t, localNext: 0 }, chain: null, prev, now }), ok: true, seen: null };
+  let used: number[] | undefined;
+  let scanFailed = false;
+  try {
+    used = acct.leavesUsed > 0 ? await watchChainReader.readLeaves(t.address, acct.epoch) : [];
+  } catch (e) {
+    scanFailed = true;
+    console.warn("watch leaf scan failed", String((e as Error)?.message ?? e));
+  }
+  const chain: WatchChainState = withLeaves(acct, used);
+  const signed: SignedLeaves | null = scanFailed ? null : await readSignedLeaves(acct.root);
+  const local: LocalAccount = t.local ?? { ...t, address: t.address, localNext: prev?.baseline?.localNext ?? 0 };
+  let watch = locked
+    ? evaluateLocked(prev, chain, t, now, signed, scanFailed)
+    : evaluateAccount({ local, chain, prev, now, signed, scanFailed });
+  if (scanFailed) watch = noteFailure(watch, t, now);
+  const foreign = isForeignPending(acct.pending, t);
+  const seen: ForeignSeen | null | undefined = acct.pending && foreign ? { root: acct.pending.root, executeAfter: acct.pending.executeAfter, since: now } : null;
+  return { watch, ok: !scanFailed, seen };
+}
+
 let watchRun: Promise<void> | null = null;
-/** rebaseIds: accounts this device just signed with; their own progress is folded into the baseline. */
-function runWatch(rebaseIds: string[] = []): Promise<void> {
+/**
+ * Runs the security watch. The argument is kept for call-site compatibility; nothing is re-baselined after this
+ * device signs, because only leaves in this wallet's signed set are ever explained (B-01).
+ */
+function runWatch(_signedIds: string[] = []): Promise<void> {
   const run = async () => {
     await ready;
+    const now = Date.now();
+    let allOk = true;
+    const seenBefore = (await readSnapshot())?.foreignSeen ?? {};
+    foreignSeenRun = { ...seenBefore };
+    const renotify: string[] = [];
+    const track = (id: string, seen: ForeignSeen | null | undefined) => {
+      if (seen === undefined) return;
+      const before = seenBefore[id];
+      // B-05: a foreign proposal that follows a check with none pending is a new event, even with the same executeAfter.
+      if (seen && (!before || before.root.toLowerCase() !== seen.root.toLowerCase())) renotify.push(id);
+      foreignSeenRun[id] = seen;
+    };
     if (!core.isLocked()) {
       const accounts = await localAccounts();
       const state = await readSealed<WatchState>("watch", {});
       const snap = await readSnapshot();
-      // Carry over alerts raised while locked.
-      if (snap) for (const [id, w] of Object.entries(snap.state)) if (state[id] && w.alerts.length) state[id] = { ...state[id]!, alerts: w.alerts };
+      // Carry over alerts raised while locked (a dismissal is written to both stores, so nothing dismissed returns).
+      if (snap) for (const [id, w] of Object.entries(snap.state)) {
+        if (!state[id]) { state[id] = w; continue; }
+        if (w.alerts.length) {
+          const have = new Set(state[id]!.alerts.map((a) => a.kind));
+          state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: w.burnAck ?? state[id]!.burnAck ?? null };
+        }
+      }
       for (const local of accounts) {
-        const chainState = await watchChainReader.read(local.address, local.epoch).catch((e) => { console.warn("watch read failed", String(e?.message ?? e)); return undefined; });
-        if (chainState === undefined) continue;
-        state[local.id] = evaluateAccount({ local, chain: chainState, prev: state[local.id], now: Date.now(), rebase: rebaseIds.includes(local.id) });
+        const r = await checkAccount({ ...local }, state[local.id], false, now);
+        state[local.id] = r.watch;
+        if (!r.ok) allOk = false;
+        track(local.id, r.seen);
       }
       const alerts = Object.values(state).flatMap((w) => w.alerts);
-      const notified = await notifyNew(alerts, snap?.notified ?? []);
-      await exclusive(() => saveWatch(state, accounts, notified));
+      const prevNotified = (snap?.notified ?? []).filter((k) => !renotify.some((id) => k.startsWith(id + ":foreign-rotation:")));
+      const notified = await notifyNew(alerts, prevNotified);
+      const checkedAt = allOk ? Date.now() : snap?.checkedAt ?? 0;
+      await exclusive(() => saveWatch(state, accounts, notified, checkedAt));
       return;
     }
     const snap = await readSnapshot();
     if (!snap) return;
     for (const a of snap.accounts) {
-      const chainState = await watchChainReader.read(a.address, snap.state[a.id]?.baseline?.epoch ?? 0).catch(() => undefined);
-      if (chainState === undefined) continue;
-      snap.state[a.id] = evaluateLocked(snap.state[a.id], chainState, a, Date.now());
+      const r = await checkAccount({ ...a, epoch: snap.state[a.id]?.baseline?.epoch ?? 0 }, snap.state[a.id], true, now);
+      snap.state[a.id] = r.watch;
+      if (!r.ok) allOk = false;
+      track(a.id, r.seen);
     }
-    snap.notified = await notifyNew(Object.values(snap.state).flatMap((w) => w.alerts), snap.notified);
-    snap.checkedAt = Date.now();
+    const prevNotified = snap.notified.filter((k) => !renotify.some((id) => k.startsWith(id + ":foreign-rotation:")));
+    snap.notified = await notifyNew(Object.values(snap.state).flatMap((w) => w.alerts), prevNotified);
+    if (allOk) snap.checkedAt = Date.now();
+    snap.foreignSeen = foreignSeenRun;
     await session().set({ [SNAPSHOT_KEY]: snap });
   };
   watchRun = (watchRun ?? Promise.resolve()).then(run, run).catch((e) => { console.warn("watch run failed", String(e?.message ?? e)); });
   return watchRun;
+}
+/** Drops this account's foreign-rotation notification memory so the next sighting notifies again (B-05). */
+async function forgetForeignNotification(id: string) {
+  const snap = await readSnapshot();
+  if (!snap) return;
+  snap.notified = snap.notified.filter((k) => !k.startsWith(id + ":foreign-rotation:"));
+  if (snap.foreignSeen) snap.foreignSeen[id] = null;
+  await session().set({ [SNAPSHOT_KEY]: snap });
+  await clearWatchNotification(id, "foreign-rotation");
+}
+/** B-05: after a cancel, re-read the chain; a re-proposal (possibly in the same block) must not be reported as "cancelled". */
+async function cancelOutcome(id: string, res: { status: string; txHash?: string | null }): Promise<RotationStepView> {
+  await forgetForeignNotification(id);
+  void runWatch([id]);
+  const base = { txHash: res.txHash ?? null, executeAfter: null, pending: res.status === "pending" };
+  if (res.status === "pending") return { phase: "cancelled", ...base, message: null };
+  const pr = await core.getPendingRotation(id).catch(() => null);
+  if (!pr) return { phase: "cancelled", ...base, message: "Could not re-check the chain after the cancel. Check the rotation status before relying on it." };
+  if (pr.pending) {
+    return {
+      phase: "cancelled-but-repending", ...base, executeAfter: pr.executeAfter,
+      message: pr.isOurs
+        ? "The cancel landed, but a rotation is pending again on chain."
+        : "The cancel landed, but a new key change that this wallet did not propose is pending again. Cancel it now.",
+    };
+  }
+  return { phase: "cancelled", ...base, message: null };
 }
 
 async function securityAlertsView() {

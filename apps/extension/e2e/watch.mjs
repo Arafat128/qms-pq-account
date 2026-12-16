@@ -22,7 +22,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok }); con
 // ---- fake chain ----
 const sel = Object.fromEntries(["keyEpoch()", "lmsRoot()", "lmsI()", "leavesUsed()", "pendingKeyRotation()", "gasCostCapGwei()", "remainingToday()", "spentToday()", "dailyLimit()", "isAllowlisted(address)", "getNonce(address,uint192)"].map((s) => [s, toFunctionSelector(s)]));
 const word = (v) => BigInt(v).toString(16).padStart(64, "0");
-const fake = { on: false, deployed: false, epoch: 0, leavesUsed: 0, usedLeaves: new Set(), pending: null, time: Math.floor(Date.now() / 1000) };
+const fake = { root: "0".repeat(64), on: false, deployed: false, epoch: 0, leavesUsed: 0, usedLeaves: new Set(), pending: null, time: Math.floor(Date.now() / 1000) };
 const calls = [];
 function ethCall(to, data) {
   calls.push(data.slice(0, 10) + " " + to.slice(0, 10));
@@ -35,7 +35,7 @@ function ethCall(to, data) {
   }
   switch (s) {
     case sel["keyEpoch()"]: return "0x" + word(fake.epoch);
-    case sel["lmsRoot()"]: return "0x" + "0".repeat(64);
+    case sel["lmsRoot()"]: return "0x" + fake.root;
     case sel["lmsI()"]: return "0x" + "0".repeat(64);
     case sel["leavesUsed()"]: return "0x" + word(fake.leavesUsed);
     case sel["pendingKeyRotation()"]: return fake.pending ? "0x" + fake.pending.I.padEnd(64, "0") + fake.pending.root.padStart(64, "0") + word(fake.pending.executeAfter) : "0x" + "0".repeat(192);
@@ -122,6 +122,10 @@ try {
   check("periodic watch alarm scheduled every 5 min", alarm?.periodInMinutes === 5, JSON.stringify(alarm ?? null));
 
   fake.on = true;
+  // The fake account reports the wallet's own key root (read from the core's leaf-record key names), as the real contract does.
+  const keys = await pop.evaluate(async () => Object.keys(await chrome.storage.local.get(null)));
+  fake.root = (keys.map((k) => /^core:qms-pq\/leaf\/([0-9a-f]{64})\//.exec(k)?.[1]).find(Boolean)) ?? fake.root;
+  check("fake chain knows the wallet key root", fake.root !== "0".repeat(64));
   // Undeployed: nothing to alert.
   let w = (await send(pop, { type: "checkSecurity" })).data;
   check("undeployed account raises no alert", w.alerts.length === 0);

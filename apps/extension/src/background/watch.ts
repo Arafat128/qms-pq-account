@@ -1,6 +1,11 @@
 // R-01 early warning: detects a pending key rotation this wallet did not propose, and on-chain key usage beyond what
 // this device signed (a thief burning leaves so the owner cannot cancel). Pure logic plus a small store; chain reads are
 // injected through WatchChain so the ABI-dependent code stays isolated in core/watchChain.ts.
+//
+// Leaf-burn accounting is by signed set (B-01/B-02): a leaf used on chain is explained only if this wallet's own leaf
+// store bound it (core leaf record "signed" map, see background/signedLeaves.ts). The local counter is never trusted,
+// because the core moves it past leaves someone else used (resync, ROLLBACK fast-forward). There is no rebase: this
+// device's own signatures are in the signed set before they can land, so they never look like burns.
 
 /** executeAfter 0: recorded during validation but the delay has not started (v2_2 half-pending). */
 export interface WatchPending { I: string; root: string; executeAfter: number }
@@ -15,27 +20,54 @@ export interface WatchChainState {
   highestUsed: number;
   pending: WatchPending | null;
   chainTime: number;
+  /** Leaf indices of the current epoch consumed on chain. Absent when the leaf scan failed or was not done. */
+  usedLeaves?: number[];
+  /** lmsRoot of the key the chain currently trusts (lower case), if read. */
+  root?: string | null;
+}
+
+export interface WatchAccountState {
+  deployed: boolean;
+  epoch: number;
+  leavesUsed: number;
+  pending: WatchPending | null;
+  chainTime: number;
+  root: string | null;
 }
 
 export interface WatchChain {
-  /** null: the account is not deployed. */
+  /** Account state and pending rotation only (cheap). null: the account is not deployed. */
+  readAccount(address: string): Promise<WatchAccountState | null>;
+  /** Full leaf scan of one epoch: used leaf indices. */
+  readLeaves(address: string, epoch: number): Promise<number[]>;
+  /** Both, for callers that need the combined view. */
   read(address: string, epochHint: number): Promise<WatchChainState | null>;
 }
+
+/**
+ * Leaves this wallet bound (signed) for the key that is active on chain, from the core's leaf records.
+ * known=false: the record could not be read reliably; nothing is explained then (fail closed).
+ */
+export interface SignedLeaves { known: boolean; leaves: number[]; epoch: number | null }
 
 export interface LocalAccount {
   id: string;
   label: string;
   address: string;
   epoch: number;
-  /** Local next leaf of the active key (leaves this device signed, burned or skipped). */
+  /** Local next leaf of the active key (leaves this device signed, burned or skipped). Informational only. */
   localNext: number;
   /** The rotation key this wallet prepared, if any. */
   pendingKey: { I: string; root: string } | null;
+  /** Unlocked only: the chain's active key is one this wallet holds (core AccountStatus.keyHeld). */
+  keyHeld?: boolean;
+  /** False while the account is undeployed: the chain then reports zero root/I, so keyHeld=false means nothing (B-04). */
+  keyHeldKnown?: boolean;
 }
 
 export interface Baseline { epoch: number; chainUsed: number; highestUsed: number; localNext: number; at: number }
 
-export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed";
+export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";
 export interface SecurityAlert {
   accountId: string;
   label: string;
@@ -44,12 +76,25 @@ export interface SecurityAlert {
   /** foreign-rotation: when the pending key can activate (chain seconds) and the chain time at detection; 0 = half-pending. */
   executeAfter: number | null;
   chainTime: number | null;
-  /** leaf-burn: how many more uses the chain shows than this device accounts for. */
+  /** leaf-burn: how many more uses the chain shows than this device accounts for. watch-degraded: consecutive failed checks. */
   extraUses: number;
 }
 
-export interface AccountWatch { baseline: Baseline | null; alerts: SecurityAlert[] }
+export interface AccountWatch {
+  baseline: Baseline | null;
+  alerts: SecurityAlert[];
+  /** leaf-burn alert dismissed by the owner, with the unexplained uses at that time; it returns only if more appear. */
+  burnAck?: { epoch: number; extra: number } | null;
+  /** Consecutive watch runs whose chain reads failed for this account. */
+  failures?: number;
+}
+
+/** A foreign proposal seen at some check: used to tell a re-proposal apart from the one already notified (B-05). */
+export interface ForeignSeen { root: string; executeAfter: number; since: number }
 export type WatchState = Record<string, AccountWatch>;
+
+/** Consecutive failed checks before the owner is warned that the security watch cannot reach the chain. */
+export const DEGRADED_AFTER = 3;
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
@@ -60,15 +105,17 @@ export function isForeignPending(pending: WatchPending | null, local: Pick<Local
 }
 
 /**
- * Extra on-chain uses since the baseline that this device's own counter does not explain.
- * The local counter also advances for skips (guard window, margins, random restore skips), so local progress can only
- * hide chain progress, never fake it: any chain advance beyond the local advance came from somewhere else.
+ * Leaves used on chain that this wallet never bound. null when it cannot be decided (scan missing or signed set
+ * unreadable): callers then keep the previous alert instead of clearing it.
  */
-export function unexplainedUses(base: Baseline, chain: WatchChainState, localNext: number | null): number {
-  const byCount = chain.leavesUsed - base.chainUsed;
-  const byIndex = chain.highestUsed - base.highestUsed;
-  const localAdvance = localNext === null ? 0 : Math.max(0, localNext - base.localNext);
-  return Math.max(byCount, byIndex) - localAdvance;
+export function unexplainedLeaves(chain: WatchChainState, signed: SignedLeaves | null): number | null {
+  if (!chain.usedLeaves) return null;
+  if (!signed || !signed.known) return chain.usedLeaves.length > 0 || chain.leavesUsed > 0 ? Math.max(chain.usedLeaves.length, chain.leavesUsed) : 0;
+  const own = new Set(signed.leaves);
+  const foreign = chain.usedLeaves.filter((q) => !own.has(q)).length;
+  // Count check: leavesUsed above the used leaves this wallet signed means uses the scan did not attribute to us.
+  const ownUsed = chain.usedLeaves.length - foreign;
+  return Math.max(foreign, chain.leavesUsed - ownUsed);
 }
 
 export interface EvaluateInput {
@@ -76,52 +123,99 @@ export interface EvaluateInput {
   chain: WatchChainState | null;
   prev: AccountWatch | undefined;
   now: number;
-  /** Re-baseline after this device signed (send, rotation step, cancel): its own progress is then accounted for. */
-  rebase?: boolean;
+  /** This wallet's bound leaves for the chain's active key. */
+  signed?: SignedLeaves | null;
+  /** Leaf scan failed: keep leaf-burn state as it was. */
+  scanFailed?: boolean;
+  /** Locked: compare epochs instead of asking the core whether the chain key is held. */
+  locked?: boolean;
 }
 
-export function evaluateAccount({ local, chain, prev, now, rebase }: EvaluateInput): AccountWatch {
-  const kept = (prev?.alerts ?? []).filter((a) => a.accountId === local.id);
-  if (!chain || !chain.deployed) return { baseline: null, alerts: [] };
+export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false }: EvaluateInput): AccountWatch {
+  // A completed rotation to a key this wallet holds retires the old key: its burn alert and dismissal no longer apply.
+  const rotated = !!chain?.deployed && !!prev?.baseline && chain.epoch > prev.baseline.epoch && (locked || local.keyHeld !== false);
+  const kept = (prev?.alerts ?? []).filter((a) => a.accountId === local.id && !(rotated && a.kind === "leaf-burn"));
+  if (rotated && prev) prev = { ...prev, burnAck: null };
+  const failures = prev?.failures ?? 0;
+  if (!chain || !chain.deployed) return { baseline: null, alerts: [], failures: 0 };
   const since = (kind: AlertKind) => kept.find((a) => a.kind === kind)?.since ?? now;
   const alerts: SecurityAlert[] = [];
+  const keepKind = (kind: AlertKind) => { const a = kept.find((x) => x.kind === kind); if (a) alerts.push(a); };
 
   if (isForeignPending(chain.pending, local)) {
     alerts.push({ accountId: local.id, label: local.label, kind: "foreign-rotation", since: since("foreign-rotation"), executeAfter: chain.pending!.executeAfter, chainTime: chain.chainTime, extraUses: 0 });
   }
 
   const base = prev?.baseline ?? null;
-  // The account's key changed on chain without this wallet's epoch following: someone else activated a key.
-  if (base && chain.epoch > base.epoch && local.epoch < chain.epoch) {
+  // The chain trusts a key this wallet does not hold: someone else activated a key. Independent of any baseline (B-04).
+  const takenOver = locked
+    ? !!base && chain.epoch > Math.min(base.epoch, local.epoch)
+    : (local.keyHeld === false && local.keyHeldKnown !== false) || chain.epoch > local.epoch;
+  if (takenOver) {
     alerts.push({ accountId: local.id, label: local.label, kind: "key-changed", since: since("key-changed"), executeAfter: null, chainTime: chain.chainTime, extraUses: 0 });
-    return { baseline: base, alerts };
-  }
-  const fresh = !base || base.epoch !== chain.epoch || chain.epoch !== local.epoch;
-  let extra = 0;
-  if (!fresh && !rebase) extra = unexplainedUses(base, chain, local.localNext);
-  const hadBurn = kept.some((a) => a.kind === "leaf-burn");
-  // A burn alert stays until the key changes (rotation) or the owner dismisses it.
-  if (extra > 0 || (hadBurn && !fresh && !rebase)) {
-    const before = kept.find((a) => a.kind === "leaf-burn")?.extraUses ?? 0;
-    alerts.push({ accountId: local.id, label: local.label, kind: "leaf-burn", since: since("leaf-burn"), executeAfter: null, chainTime: chain.chainTime, extraUses: Math.max(extra, before) });
+    keepKind("watch-degraded");
+    return { baseline: base, alerts, burnAck: prev?.burnAck ?? null, failures };
   }
 
-  const burned = alerts.some((a) => a.kind === "leaf-burn");
-  const baseline: Baseline = fresh || rebase || !burned
-    ? { epoch: chain.epoch, chainUsed: chain.leavesUsed, highestUsed: chain.highestUsed, localNext: local.localNext, at: now }
-    : base!;
-  return { baseline, alerts };
+  const hadBurn = kept.some((a) => a.kind === "leaf-burn");
+  const extra = scanFailed ? null : unexplainedLeaves(chain, signed);
+  const ack = prev?.burnAck && prev.burnAck.epoch === chain.epoch ? prev.burnAck : null;
+  const newBurn = extra !== null && extra > 0 && extra > (ack?.extra ?? 0);
+  // A burn alert stays until the key changes (rotation) or the owner dismisses it.
+  if (newBurn || hadBurn) {
+    const before = kept.find((a) => a.kind === "leaf-burn")?.extraUses ?? 0;
+    alerts.push({ accountId: local.id, label: local.label, kind: "leaf-burn", since: since("leaf-burn"), executeAfter: null, chainTime: chain.chainTime, extraUses: Math.max(extra ?? 0, before) });
+  }
+  // A successful check clears the "watch degraded" warning.
+  if (scanFailed) keepKind("watch-degraded");
+
+  const baseline: Baseline = { epoch: chain.epoch, chainUsed: chain.leavesUsed, highestUsed: chain.highestUsed, localNext: local.localNext, at: now };
+  return { baseline, alerts, burnAck: ack, failures: scanFailed ? failures : 0 };
 }
 
-/** Locked wallet: the vault (and so the local counter and prepared key) is unreadable; compare the chain with the last snapshot. */
-export function evaluateLocked(prev: AccountWatch | undefined, chain: WatchChainState | null, account: { id: string; label: string; pendingKey: LocalAccount["pendingKey"] }, now: number): AccountWatch {
-  if (!prev?.baseline) return prev ?? { baseline: null, alerts: [] };
-  return evaluateAccount({ local: { ...account, address: "", epoch: prev.baseline.epoch, localNext: prev.baseline.localNext }, chain, prev, now });
+/**
+ * Locked wallet: the vault is unreadable, so the prepared key and keyHeld come from the last unlocked snapshot, and the
+ * signed set from the core's leaf records (readable while locked; they hold no secrets).
+ */
+export function evaluateLocked(prev: AccountWatch | undefined, chain: WatchChainState | null, account: { id: string; label: string; pendingKey: LocalAccount["pendingKey"] }, now: number, signed: SignedLeaves | null, scanFailed = false): AccountWatch {
+  if (!prev?.baseline && !chain) return prev ?? { baseline: null, alerts: [] };
+  const epoch = prev?.baseline?.epoch ?? chain!.epoch;
+  return evaluateAccount({ local: { ...account, address: "", epoch, localNext: prev?.baseline?.localNext ?? 0 }, chain, prev, now, signed, scanFailed, locked: true });
+}
+
+/** Records a failed check; after DEGRADED_AFTER consecutive failures the account gets a visible warning. */
+export function noteFailure(prev: AccountWatch | undefined, account: { id: string; label: string }, now: number): AccountWatch {
+  const failures = (prev?.failures ?? 0) + 1;
+  const alerts = [...(prev?.alerts ?? [])];
+  if (failures >= DEGRADED_AFTER && !alerts.some((a) => a.kind === "watch-degraded")) {
+    alerts.push({ accountId: account.id, label: account.label, kind: "watch-degraded", since: now, executeAfter: null, chainTime: null, extraUses: failures });
+  } else {
+    const i = alerts.findIndex((a) => a.kind === "watch-degraded");
+    if (i >= 0) alerts[i] = { ...alerts[i]!, extraUses: failures };
+  }
+  return { baseline: prev?.baseline ?? null, alerts, burnAck: prev?.burnAck ?? null, failures };
+}
+
+/** Owner dismissed the leaf-burn alert: remember how much was unexplained so the same burns do not re-raise it. */
+export function acknowledgeBurn(w: AccountWatch): AccountWatch {
+  const burn = w.alerts.find((a) => a.kind === "leaf-burn");
+  const epoch = w.baseline?.epoch ?? 0;
+  return { ...w, alerts: w.alerts.filter((a) => a.kind !== "leaf-burn"), burnAck: burn ? { epoch, extra: Math.max(burn.extraUses, w.burnAck?.extra ?? 0) } : w.burnAck ?? null };
 }
 
 export const isHalfPending = (a: Pick<SecurityAlert, "kind" | "executeAfter">) => a.kind === "foreign-rotation" && a.executeAfter === 0;
 
 export const alertKey = (a: SecurityAlert) => a.accountId + ":" + a.kind + ":" + (a.kind === "foreign-rotation" ? String(a.executeAfter) : "");
+
+/**
+ * B-05: a foreign proposal that appeared after the previous check saw none (for example re-proposed right after the
+ * owner's cancel, possibly in the same block with the same executeAfter) is a new event and must notify again.
+ */
+export function isNewForeignEvent(prevSeen: ForeignSeen | null | undefined, pending: WatchPending | null, foreign: boolean): boolean {
+  if (!pending || !foreign) return false;
+  if (!prevSeen) return true;
+  return !eq(prevSeen.root, pending.root);
+}
 
 export function timeLeft(executeAfter: number | null, chainTime: number | null, detectedAt: number, now: number): number | null {
   if (executeAfter === null || chainTime === null) return null;

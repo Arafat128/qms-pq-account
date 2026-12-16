@@ -52,6 +52,13 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
             </Notice>
           );
         }
+        if (a.kind === "watch-degraded") {
+          return (
+            <Notice key={key} tone="warn" title="Security check can't reach the network" icon="alert">
+              <span data-testid="alert-degraded">{a.label}: the security watch failed {a.extraUses} checks in a row. New key changes or key use elsewhere may go undetected until it can read the chain again. Check your connection and the RPC setting.</span>
+            </Notice>
+          );
+        }
         return (
           <Notice key={key} tone="danger" title={a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : "Your account's signing key changed"} icon="alert">
             <span data-testid={a.kind === "leaf-burn" ? "alert-burn" : "alert-key-changed"}>

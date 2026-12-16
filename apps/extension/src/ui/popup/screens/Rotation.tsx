@@ -16,14 +16,19 @@ const FOREIGN = new Set(["foreign-pending", "foreign-half-pending"]);
 function stepTone(s: RotationStepView): "ok" | "info" | "warn" | "danger" {
   if (s.phase === "finalize-failed") return "danger";
   if (s.phase === "half-pending") return "warn";
+  if (s.phase === "propose-cleared" || s.phase === "cancelled-but-repending") return "danger";
+  if (s.phase === "proposed" && s.executeAfter === null) return "warn";
   return s.pending ? "info" : "ok";
 }
 
 function stepTitle(s: RotationStepView): string {
   if (s.phase === "finalize-failed") return "New key not activated";
   if (s.phase === "half-pending") return "Proposal recorded, delay not started";
+  if (s.phase === "propose-cleared") return "Rotation not proposed";
+  if (s.phase === "cancelled-but-repending") return "Cancelled, but a rotation is pending again";
   if (s.pending) return s.phase === "finalized" ? "Activation submitted" : s.phase === "cancelled" ? "Cancel submitted" : "Proposal submitted";
-  return s.phase === "proposed" ? "Rotation proposed" : s.phase === "cancelled" ? "Rotation cancelled" : "New key active";
+  if (s.phase === "proposed") return s.executeAfter === null ? "Proposal not confirmed" : "Rotation proposed";
+  return s.phase === "cancelled" ? "Rotation cancelled" : "New key active";
 }
 
 export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; onDone: () => void }) {
@@ -85,6 +90,12 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           </div>
         </div>
       )}
+      {view?.proposeBlocked && phase === "not-proposed" && (
+        <Notice tone="danger" title="Key rotation blocked for this key" icon="alert">
+          <span data-testid="rotation-propose-blocked">Reserved proposal signature 1,015 of this key was already used on chain, so this key can no longer propose a new rotation.
+          It can still cancel a pending key change. If you did not use it, your key may be in use elsewhere: move your funds to a new account from a clean device.</span>
+        </Notice>
+      )}
       {view && phase === "not-proposed" && <p className="micro">{view.leaf.warn ? "Over 90% of the one-time keys are used. Rotate now." : "No rotation is needed yet. Ordinary sends stop at key 1,008; the last 16 are kept for key changes."}</p>}
       {view && !deployed && <Notice tone="info" title="Account not deployed yet">Your first send deploys the account. Key rotation is available after that.</Notice>}
       {view?.backupStale && <Notice tone="warn" title="Back up the new key first" action={<button className="link strong" onClick={() => nav({ name: "backup" })} data-testid="rotation-backup">Update backup →</button>}>A new signing key was prepared. Your backup must contain it before the rotation can go ahead.</Notice>}
@@ -116,7 +127,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           </div>
         </div>
       ) : (
-        <Button variant={view?.leaf.warn || phase === "ready" ? "primary" : "soft"} icon="refresh" disabled={!view || blocked || !deployed || !!busy} onClick={() => setConfirming(true)} data-testid="rotate">{action.label}</Button>
+        <Button variant={view?.leaf.warn || phase === "ready" ? "primary" : "soft"} icon="refresh" disabled={!view || blocked || !deployed || !!busy || !!view.proposeBlocked} onClick={() => setConfirming(true)} data-testid="rotate">{action.label}</Button>
       ))}
     </div>
   );

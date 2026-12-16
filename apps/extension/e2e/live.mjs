@@ -7,9 +7,16 @@
 //   Reuses the saved wallet, Edge profile and funding in the run folder (outside the repo). Passphrases are read from
 //   that folder's secrets.json only and never logged. Creation and funding are skipped; the run continues from the
 //   first send. --dry stops on the home screen after unlock and signs nothing.
+//   A failed resume check, an already deployed account or an already used leaf stops the run before anything is sent;
+//   --force continues past a deployed account or used leaf (never past a failed address check or a detected rollback).
+//   The run folder must be outside the repository. secrets.json is restricted to the current user. A run marker kept
+//   next to the run folder (not inside it) detects a profile restored from an older copy.
 import { chromium } from "playwright-core";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
+import { join, resolve, dirname, basename } from "node:path";
+import { execFileSync } from "node:child_process";
+import { userInfo } from "node:os";
+import { assertRunFolderOutsideRepo, resumeDecision, rollbackCheck, nextMarker } from "./liveGuards.mjs";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
@@ -18,12 +25,28 @@ const EXT = resolve(here, "../dist");
 const SHOTS = resolve(here, "../../../docs/extension/real");
 const argv = process.argv.slice(2);
 const RESUME = argv.includes("--resume");
+const FORCE = argv.includes("--force");
 const DRY = argv.includes("--dry");
 const [LIVE, RECIPIENT, AMOUNT] = argv.filter((a) => !a.startsWith("--"));
 if (!LIVE || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT ?? "") || !AMOUNT) throw new Error("usage: node e2e/live.mjs [--resume [--dry]] <live-folder> <recipient> <amount>");
 if (DRY && !RESUME) throw new Error("--dry only applies to --resume");
+const REPO = resolve(here, "../../..");
+assertRunFolderOutsideRepo(LIVE, REPO);
+const MARKER = join(dirname(resolve(LIVE)), basename(resolve(LIVE)) + ".run-marker.json");
 mkdirSync(SHOTS, { recursive: true });
-mkdirSync(LIVE, { recursive: true });
+mkdirSync(LIVE, { recursive: true, mode: 0o700 });
+
+/** C-01: owner-only access. POSIX mode 0600/0700, plus icacls on Windows (modes are not enforced there). */
+function restrictToCurrentUser(path, dir = false) {
+  try { chmodSync(path, dir ? 0o700 : 0o600); } catch { /* not supported */ }
+  if (process.platform === "win32") {
+    const user = userInfo().username;
+    execFileSync("icacls", [path, "/inheritance:r", "/grant:r", user + ":" + (dir ? "(OI)(CI)F" : "F")], { stdio: "ignore" });
+  }
+}
+restrictToCurrentUser(LIVE, true);
+const readMarker = () => { try { return JSON.parse(readFileSync(MARKER, "utf8")); } catch { return null; } };
+const updateMarker = (patch) => writeFileSync(MARKER, JSON.stringify(nextMarker(readMarker(), patch), null, 2));
 const RPC = "https://rpc.testnet.qms.finance";
 const WORDS = ["amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper", "kelp", "lumen", "maple", "nectar", "onyx", "prism", "quartz", "raven", "sierra", "tundra"];
 const randomPass = () => { const b = randomBytes(8); return [...b.subarray(0, 5)].map((x) => WORDS[x % WORDS.length]).join("-") + "-" + b.readUInt16BE(5) + "-" + randomBytes(6).toString("base64url"); };
@@ -58,6 +81,12 @@ if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 20000 });
 const id = new URL(sw.url()).host;
 const url = (p) => "chrome-extension://" + id + "/" + p;
 const summary = { address: null, txHash: null, userOpHash: null };
+async function chainView(address) {
+  const code = await rpc("eth_getCode", [address, "latest"]);
+  const used = await rpc("eth_call", [{ to: address, data: "0x3520e427" }, "latest"]);
+  const deployed = typeof code === "string" && code.length > 4;
+  return { deployed, leavesUsed: deployed && typeof used === "string" && used !== "0x" ? Number(BigInt(used)) : 0 };
+}
 let pop = null;
 async function resumeFromHome() {
   pop = await ctx.newPage(); await pop.setViewportSize({ width: 360, height: 600 }); await pop.goto(url("popup.html"));
@@ -70,13 +99,31 @@ async function resumeFromHome() {
   await pop.waitForTimeout(1500);
   const v0 = (await send(pop, { type: "getAccountView" })).data;
   summary.address = v0.address;
-  check("resume: saved wallet unlocked, same account as the first run", v0.address?.toLowerCase() === savedAddress.toLowerCase(), v0.address);
+  const sameAccount = v0.address?.toLowerCase() === savedAddress.toLowerCase();
+  check("resume: saved wallet unlocked, same account as the first run", sameAccount, v0.address);
   check("resume: account still undeployed with no key used", v0.status?.deployed === false && v0.leaf.used === 0, "deployed=" + v0.status?.deployed + " used=" + v0.leaf.used);
   const bal = BigInt(await rpc("eth_getBalance", [v0.address, "latest"]) ?? "0x0");
   check("resume: account already funded", bal > 0n, String(bal) + " wei");
   if (bal === 0n) throw new Error("resume: account is not funded");
   const alerts = (await send(pop, { type: "getSecurityAlerts" })).data;
   check("resume: no security alerts before the first send", (alerts?.alerts ?? []).length === 0 && (await tid(pop, "security-alerts").count()) === 0, JSON.stringify(alerts?.alerts));
+  const state = { deployed: v0.status?.deployed, leafUsed: v0.leaf?.used ?? 0 };
+  const chain = await chainView(v0.address);
+  // C-03: a profile restored from an older copy must not sign a leaf that an earlier run may already have signed.
+  const rb = rollbackCheck({ address: v0.address, state, chain, marker: readMarker() });
+  check("resume: profile matches the chain and the run marker (no rollback)", rb.ok, rb.reasons.join("; "));
+  if (!rb.ok) throw new Error("resume refused: " + rb.reasons.join("; "));
+  // C-02: failed checks abort; a deployed account or used leaf aborts unless --force.
+  const decision = resumeDecision({
+    checks: [
+      { name: "same account as the first run", ok: sameAccount, fatal: true },
+      { name: "account still undeployed with no key used", ok: v0.status?.deployed === false && v0.leaf.used === 0 },
+      { name: "no security alerts before the first send", ok: (alerts?.alerts ?? []).length === 0 },
+    ],
+    state, chain, force: FORCE,
+  });
+  if (!decision.proceed) throw new Error("resume refused: " + decision.reasons.join("; "));
+  if (FORCE) console.log("resume: --force given; continuing even if the account is deployed or a leaf was used");
   await shot(pop, "popup-home-resumed");
 }
 try {
@@ -96,7 +143,9 @@ try {
   await tid(ob, "backup-confirm").fill(BACKUP_PASS);
   const [dl] = await Promise.all([ob.waitForEvent("download", { timeout: 60000 }), tid(ob, "backup-download").click()]);
   await dl.saveAs(join(LIVE, "backup.json"));
-  writeFileSync(join(LIVE, "secrets.json"), JSON.stringify({ note: "Testnet live-run wallet. Keep private.", passphrase: PASS, backupPassphrase: BACKUP_PASS }));
+  writeFileSync(join(LIVE, "secrets.json"), JSON.stringify({ note: "Testnet live-run wallet. Keep private.", passphrase: PASS, backupPassphrase: BACKUP_PASS }), { mode: 0o600 });
+  restrictToCurrentUser(join(LIVE, "secrets.json"));
+  try { restrictToCurrentUser(join(LIVE, "backup.json")); } catch { /* backup stays as downloaded */ }
   await shot(ob, "onboarding-backup");
   await tid(ob, "ack-offline").check();
   await tid(ob, "ack-remember").check();
@@ -115,6 +164,7 @@ try {
   await shot(pop, "popup-receive");
   await tid(pop, "tab-home").click();
   writeFileSync(join(LIVE, "address.txt"), v0.address);
+  updateMarker({ address: v0.address, leafUsed: 0 });
   console.log("ADDRESS " + v0.address);
 
   // Funding happens outside: wait for a balance.
@@ -140,6 +190,8 @@ try {
   if (await tid(pop, "ack-new").count()) await tid(pop, "ack-new").click();
   check("review shows the deploy note", await pop.getByText(/deploy/i).first().isVisible());
   await shot(pop, "popup-review-first-send");
+  // Record the send before it is signed, so a later resume can detect a profile rolled back to before it.
+  updateMarker({ address: summary.address, sendStarted: true });
   await tid(pop, "confirm-send").click();
   await tid(pop, "sent-title").waitFor({ timeout: 180000 });
   for (let i = 0; i < 36; i++) { if ((await tid(pop, "sent-title").innerText()).includes("Confirmed")) break; await pop.waitForTimeout(5000); }
@@ -156,6 +208,7 @@ try {
   await pop.waitForTimeout(2000);
   const v1 = (await send(pop, { type: "getAccountView" })).data;
   check("home shows a deployed account with one key used", v1.status?.deployed === true && v1.leaf.used >= 1, "used=" + v1.leaf.used);
+  updateMarker({ address: summary.address, leafUsed: v1.leaf?.used ?? 0 });
   await shot(pop, "popup-home-deployed");
 
   const c1 = (await send(pop, { type: "checkSecurity" })).data;
