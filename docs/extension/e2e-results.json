@@ -1,0 +1,158 @@
+{
+  "browser": "msedge",
+  "seconds": 96,
+  "passed": 30,
+  "failed": 0,
+  "results": [
+    {
+      "name": "onboarding tab opens on install",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "weak passphrase blocks create",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "background refuses send before backup",
+      "ok": true,
+      "detail": "BACKUP_REQUIRED"
+    },
+    {
+      "name": "malformed messages rejected",
+      "ok": true,
+      "detail": "BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST,BAD_REQUEST"
+    },
+    {
+      "name": "CSP blocks string eval, inline and remote scripts",
+      "ok": true,
+      "detail": "{\"evalResult\":\"blocked\",\"fnResult\":\"reported\",\"inline\":false,\"remote\":\"blocked\"}"
+    },
+    {
+      "name": "permissions are storage + RPC/bundler hosts only",
+      "ok": true,
+      "detail": "{\"origins\":[\"http://127.0.0.1:4337/*\",\"https://rpc.testnet.qms.finance/*\"],\"permissions\":[\"storage\"]}"
+    },
+    {
+      "name": "nothing exposed to web pages (no injected provider)",
+      "ok": true,
+      "detail": "{\"runtime\":\"undefined\",\"eth\":\"undefined\",\"qms\":[]}"
+    },
+    {
+      "name": "passphrase never stored",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "vault stored encrypted only",
+      "ok": true,
+      "detail": "core:vault,ext:meta"
+    },
+    {
+      "name": "backup file is encrypted",
+      "ok": true,
+      "detail": "qms-wallet-backup-2026-12-16.json"
+    },
+    {
+      "name": "finish requires both acknowledgements",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "copy shows auto-clear notice",
+      "ok": true,
+      "detail": "clipboard read not permitted in headless"
+    },
+    {
+      "name": "bad checksum rejected in UI",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "new recipient warning shown",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "confirm disabled until address verified",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "unknown/used review id refused",
+      "ok": true,
+      "detail": "REVIEW_EXPIRED"
+    },
+    {
+      "name": "activity links to qmsscan",
+      "ok": true,
+      "detail": "https://testnet.qmsscan.io/tx/0x25ea77c97633f840dee505a81639dbba95645bd316191ce2b60360473d9dd842"
+    },
+    {
+      "name": "known recipient: no new-recipient warning",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "leaf meter counts the send",
+      "ok": true,
+      "detail": "1 / 1024 One-time signing keys Each transaction uses one LMS key that can never "
+    },
+    {
+      "name": "new account marks the backup out of date",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "switch account",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "non-local http bundler refused",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "auto-lock set to 1 minute",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "unlock with passphrase",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "auto-locks after 1 minute idle",
+      "ok": true,
+      "detail": "60s"
+    },
+    {
+      "name": "locked background refuses account access",
+      "ok": true,
+      "detail": "LOCKED"
+    },
+    {
+      "name": "wrong backup passphrase rejected",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "restore brings back the backed-up account with the same address",
+      "ok": true,
+      "detail": "Account 1"
+    },
+    {
+      "name": "restored wallet counts as backed up",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "rotation resets the key",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}
