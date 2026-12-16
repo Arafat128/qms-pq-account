@@ -6,7 +6,7 @@ import {
   createPublicClient, createWalletClient, encodeFunctionData, decodeFunctionResult, http, keccak256,
   encodeAbiParameters, toHex, type Abi, type Address, type Hex,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 import { LmsKeystore } from "../src/keystore.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -21,7 +21,10 @@ const { values } = parseArgs({
   },
 });
 
-const ANVIL_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex; // anvil's public dev key #0
+// Funded by anvil at genesis. Derived from its public test mnemonic so no key literal sits in the repo;
+// BENCH_PRIVATE_KEY overrides it for any other local chain.
+const ANVIL_MNEMONIC = "test test test test test test test test test test test junk";
+const benchAccount = process.env.BENCH_PRIVATE_KEY ? privateKeyToAccount(process.env.BENCH_PRIVATE_KEY as Hex) : mnemonicToAccount(ANVIL_MNEMONIC);
 const art = (file: string, name: string) => JSON.parse(readFileSync(join(root, "out", file, `${name}.json`), "utf8"));
 const Probe = art("GasProbe.sol", "GasProbe"), Account = art("PQAccount.sol", "PQAccount"), EP = art("EntryPoint.sol", "EntryPoint");
 const ks = LmsKeystore.open(join(root, "test", "fixtures", "lms-testkey"));
@@ -29,7 +32,7 @@ const I = toHex(ks.publicKey.I), ROOT = toHex(ks.publicKey.root);
 const N = Number(values.n), TN = Number(values["target-n"]), GRINDS = values.grinds!.split(",").map(Number);
 
 const local = createPublicClient({ transport: http(values.rpc) });
-const wallet = createWalletClient({ account: privateKeyToAccount(ANVIL_KEY), transport: http(values.rpc) });
+const wallet = createWalletClient({ account: benchAccount, transport: http(values.rpc) });
 
 async function deploy(a: { abi: Abi; bytecode: { object: Hex } }, args: unknown[] = []): Promise<Address> {
   const chain = { id: await local.getChainId(), name: "local", nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [values.rpc!] } } };
