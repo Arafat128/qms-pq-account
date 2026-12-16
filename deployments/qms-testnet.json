@@ -180,6 +180,7 @@
     }
   },
   "v2": {
+    "deprecated": "QMS-01 (emergency rotation takeover); use v2_2",
     "chainId": 19480,
     "entryPoint": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
     "factory": {
@@ -283,6 +284,7 @@
     }
   },
   "v2_1": {
+    "deprecated": "QMS-01 R-01 (leaf exhaustion takeover) and R-02; use v2_2",
     "fixes": [
       "QMS-01: rotateKeyEmergency removed; every key change waits securityDelay",
       "QMS-01: UserOps with maxFeePerGas = 0 and no paymaster are rejected"
@@ -349,6 +351,75 @@
       "gasCostCapGwei": 10000000,
       "balanceWei": "8954283195885488",
       "at": "2026-12-16T11:29:23.896Z"
+    }
+  },
+  "v2_2": {
+    "fixes": [
+      "QMS-01 R-01: propose/cancel take effect in validation; propose only on leaves 1008-1015, leaves 1016-1023 cancel-only, so a pending rotation can always be cancelled",
+      "QMS-01 R-02: maxFeePerGas = 0 rejected with or without a paymaster"
+    ],
+    "sourceCommit": "bfee752",
+    "chainId": 19480,
+    "entryPoint": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    "factory": {
+      "address": "0xc0e3F6e65979466694C74e10A09019a3279ded21",
+      "tx": "0x53c92463b81abd923b6302cde9b8063c28860ca81c091ed8a01e6f2b08ac8265",
+      "block": 140458,
+      "gasUsed": 4251421,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "accountCreationCode": {
+      "file": "deployments/v2_2-pqaccount-creation-code.json",
+      "keccak256": "0xf9f3511dba164e5359da55ee8dc544c101c19981470e4b448aa5ef597a947a38",
+      "checkedAgainstFactory": true
+    },
+    "account": {
+      "address": "0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E",
+      "factory": "0xc0e3F6e65979466694C74e10A09019a3279ded21",
+      "salt": "0",
+      "dailyLimitWei": "50000000000000000",
+      "deployTx": "0x6037f597ab680fc89ec9357524b9cf1e23baeee7cbeaca189351592d4439e92b",
+      "block": 140461,
+      "gasUsed": 3719073,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "lmsPublicKey": {
+      "I": "0xab7b74b65fc8c0e5b67cb1904996ec14",
+      "root": "0xae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365",
+      "publicKey": "0x0000000600000003ab7b74b65fc8c0e5b67cb1904996ec14ae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365"
+    },
+    "keyDir": "signer/keys/qms-testnet-v2_2 (gitignored)",
+    "funding": {
+      "tx": "0x1895573038d8f537b058d31cb11f989ea179aecfef1d33369c4b9f89e7b39a8b",
+      "amount": "0.01"
+    },
+    "userOps": [
+      {
+        "label": "transfer 0.001 QMS to the deployer",
+        "via": "bundler",
+        "leaf": 0,
+        "epoch": 0,
+        "nonce": "0x0",
+        "userOpHash": "0x715393f7008fa8b35c2c11fa01d0c5e2563b6ee67d77556f750e31cbce7ba419",
+        "tx": "0xf51bb61a0bae08a6b3d6ab5304ea4ef016aa2cd822f4bab115bf5ffc7349d509",
+        "block": 140464,
+        "receiptGasUsed": 307785,
+        "userOpActualGasUsed": 325000,
+        "actualGasCostWei": "32500002275000",
+        "success": true,
+        "verificationGasLimit": 320000,
+        "at": "2026-12-16T12:20:58.647Z"
+      }
+    ],
+    "state": {
+      "keyEpoch": 0,
+      "leavesUsed": 1,
+      "spentTodayWei": "1000000000000000",
+      "dailyLimitWei": "50000000000000000",
+      "securityDelaySeconds": 172800,
+      "gasCostCapGwei": 10000000,
+      "balanceWei": "8954283196342656",
+      "at": "2026-12-16T12:20:58.765Z"
     }
   }
 }

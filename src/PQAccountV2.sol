@@ -20,8 +20,16 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      signed by the new key itself (nonce epoch = current + 1, callData = finalizeKeyRotation(root)). That UserOp
 ///      is returned with validAfter = executeAfter, so the EntryPoint refuses it before the delay ends, and the
 ///      finalize call re-checks the time. Until then the current key keeps full control and can cancel.
-///      Leaves NORMAL_LEAVES..1023 are reserved for key management (propose, cancel), so the current key can always
-///      replace itself. There is no immediate rotation: every key change waits securityDelay and can be cancelled.
+///      There is no immediate rotation: every key change waits securityDelay and can be cancelled.
+///
+///      Key management takes effect in validation, so a leaf is spent on it only if it actually happens (QMS-01 R-01).
+///      A proposeKeyRotation UserOp is valid only on a propose leaf (NORMAL_LEAVES..CANCEL_ONLY_LEAVES_START - 1),
+///      only while nothing is pending and only for a usable key; validation records the proposal and the execution
+///      call that follows starts its delay. A cancelKeyRotation UserOp is valid on any leaf but only while a rotation
+///      is pending, and validation clears it. Leaves CANCEL_ONLY_LEAVES_START..1023 accept nothing but that cancel.
+///      Every successful cancel needs an earlier successful propose in the same epoch, so while a rotation is
+///      pending at most PROPOSE_LEAVES - 1 cancels have happened and, because CANCEL_ONLY_LEAVES >= PROPOSE_LEAVES,
+///      at least one cancel-only leaf is unused. Whoever holds the current key can always cancel a pending rotation.
 ///
 ///      Loosening changes (raise the daily limit, raise the gas cost cap, add to the allowlist, shorten the delay)
 ///      take effect securityDelay after they are proposed. Tightening changes take effect at once and drop any
@@ -30,6 +38,9 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver {
     uint256 public constant LEAVES = 1024;
     uint256 public constant NORMAL_LEAVES = 1008;
+    uint256 public constant PROPOSE_LEAVES = 8;
+    uint256 public constant CANCEL_ONLY_LEAVES_START = NORMAL_LEAVES + PROPOSE_LEAVES; // 1016
+    uint256 public constant CANCEL_ONLY_LEAVES = LEAVES - CANCEL_ONLY_LEAVES_START; // 8, must be >= PROPOSE_LEAVES
     uint32 public constant DEFAULT_SECURITY_DELAY = 48 hours;
     uint32 public constant MIN_SECURITY_DELAY = 1 hours;
     uint32 public constant MAX_SECURITY_DELAY = 30 days;
@@ -73,6 +84,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     mapping(bytes32 => bool) public retiredRoot;
 
     event AccountInitialized(IEntryPoint indexed entryPoint, bytes16 I, bytes32 root, uint128 dailyLimit);
+    event KeyRotationRecorded(uint64 indexed newEpoch, bytes16 I, bytes32 root);
     event KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, bytes32 root, uint48 executeAfter);
     event KeyRotationCancelled(uint64 indexed newEpoch, bytes16 I, bytes32 root);
     event KeyRotated(uint64 indexed epoch, bytes16 I, bytes32 root);
@@ -94,8 +106,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     error LengthMismatch();
     error ForbiddenTarget(address target);
     error InvalidKey();
-    error KeyRetired(bytes32 root);
-    error RotationAlreadyPending();
+    error RotationNotRecorded();
     error NoPendingRotation();
     error RotationNotReady(uint48 executeAfter);
     error RootMismatch();
@@ -170,20 +181,20 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
 
     // ---------------------------------------------------------------- key rotation
 
-    function proposeKeyRotation(bytes16 I, bytes32 root) external onlySelfOrEntryPoint {
-        if (_pendingKeyAfter != 0) revert RotationAlreadyPending();
-        _checkNewKey(I, root);
+    /// @notice Only as the whole callData of a UserOp signed by the current key on a propose leaf. Its validation
+    ///         records the proposal; this call starts the delay. A recorded proposal whose call never ran (for
+    ///         example out of gas) has executeAfter 0: it blocks new proposals, cannot be finalized, and can be
+    ///         cancelled like any other.
+    function proposeKeyRotation(bytes16 I, bytes32 root) external onlyEntryPoint {
+        if (_pendingRoot != root || _pendingI != I || _pendingKeyAfter != 0) revert RotationNotRecorded();
         uint48 executeAfter = uint48(block.timestamp + securityDelay());
-        _pendingI = I;
-        _pendingRoot = root;
         _pendingKeyAfter = executeAfter;
         emit KeyRotationProposed(keyEpoch + 1, I, root, executeAfter);
     }
 
-    function cancelKeyRotation() external onlySelfOrEntryPoint {
-        if (_pendingKeyAfter == 0) revert NoPendingRotation();
-        _clearPendingKey();
-    }
+    /// @notice Only as the whole callData of a UserOp signed by the current key while a rotation is pending. The
+    ///         cancellation happens in validation; this call does nothing.
+    function cancelKeyRotation() external view onlyEntryPoint {}
 
     /// @notice Activates the pending key. Reachable only as the top-level call of a UserOp signed by the pending key.
     function finalizeKeyRotation(bytes32 root) external onlyEntryPoint {
@@ -388,16 +399,40 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         return SIG_VALIDATION_FAILED;
     }
 
+    /// @dev Leaf classes: 0..NORMAL_LEAVES-1 anything but key management, then PROPOSE_LEAVES leaves that can only
+    ///      propose, then CANCEL_ONLY_LEAVES leaves that can only cancel. Cancel is also accepted on the other leaves.
+    ///      Key management is applied here, after every check has passed, so an op that would do nothing never
+    ///      validates and never spends a leaf.
     function _validateCurrentKey(PackedUserOperation calldata userOp, bytes32 userOpHash) internal returns (uint256) {
-        bytes4 selector = _selector(userOp.callData);
-        if (selector == this.finalizeKeyRotation.selector) return SIG_VALIDATION_FAILED;
-        if (uint32(bytes4(userOp.signature[0:4])) >= NORMAL_LEAVES && !_isKeyManagement(selector)) {
+        uint256 q = uint32(bytes4(userOp.signature[0:4]));
+        bytes calldata callData = userOp.callData;
+        bytes4 selector = _selector(callData);
+        bool isPropose = selector == this.proposeKeyRotation.selector;
+        bool isCancel = selector == this.cancelKeyRotation.selector;
+        if (isCancel) {
+            if (callData.length != 4 || _pendingRoot == bytes32(0)) return SIG_VALIDATION_FAILED;
+        } else if (isPropose) {
+            if (q < NORMAL_LEAVES || q >= CANCEL_ONLY_LEAVES_START) return SIG_VALIDATION_FAILED;
+            if (callData.length != 68 || _pendingRoot != bytes32(0)) return SIG_VALIDATION_FAILED;
+            // bytes16 is left-aligned in its ABI word; dirty low bytes would not decode in the execution call
+            if (uint128(uint256(bytes32(callData[4:36]))) != 0) return SIG_VALIDATION_FAILED;
+            if (!_isUsableNewKey(bytes16(callData[4:20]), bytes32(callData[36:68]))) return SIG_VALIDATION_FAILED;
+        } else if (q >= NORMAL_LEAVES || selector == this.finalizeKeyRotation.selector) {
             return SIG_VALIDATION_FAILED;
         }
         (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp);
         if (!gasOk) return SIG_VALIDATION_FAILED;
         if (!LMSVerifier.verify(lmsI, lmsRoot, userOpHash, userOp.signature)) return SIG_VALIDATION_FAILED;
         leavesUsed += 1;
+        if (isPropose) {
+            bytes16 I = bytes16(callData[4:20]);
+            bytes32 root = bytes32(callData[36:68]);
+            _pendingI = I;
+            _pendingRoot = root;
+            emit KeyRotationRecorded(keyEpoch + 1, I, root);
+        } else if (isCancel) {
+            _clearPendingKey();
+        }
         return gasAfter == 0 ? SIG_VALIDATION_SUCCESS : _packValidationData(false, 0, gasAfter);
     }
 
@@ -421,22 +456,18 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         return callData.length >= 4 ? bytes4(callData[0:4]) : bytes4(0);
     }
 
-    function _isKeyManagement(bytes4 selector) internal pure returns (bool) {
-        return selector == this.proposeKeyRotation.selector || selector == this.cancelKeyRotation.selector;
-    }
-
-    /// @dev Bounds what one UserOp can pay in gas, so a stolen key plus a hostile bundler cannot drain the account
-    ///      through fees. Without a paymaster maxFeePerGas must be non-zero, so no operation (and no leaf) is free
-    ///      to the account's key holder; any real bundler prices above zero. A cost above the stored cap but within a pending raise is valid only from that raise's
-    ///      executeAfter on (returned as validAfter, enforced by the EntryPoint).
+    /// @dev maxFeePerGas must be non-zero, with or without a paymaster, so no operation is free; any real bundler
+    ///      prices above zero. Without a paymaster the cost is also bounded, so a stolen key plus a hostile bundler
+    ///      cannot drain the account through fees. A cost above the stored cap but within a pending raise is valid
+    ///      only from that raise's executeAfter on (returned as validAfter, enforced by the EntryPoint).
     function _checkGasCost(PackedUserOperation calldata userOp) internal view returns (bool ok, uint48 validAfter) {
+        uint256 maxFee = uint128(uint256(userOp.gasFees));
+        if (maxFee == 0) return (false, 0);
         if (userOp.paymasterAndData.length != 0) return (true, 0);
         uint256 limits = uint256(userOp.accountGasLimits);
         uint256 pvg = userOp.preVerificationGas;
         if (pvg > type(uint128).max) return (false, 0);
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
-        uint256 maxFee = uint128(uint256(userOp.gasFees));
-        if (maxFee == 0) return (false, 0);
         if (gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
         uint48 pendingAfter = _pendingGasCapAfter;
         if (pendingAfter != 0 && gasLimit <= (uint256(_pendingGasCapGwei) * 1 gwei) / maxFee) return (true, pendingAfter);
@@ -470,9 +501,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         return e.allowed || (e.pendingAfter != 0 && block.timestamp >= e.pendingAfter);
     }
 
-    function _checkNewKey(bytes16 I, bytes32 root) internal view {
-        if (I == bytes16(0) || root == bytes32(0)) revert InvalidKey();
-        if (root == lmsRoot || retiredRoot[root]) revert KeyRetired(root);
+    function _isUsableNewKey(bytes16 I, bytes32 root) internal view returns (bool) {
+        return I != bytes16(0) && root != bytes32(0) && root != lmsRoot && !retiredRoot[root];
     }
 
     function _activateKey(bytes16 I, bytes32 root, uint16 used) internal {

@@ -9,13 +9,16 @@ import {PQAccountV2} from "../src/PQAccountV2.sol";
 contract PQAccountV2FuzzTest is V2TestBase {
     bytes32 internal constant HF = keccak256("pqv2 fuzz A");
     bytes32 internal constant HB = keccak256("pqv2 fuzz B");
+    bytes32 internal constant HP = keccak256("pqv2 fuzz propose");
     bytes internal sigA9;
     bytes internal sigB0;
+    bytes internal sigP;
 
     function setUp() public {
         setUpV2();
         sigA9 = lmsSign(9, HF);
         sigB0 = lmsSignDir(KEY_B, 0, HB);
+        sigP = lmsSign(1008, HP);
     }
 
     function opWith(uint256 nonce, bytes memory sig) internal view returns (PackedUserOperation memory op) {
@@ -115,10 +118,14 @@ contract PQAccountV2FuzzTest is V2TestBase {
     function testFuzz_rotationNeverEarly(uint32 delay, uint32 elapsed) public {
         delay = uint32(bound(delay, 48 hours, 30 days));
         elapsed = uint32(bound(elapsed, 0, 60 days));
-        vm.startPrank(address(ep));
+        vm.prank(address(ep));
         account.setSecurityDelay(delay);
+        // as the EntryPoint does it: validation records the proposal, the execution call starts the delay
+        PackedUserOperation memory prop = buildOp(account.nonceFor(0, 1008), abi.encodeCall(PQAccountV2.proposeKeyRotation, (B_I, B_ROOT)));
+        prop.signature = sigP;
+        assertEq(validate(prop, HP), 0);
+        vm.prank(address(ep));
         account.proposeKeyRotation(B_I, B_ROOT);
-        vm.stopPrank();
         uint256 executeAfter = T0 + delay;
 
         // the pending key's activation op is never valid before executeAfter

@@ -6,11 +6,15 @@ initializer. Recovery is the encrypted off-chain backup of the LMS key.
 
 | | Address |
 |---|---|
-| PQAccountV2Factory (QMS-01 fixed) | [0xE20D32B19767642988a5994EC2c72aC6C98d5D8a](https://testnet.qmsscan.io/address/0xE20D32B19767642988a5994EC2c72aC6C98d5D8a) |
-| PQAccountV2 (test account, daily limit 0.05 QMS) | [0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a](https://testnet.qmsscan.io/address/0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a) |
+| PQAccountV2Factory (`v2_2`) | [0xc0e3F6e65979466694C74e10A09019a3279ded21](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| PQAccountV2 (test account, daily limit 0.05 QMS) | [0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E](https://testnet.qmsscan.io/address/0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E) |
 
-Both are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_1`. The previous factory at
-`0xC376…5B3b` (`v2`) still exists on chain; new accounts must use `v2_1`.
+Both are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_2`; the account creation
+code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.json`.
+
+**Deprecated, do not use:** `v2_1` (factory `0xE20D…5D8a`, QMS-01 R-01 leaf-exhaustion takeover and R-02) and `v2`
+(factory `0xC376…5B3b`, QMS-01 emergency-rotation takeover). Both still exist on chain; their test accounts hold
+only testnet dust.
 
 ## Design
 
@@ -30,16 +34,50 @@ Both are verified on the explorer. Full record: `deployments/qms-testnet.json` u
 
 ### Key rotation (no bricking)
 
-* **Delayed rotation.** The current key calls `proposeKeyRotation(I, root)`. The new key becomes active
+* **Delayed rotation.** The current key proposes with a UserOp whose callData is `proposeKeyRotation(I, root)`. The new key becomes active
   only through a UserOp signed by the new key itself, with nonce epoch = current + 1 and callData exactly
   `finalizeKeyRotation(root)`. Validation returns `validAfter = executeAfter`, so the EntryPoint refuses it
   before the delay ends, and `finalizeKeyRotation` checks the time again. This is proof of possession: a
   key nobody holds can never be activated.
-* Until activation the current key keeps full control and can `cancelKeyRotation()` at any time.
-* **Reserved leaves.** Leaves 1008 to 1023 of every key can only call `proposeKeyRotation` and
-  `cancelKeyRotation`. Normal operations must use leaves 0 to 1007. Even with every normal leaf spent, the
-  key can still cancel a bad rotation and propose a new one. There is no immediate rotation: every key change
-  waits `securityDelay` and can be cancelled by the current key.
+* Until activation the current key keeps full control and can cancel at any time.
+* There is no immediate rotation: every key change waits `securityDelay` and can be cancelled by the current key.
+* **Key management happens in validation.** A UserOp whose whole callData is `proposeKeyRotation(I, root)` or
+  `cancelKeyRotation()` validates only if it will take effect, and validation applies it. So an operation that
+  would do nothing (a second proposal while one is pending, a cancel with nothing pending, a retired, current or zero
+  key, dirty or extra calldata) fails validation and never spends a leaf. The propose UserOp's execution call starts
+  the delay (`executeAfter = now + securityDelay`); if that call never runs, for example out of gas, the proposal is
+  recorded with `executeAfter = 0`: it blocks new proposals, cannot be finalized and can be cancelled. Neither
+  function can be reached through `execute` (EntryPoint only).
+* **Leaf classes.** Every key has three classes:
+
+  | Leaves | Accepts |
+  |---|---|
+  | 0 to 1007 | Any call except propose and finalize; cancel while pending. |
+  | 1008 to 1015 (`PROPOSE_LEAVES` = 8) | `proposeKeyRotation` while nothing is pending, or `cancelKeyRotation` while a rotation is pending. |
+  | 1016 to 1023 (`CANCEL_ONLY_LEAVES` = 8) | Only `cancelKeyRotation`, only while something is pending. |
+
+* **Why a pending rotation can always be cancelled (QMS-01 R-01).** Within one key epoch a proposal exists only
+  between a successful propose and the next successful cancel (or the finalize, which starts a new epoch with
+  fresh leaves). So whenever a rotation is pending, cancels = proposals - 1 <= `PROPOSE_LEAVES` - 1 = 7, and at most
+  7 of the 8 cancel-only leaves are spent. Whoever holds the current key, owner or thief, can therefore always cancel
+  a pending rotation, however many leaves the other side burns. Because the effects are applied in validation,
+  ordering inside a bundle cannot break this (validation runs op by op before any execution). The invariant
+  `invariant_pendingRotationAlwaysCancellable` checks it against a model of leaf budgets (the fuzzer reaches the
+  tight case of 7 spent), and a mutation with 9 propose and 7 cancel-only leaves breaks it.
+* **Rate limit: not added.** Validation must not read `block.timestamp` (ERC-7562), so a per-day op cap would have
+  to be a budget released from a stored activation time. An idle account then has its whole budget banked and a
+  thief burns it at once, while an active owner gets throttled. With the leaf classes, burning normal leaves no
+  longer gives a thief anything beyond what it already has (spending within the policy), so the cap would cost
+  legitimate use without closing an attack.
+* **Bundles: a cancel beats a finalize in the same bundle (recheck 2, N-01).** EntryPoint v0.7 validates every op in
+  a bundle before any op executes. A finalize is validated while the proposal is still pending, but a cancel by the
+  current key anywhere in the same bundle, even after the finalize, clears the proposal during its own validation.
+  `finalizeKeyRotation` then reverts with `NoPendingRotation`: the finalize op is included with `success = false`
+  and its leaf of the new key is spent. The effect is symmetric, so it also stops a thief's finalize. Other bundle
+  orders behave consistently: propose then cancel leaves nothing pending (the propose execution reverts with
+  `RotationNotRecorded`), cancel then propose records the new proposal, and two proposes or two cancels in one
+  bundle make the second fail validation, which reverts the whole bundle without spending anything (resend the op
+  alone). See `test_Q3a` to `test_Q3g` in `test/Recheck2Regression.t.sol`.
 * Retired roots can never come back (`retiredRoot`), so a used one-time key is never reactivated.
 * Delay: `securityDelay`, default 48 h, bounds 1 h to 30 days.
 
@@ -52,18 +90,19 @@ Both are verified on the explorer. Full record: `deployments/qms-testnet.json` u
   them, or lengthening the delay, is immediate and drops a pending loosening of the same setting.
 * Pending changes apply lazily: views and checks read the matured value as soon as its time comes, and storage
   catches up on the next change to that setting.
-* **Gas cost cap.** Without a paymaster, `maxFeePerGas` must be non-zero and
-  `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas` must be within
-  `gasCostCapGwei` (default 0.01 QMS, floor 0.001 QMS). Zero fees used to let a key holder burn leaves for free;
-  any real bundler prices above zero, so normal sends are unaffected. The cap stops a stolen key plus a hostile
-  bundler from draining the account through fees, which the daily limit does not see.
+* **Fees.** `maxFeePerGas` must be non-zero for every operation, with or without a paymaster (QMS-01 R-02), so no
+  operation is free; any real bundler prices above zero. Without a paymaster,
+  `(verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas` must also be within
+  `gasCostCapGwei` (default 0.01 QMS, floor 0.001 QMS). The cap stops a stolen key plus a hostile bundler from
+  draining the account through fees, which the daily limit does not see.
 * The EntryPoint is not a call target, so the deposit can only leave through `withdrawDepositTo`, which counts
   against the limit.
 
 ### Validation and ERC-7562
 
-Validation reads only the account's own storage, calls only the SHA-256 precompile and never reads
-`block.timestamp`: every time condition is returned as `validAfter` for the EntryPoint to enforce.
+Validation reads and writes only the account's own storage (`leavesUsed`, and the pending key for propose and
+cancel), calls only the SHA-256 precompile and never reads `block.timestamp`: every time condition is returned as
+`validAfter` for the EntryPoint to enforce, and the proposal's delay is started by the execution call.
 
 ## ABI for the wallet
 
@@ -71,14 +110,14 @@ Factory: `createAccount(bytes16 I, bytes32 root, uint128 dailyLimit, uint256 sal
 `getAddress(bytes16,bytes32,uint128,uint256) view returns (address)`, `entryPoint()`. Event
 `AccountCreated(address indexed account, bytes16 I, bytes32 root, uint128 dailyLimit, uint256 salt)`.
 
-Account, sent as UserOp callData (EntryPoint) or through `execute(self, 0, data)`:
+Account, sent as UserOp callData (EntryPoint) or, for the policy setters, through `execute(self, 0, data)`:
 
 | Function | Notes |
 |---|---|
 | `execute(address dest, uint256 value, bytes data)` | EntryPoint only. dest must not be the EntryPoint. |
 | `executeBatch(address[] dest, uint256[] value, bytes[] data)` | EntryPoint only, atomic. |
-| `proposeKeyRotation(bytes16 I, bytes32 root)` | Reserved leaves allowed. |
-| `cancelKeyRotation()` | Reserved leaves allowed. |
+| `proposeKeyRotation(bytes16 I, bytes32 root)` | Only as the whole callData, leaves 1008-1015, nothing pending, usable key. Applied in validation; the call starts the delay. |
+| `cancelKeyRotation()` | Only as the whole callData, any leaf, only while pending. Applied in validation; the call is a no-op. |
 | `finalizeKeyRotation(bytes32 root)` | Only as the whole callData of a UserOp signed by the pending key, nonce epoch + 1. |
 | `setDailyLimit(uint128)` / `cancelDailyLimitIncrease()` | |
 | `setGasCostCap(uint48 gwei)` / `cancelGasCostCapIncrease()` | |
@@ -93,12 +132,14 @@ Views: `nonceFor(uint64 epoch, uint256 q)`, `nonceForLeaf(uint256 q)`, `keyEpoch
 `gasCostCapGwei()`, `pendingGasCostCap() -> (uint48, uint48)`, `securityDelay()`,
 `pendingSecurityDelay() -> (uint32, uint48)`, `isAllowlisted(address)`,
 `allowlistStatus(address) -> (bool allowed, uint48 pendingAfter)`, `getDeposit()`, `getNonce()`,
-`entryPoint()` and the constants `LEAVES`, `NORMAL_LEAVES`,
+`entryPoint()` and the constants `LEAVES`, `NORMAL_LEAVES`, `PROPOSE_LEAVES`, `CANCEL_ONLY_LEAVES_START`, `CANCEL_ONLY_LEAVES`,
 `DEFAULT_SECURITY_DELAY`, `MIN_SECURITY_DELAY`, `MAX_SECURITY_DELAY`,
 `DEFAULT_GAS_COST_CAP_GWEI`, `MIN_GAS_COST_CAP_GWEI`, `SPEND_PERIOD`.
 
 Events: `AccountInitialized(IEntryPoint indexed, bytes16, bytes32, uint128)`,
-`KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, bytes32 root, uint48 executeAfter)`,
+`KeyRotationRecorded(uint64 indexed newEpoch, bytes16 I, bytes32 root)` (emitted in validation; treat any you did
+not send as an alarm), `KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, bytes32 root, uint48 executeAfter)`
+(the delay started),
 `KeyRotationCancelled(uint64 indexed newEpoch, bytes16 I, bytes32 root)`,
 `KeyRotated(uint64 indexed epoch, bytes16 I, bytes32 root)`,
 `DailyLimitChanged(uint128 old, uint128 new)`, `DailyLimitIncreaseProposed(uint128, uint48)`,
@@ -108,36 +149,70 @@ Events: `AccountInitialized(IEntryPoint indexed, bytes16, bytes32, uint128)`,
 `SecurityDelayDecreaseCancelled(uint32)`, `AllowlistAddProposed(address indexed, uint48)`,
 `AllowlistRemoved(address indexed)`, `DepositWithdrawn(address indexed, uint256)`.
 A lazily applied change has no event at the moment it matures; read `executeAfter` from its Proposed event.
+Errors `KeyRetired` and `RotationAlreadyPending` are gone (those cases now fail validation); `RotationNotRecorded`
+is new.
 
-Wallet rules: sign normal operations only with leaves below 1008; keep the reserved leaves for key management;
-use a verification gas limit of 320,000; propose a rotation well before leaf 1008.
+Wallet rules: sign normal operations only with leaves below 1008; propose only on 1008 to 1015 and cancel on
+1016 to 1023; never send key management through `execute`; use a verification gas limit of 320,000 for normal ops
+and cancels and 400,000 for proposals (validation also writes the pending key); after a proposal, check that
+`pendingKeyRotation().executeAfter` is non-zero; watch for `KeyRotationRecorded` you did not send and cancel at once;
+propose a rotation well before leaf 1008.
+
+* **Send finalize alone (N-01).** Never bundle `finalizeKeyRotation` with other ops of the same account. After
+  sending it, check the result: `keyEpoch()` must have increased and `lmsRoot()` must be the new root. If the
+  finalize executed with `success = false` (look at `UserOperationEvent`), read `pendingKeyRotation()`: if nothing
+  is pending, someone cancelled it, so the new key's leaf was spent and the owner must propose again.
+* **Cancel under a low gas cap (N-02).** If the gas cost cap was lowered to its floor of 0.001 QMS, a cancel with
+  the usual generous limits can be rejected. Build the cancel with tight gas limits, for example verification
+  320,000, call 60,000 and preVerification 60,000 (440,000 in total; `validateUserOp` for a cancel costs about
+  150,500 as measured by `test_Q5e`), and a fee no higher than needed: at 0.2 gwei that is 0.000088 QMS and passes. If even tight limits at the
+  current fee exceed the cap, send the cancel through a paymaster, which skips the cap. If the cap is lowered and
+  the fee spikes, the owner may have to wait for fees to fall or use a paymaster, but a thief cannot make the
+  cancel impossible by the cap alone.
 
 ## Gas
 
 | | V1 | V2 |
 |---|---|---|
-| `validateUserOp`, isolated, N=32, mean (min to max) | 139,683 (132,419 to 144,454) | 145,284 (138,020 to 150,055) |
+| `validateUserOp`, isolated, N=32, mean (min to max) | 139,683 (132,419 to 144,454) | 145,447 (138,183 to 150,218) |
+| `validateUserOp` for a proposal (test signature) | | 218,491 (about 45k above a transfer's validation) |
 | `validateUserOp` worst case | about 292k | about 298k |
 | Transfer, whole transaction, steady state on QMS | 264,934 | 283,869 |
 
 V2 adds about 5.6k to validation (one warm SSTORE for `leavesUsed` plus the selector and gas cap checks) and about
-13k to a value transfer (spend window and allowlist reads and writes). Deployment (`v2_1`): factory 4,149,361 gas,
-account 3,623,637 gas.
+13k to a value transfer (spend window and allowlist reads and writes). Deployment (`v2_2`): factory 4,251,421 gas,
+account 3,719,073 gas. The `v2_2` test account's first transfer through Alto used 307,785 gas.
 
 ## Tests
 
-`forge test`: 41 unit tests (`test/PQAccountV2.t.sol`), 3 QMS-01 regression tests
-(`test/EmergencyTakeoverRegression.t.sol`), 10 fuzz tests (`test/PQAccountV2.fuzz.t.sol`,
-256 to 1,000 runs each), 4 invariants (`test/PQAccountV2.invariant.t.sol`, 256 runs x depth 64, against an
-independent model: spending never exceeds the limit in a window, a rotation never takes effect early, only a valid
-signature from the active key (or the pending key's own activation, valid from executeAfter) passes, the active
-key can always authorize key management, and neither an immediate rotation nor a zero-fee op is accepted). Gas
-comparison: `forge test --match-contract ValidateGasV1V2 --isolate -vv`.
+`forge test`: 44 unit tests (`test/PQAccountV2.t.sol`), 3 QMS-01 regression tests
+(`test/EmergencyTakeoverRegression.t.sol`), 7 QMS-01 recheck regression tests (`test/Qms01RecheckRegression.t.sol`,
+ported from Bug Hunter's PoC; test_2 and test_4 were exploits and now assert the attack fails), 10 fuzz tests
+(`test/PQAccountV2.fuzz.t.sol`, 256 to 1,000 runs each), 5 invariants (`test/PQAccountV2.invariant.t.sol`, 256 runs x
+depth 64, against an independent model that also tracks leaf budgets per class: spending never exceeds the limit in a
+window, a rotation never takes effect early, only a valid signature from the active key (or the pending key's own
+activation, valid from executeAfter) passes, key management validates exactly when the model says it takes effect,
+a pending rotation is always cancellable, a proposal is possible while nothing is pending and propose leaves remain,
+and neither an immediate rotation nor a zero-fee op is accepted).
+
+Invariant probe limits (recheck 2, N-03): the invariant handler calls `validateUserOp` directly and models used
+leaves with per-class counters, reusing one representative leaf per class (for example 1016 in the cancel probe).
+The account itself does not reject a reused nonce, because the EntryPoint does, so the probes show that the account
+logic accepts the cancel or proposal, not that the probed leaf's nonce is still unused. The property with real
+EntryPoint nonces is covered by the ported recheck 2 tests: `test_Q4a` (cancels on a normal leaf, a propose leaf and
+cancel-only leaves; 4 cancel-only leaves free), `test_Q4b` (worst case, every cancel on a cancel-only leaf; exactly 1
+free, and the owner cancels on 1023) and `test_Q4c` (fresh reserve after a finalize).
+
+Recheck 2 regression tests (`test/Recheck2Regression.t.sol`, 16 tests, ported from Bug Hunter's `Recheck2.t.sol`):
+bundle ordering (Q3a to Q3g, including N-01 as documented behaviour), cancel-only reserve with real nonces (Q4a to
+Q4c), gas cap floor, daily limit 0, drained balance and paymaster for cancels (Q5a to Q5e, including N-02 as
+documented behaviour) and validation-time state writes (Q2). Gas comparison:
+`forge test --match-contract ValidateGasV1V2 --isolate -vv`.
 
 ## Slither 0.11.6
 
-No open findings on the V2 contracts (re-run after the QMS-01 fix: same by-design detectors, nothing new). One was fixed (event emitted before the EntryPoint call in
-`withdrawDepositTo`); the rest are by design:
+No open findings on the V2 contracts (re-run after the QMS-01 R-01/R-02 fix: same by-design detectors, nothing
+new). One was fixed (event emitted before the EntryPoint call in `withdrawDepositTo`); the rest are by design:
 
 | Detector | Why it stays |
 |---|---|
@@ -145,7 +220,7 @@ No open findings on the V2 contracts (re-run after the QMS-01 fix: same by-desig
 | incorrect-equality (7) | Comparisons against the zero sentinel of a pending timestamp or the current day index, not against balances. |
 | calls-loop (`executeBatch`) | Intended; the batch is atomic and any failure reverts all of it. |
 | costly-loop (spend window writes) | Warm writes in a batch cost 100 gas each after the first. |
-| timestamp (21) | Delays are at least 1 hour; seconds of timestamp drift do not matter. Validation itself never reads the timestamp. |
+| timestamp (20) | Delays are at least 1 hour; seconds of timestamp drift do not matter. Validation itself never reads the timestamp. |
 | assembly, low-level-calls | Bubbling the callee's revert data. |
 | naming-convention (`I`) | RFC 8554 notation. |
 | too-many-digits | `creationCode` false positive. |
@@ -155,14 +230,26 @@ No open findings on the V2 contracts (re-run after the QMS-01 fix: same by-desig
 * Not audited. Testnet only until an external audit.
 * The daily limit covers native QMS only. ERC-20 and NFT transfers are not limited.
 * A fixed UTC-day window allows up to twice the limit across a day boundary.
-* Anyone holding the current key has full control within the policy. A key thief and the owner share that control:
-  either can cancel the other's `proposeKeyRotation` and any pending loosening forever. The daily limit and gas
-  cap bound the native-QMS loss rate while the race continues, but they do not bound the total if the thief keeps
-  cancelling forever. The owner wins by cancelling within every delay window and finalizing a rotation to a key the
-  thief does not have. Keep the key backup encrypted, offline and on one device at a time.
-* If every leaf of the current key is spent (all 1,024, including the reserved ones) while no usable rotation is
-  pending, the account is stuck. The reserved leaves make this need 16 wasted key-management operations. An attacker
-  who keeps proposing and cancelling still spends reserved leaves; the owner should propose first and keep enough
-  reserved leaves to cancel.
+* **A stolen key is shared control, not a takeover, but there is no exclusive recovery either.** The contract
+  guarantees that a thief's key never activates as long as the owner sends a cancel within `securityDelay` of each
+  proposal: a cancel-only leaf is always left for it. It cannot guarantee the owner gets the account back. Both sides
+  hold the same key, so the thief can cancel every owner proposal, and by alternating propose and cancel it can spend
+  all 8 propose leaves; after that nobody can rotate this key again. The account is then frozen on the shared key:
+  either side can spend within the daily limit (no total bound over time), ERC-20s and NFTs are not limited at all,
+  and either side can burn the normal leaves. This is the limit of LMS-only control with no second key; a guardian
+  or a second committed cancel key would be needed to do better.
+* The owner must be watching. A thief's proposal finalizes after `securityDelay` (default 48 h) unless cancelled,
+  so the wallet must alert on `KeyRotationRecorded` it did not send and cancel at once.
+* The owner's cancel must be includable. Anyone can fund the account or its EntryPoint deposit, so a drained balance
+  is not a blocker. A thief can lower `gasCostCapGwei` to 0.001 QMS at once. A cancel with generous default limits
+  (for example 450k + 300k + 100k = 850k gas at 2 gwei = 0.0017 QMS) is then rejected; the owner must use tight
+  limits (440k gas, which fits at 0.2 gwei) or a paymaster, which skips the cap (N-02, Wallet rules). If the fee
+  rises above about 2.27 gwei, even tight limits exceed the floor cap and only a paymaster works.
+* Fee drain by a key holder: every op may pay up to the gas cap to the bundler's beneficiary, so a thief bundling its
+  own ops can move up to about 1,024 x 0.01 QMS per key through fees at the default cap.
+* A cancel by the current key anywhere in a bundle defeats a finalize in the same bundle, even one placed before
+  it, and spends the new key's finalize leaf (N-01). Wallets must send finalize alone and check the result.
+* An owner gets 8 proposal attempts per key (cancels are not counted against them).
+* If every leaf of the current key is spent while no usable rotation is pending, the account is stuck.
 * There is no ERC-1271 signing on purpose: off-chain signatures would spend leaves outside the nonce map.
 * The public QMS RPC has no `debug_traceCall`, so the bundler cannot enforce ERC-7562 by tracing.
