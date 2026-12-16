@@ -718,14 +718,16 @@ export class WalletCore {
    */
   async syncRotation(id: string): Promise<boolean> {
     const a = this.acct(id);
-    const before = a.keys.find((k) => k.status === "active")!;
-    try {
-      const { key } = await this.reconcile(a);
-      return key !== before;
-    } catch (e) {
-      if ((e as { code?: string })?.code === "KEY_MISMATCH") return false;
-      throw e;
-    }
+    return withLock("account:" + a.address, async () => {
+      const before = a.keys.find((k) => k.status === "active")!;
+      try {
+        const { key } = await this.reconcile(a);
+        return key !== before;
+      } catch (e) {
+        if ((e as { code?: string })?.code === "KEY_MISMATCH") return false;
+        throw e;
+      }
+    });
   }
 
   // ---------------------------------------------------------------- sending
