@@ -240,3 +240,35 @@ describe("PQAccountV2.2 zero fee", () => {
     expect(await used(net, a, NORMAL_LEAVES)).toBe(false);
   });
 });
+
+describe("PQAccountV2.2 cancel under a low gas cost cap (N-02)", () => {
+  const FLOOR = 10n ** 15n; // 0.001 QMS, the lowest gasCostCapGwei the contract allows
+  async function capped(fee: bigint) {
+    const t = await setup(6);
+    t.acct.pending = { ...FOREIGN, executeAfter: t.net.now + 3600 };
+    t.acct.gasCapWei = FLOOR;
+    t.net.maxFee = fee;
+    return t;
+  }
+
+  it("cancel uses tight limits (320k / 60k / 60k) and fits the 0.001 QMS floor cap at 2.27 gwei", async () => {
+    const { net, w, a, acct, root } = await capped(2_270_000_000n);
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
+    const op = net.sent.at(-1)!;
+    expect([op.verificationGasLimit, op.callGasLimit, op.preVerificationGas]).toEqual([320_000n, 60_000n, 60_000n]);
+    expect(acct.pending).toBeNull();
+    expect(await nextOf(w, root)).toBe(7);
+  });
+
+  it("returns CANCEL_GAS_CAPPED without signing when even tight limits exceed the cap (3 gwei at the floor)", async () => {
+    const { net, w, a, acct, root } = await capped(3_000_000_000n);
+    const before = net.sent.length;
+    expect(await code(w.cancelRotation(a.id))).toBe("CANCEL_GAS_CAPPED");
+    expect(net.sent.length).toBe(before);
+    expect(await nextOf(w, root)).toBe(6);
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    net.maxFee = 1_000_000_000n;
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
+  });
+
+});

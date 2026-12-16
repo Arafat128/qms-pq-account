@@ -7,7 +7,7 @@ import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerC
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
@@ -577,6 +577,12 @@ export class WalletCore {
       callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : mode === "propose" ? VERIFICATION_GAS_PROPOSE : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
       maxFeePerGas, maxPriorityFeePerGas, signature: dummySignature(st.next),
     };
+    if (mode === "cancel") {
+      // N-02: tight fixed limits, so a cancel still fits when the account's gas cost cap was lowered to its 0.001 QMS floor.
+      draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
+      draft.callGasLimit = CANCEL_CALL_GAS;
+      draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
+    } else {
     const est = await this.bundler.estimate(draft);
     draft.callGasLimit = (est.callGasLimit * 12n) / 10n + 10_000n;
     draft.preVerificationGas = (est.preVerificationGas * 11n) / 10n;
@@ -587,10 +593,14 @@ export class WalletCore {
       const v = (est.verificationGasLimit * 12n) / 10n;
       draft.verificationGasLimit = v > VERIFICATION_GAS_PROPOSE ? v : VERIFICATION_GAS_PROPOSE;
     }
+    }
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
     if (totalGas > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs " + totalGas + " gas, above the " + MAX_GAS_PER_OP + " cap");
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
+    if (mode === "cancel" && totalGas > capWei / draft.maxFeePerGas) {
+      fail("CANCEL_GAS_CAPPED", "a cancel with tight limits (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower.");
+    }
     if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
     const leaf = mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next;
     draft.nonce = nonceForLeaf(epoch, leaf);
