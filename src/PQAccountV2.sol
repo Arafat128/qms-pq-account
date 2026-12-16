@@ -456,18 +456,18 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         return callData.length >= 4 ? bytes4(callData[0:4]) : bytes4(0);
     }
 
-    /// @dev Bounds what one UserOp can pay in gas, so a stolen key plus a hostile bundler cannot drain the account
-    ///      through fees. Without a paymaster maxFeePerGas must be non-zero, so no operation (and no leaf) is free
-    ///      to the account's key holder; any real bundler prices above zero. A cost above the stored cap but within a pending raise is valid only from that raise's
-    ///      executeAfter on (returned as validAfter, enforced by the EntryPoint).
+    /// @dev maxFeePerGas must be non-zero, with or without a paymaster, so no operation is free; any real bundler
+    ///      prices above zero. Without a paymaster the cost is also bounded, so a stolen key plus a hostile bundler
+    ///      cannot drain the account through fees. A cost above the stored cap but within a pending raise is valid
+    ///      only from that raise's executeAfter on (returned as validAfter, enforced by the EntryPoint).
     function _checkGasCost(PackedUserOperation calldata userOp) internal view returns (bool ok, uint48 validAfter) {
+        uint256 maxFee = uint128(uint256(userOp.gasFees));
+        if (maxFee == 0) return (false, 0);
         if (userOp.paymasterAndData.length != 0) return (true, 0);
         uint256 limits = uint256(userOp.accountGasLimits);
         uint256 pvg = userOp.preVerificationGas;
         if (pvg > type(uint128).max) return (false, 0);
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
-        uint256 maxFee = uint128(uint256(userOp.gasFees));
-        if (maxFee == 0) return (false, 0);
         if (gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
         uint48 pendingAfter = _pendingGasCapAfter;
         if (pendingAfter != 0 && gasLimit <= (uint256(_pendingGasCapGwei) * 1 gwei) / maxFee) return (true, pendingAfter);

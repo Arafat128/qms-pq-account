@@ -284,8 +284,8 @@ contract V2Handler is Test {
         if (ok) violate("immediate rotation accepted");
     }
 
-    /// @dev QMS-01: without a paymaster a zero maxFeePerGas never validates.
-    function zeroFeeOp(uint256 li, uint256 hi) external {
+    /// @dev QMS-01 / R-02: a zero maxFeePerGas never validates, with or without a paymaster.
+    function zeroFeeOp(uint256 li, uint256 hi, bool paymaster) external {
         li %= 5;
         hi %= 2;
         bytes memory callData = li == 0
@@ -293,6 +293,7 @@ contract V2Handler is Test {
             : abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
         PackedUserOperation memory o = activeOp(li, hi, callData);
         o.gasFees = bytes32(uint256(1 gwei) << 128);
+        if (paymaster) o.paymasterAndData = abi.encodePacked(address(0xbeef), uint128(100_000), uint128(100_000));
         if (account.validateUserOp(o, hashes[hi], 0) != 1) violate("zero-fee op validated");
     }
 
