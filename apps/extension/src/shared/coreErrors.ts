@@ -12,6 +12,7 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   DAILY_LIMIT: "This amount is more than the account can still send today. Nothing was signed. Send less, or wait for the limit to reset at 00:00 UTC.",
   ZERO_FEE: "The bundler quoted a zero network fee, which this account refuses. Nothing was signed. Try again shortly, or check the bundler setting.",
   CANCEL_GAS_CAPPED: "Network fees are too high for this account's gas cap right now, so the cancel wasn't signed. Retry shortly, or top up the account or use a sponsor.",
+  GAS_LIMIT: "This transaction needs more gas than the bundler allows for one transaction, so nothing was signed. Try again later or contact support.",
   GAS_CAP: "The maximum network fee for this transaction is above the account's per-transaction fee cap, so nothing was signed. Try again when fees are lower.",
   ROTATION_PENDING_FOREIGN: "A key change you didn't start is pending on this account. Cancel it on the Key rotation screen before doing anything else.",
   KEYS_EXHAUSTED: "This account has used all 1,008 one-time keys for ordinary transactions. Rotate to a new key to keep using it.",

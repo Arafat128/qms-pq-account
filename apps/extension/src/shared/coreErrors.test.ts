@@ -4,7 +4,7 @@ import { CORE_ERROR_MESSAGES, describeCoreError } from "./coreErrors";
 const CORE_CODES = [
   "BAD_PASSPHRASE", "BAD_BACKUP", "LOCKED", "KEYS_EXHAUSTED", "INVALID_INPUT", "WEAK_PASSPHRASE", "NO_VAULT", "VAULT_EXISTS", "CORRUPTED",
   "NOT_FOUND", "LEAF_STATE", "ROLLBACK_DETECTED", "LEAF_REUSE_REFUSED", "DAILY_LIMIT", "ROTATION_PENDING_FOREIGN", "BACKUP_REQUIRED",
-  "KEY_MISMATCH", "CONCURRENT_WRITE", "CHAIN", "BUNDLER", "GAS_CAP", "ZERO_FEE", "CANCEL_GAS_CAPPED",
+  "KEY_MISMATCH", "CONCURRENT_WRITE", "CHAIN", "BUNDLER", "GAS_CAP", "ZERO_FEE", "CANCEL_GAS_CAPPED", "GAS_LIMIT",
 ];
 
 describe("core error messages", () => {
@@ -24,6 +24,12 @@ describe("core error messages", () => {
   });
   it("maps an RPC rate limit to its own hint", () => {
     expect(describeCoreError("CHAIN", "batch: the RPC endpoint is rate limiting requests; nothing was signed").code).toBe("RATE_LIMITED");
+  });
+  it("describes the bundler gas-limit refusal separately from the fee-cost cap", () => {
+    const g = describeCoreError("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of 7100000").message;
+    expect(g).toMatch(/more gas than the bundler allows/);
+    expect(g).not.toMatch(/fee cap/);
+    expect(describeCoreError("GAS_CAP", "maximum gas cost 1 wei exceeds the per-op cap").message).toMatch(/fee cap/);
   });
   it("turns an unfunded-account rejection into a funding hint and never leaks internals", () => {
     expect(describeCoreError("BUNDLER", "eth_estimateUserOperationGas: AA21 didn't pay prefund").code).toBe("INSUFFICIENT_FUNDS");
