@@ -1,6 +1,6 @@
 // The single place the extension builds its wallet core: packages/wallet-core over chrome.storage and the RPC/bundler from settings.
 import {
-  RpcBundlerClient, RpcChainReader, WalletCore,
+  FailoverBundler, QMS_TESTNET_CHAIN_ID, RpcBundlerClient, RpcChainReader, WalletCore,
   type BundlerClient, type ChainReader as CoreChainReader, type StorageAdapter as CoreStorageAdapter,
 } from "@qms-pq/wallet-core";
 import { RpcChain } from "./chain";
@@ -23,11 +23,16 @@ type FetchInit = { method: string; headers: Record<string, string>; body: string
 const rpcFetch = (url: string, init: FetchInit) =>
   fetch(url, { ...init, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
 
-/** Follows the RPC URL from settings: a new client is built only when the URL changes. */
-function current<T>(url: () => string, make: (u: string) => T): () => T {
+/** Follows a settings value: a new client is built only when its key changes. */
+function current<T>(key: () => string, make: (k: string) => T): () => T {
   let last = "", inst: T | null = null;
-  return () => { const u = url(); if (!inst || u !== last) { inst = make(u); last = u; } return inst; };
+  return () => { const k = key(); if (!inst || k !== last) { inst = make(k); last = k; } return inst; };
 }
+
+/** The main URL first, then the extra ones, without duplicates. */
+export const urlList = (main: string, extra: readonly string[] | undefined): string[] => [...new Set([main, ...(extra ?? [])])];
+
+const missing = (what: string) => Promise.reject(new Error("chain reader has no " + what));
 
 export class SettingsChainReader implements CoreChainReader {
   constructor(private readonly c: () => CoreChainReader) {}
@@ -48,26 +53,45 @@ export class SettingsChainReader implements CoreChainReader {
   /** Native balance and EntryPoint deposit, kept apart (AccountFunds), so the core's prefund check runs before signing. */
   accountFunds(account: Parameters<NonNullable<CoreChainReader["accountFunds"]>>[0]) {
     const c = this.c();
-    return c.accountFunds ? c.accountFunds(account) : Promise.reject(new Error("chain reader has no accountFunds"));
+    return c.accountFunds ? c.accountFunds(account) : missing("accountFunds");
+  }
+  /** R5: UserOperationEvent logs, so the core can attribute every used leaf (ours / foreign / unverified). */
+  landedUserOps(account: Parameters<NonNullable<CoreChainReader["landedUserOps"]>>[0]) {
+    const c = this.c();
+    return c.landedUserOps ? c.landedUserOps(account) : missing("landedUserOps");
+  }
+  /** R5: block height and chain-wide inclusions, so the core can tell a censoring bundler from a stalled chain. */
+  blockNumber() { const c = this.c(); return c.blockNumber ? c.blockNumber() : missing("blockNumber"); }
+  userOpsLandedSince(fromBlock: bigint) { const c = this.c(); return c.userOpsLandedSince ? c.userOpsLandedSince(fromBlock) : missing("userOpsLandedSince"); }
+  /** R5: asks the chain whether it would accept a signed op that every bundler refused. */
+  simulateHandleOps(op: Parameters<NonNullable<CoreChainReader["simulateHandleOps"]>>[0]) {
+    const c = this.c();
+    return c.simulateHandleOps ? c.simulateHandleOps(op) : missing("simulateHandleOps");
   }
 }
 
-class SettingsBundler implements BundlerClient {
-  constructor(private readonly b: () => BundlerClient) {}
-  supportedEntryPoints() { return this.b().supportedEntryPoints(); }
-  gasPrice() { return this.b().gasPrice(); }
-  estimate(...a: Parameters<BundlerClient["estimate"]>) { return this.b().estimate(...a); }
-  send(...a: Parameters<BundlerClient["send"]>) { return this.b().send(...a); }
-  receipt(...a: Parameters<BundlerClient["receipt"]>) { return this.b().receipt(...a); }
+/**
+ * R5: the bundlers from settings (main URL, then the extra ones) behind the core's FailoverBundler, so a signed op is
+ * handed unchanged to the next bundler when one fails, refuses or censors it. The list follows settings changes.
+ */
+export class SettingsFailoverBundler extends FailoverBundler {
+  constructor(list: () => BundlerClient[]) {
+    super(list());
+    Object.defineProperty(this, "clients", { get: list, enumerable: true, configurable: true });
+  }
 }
 
 export function createWalletCore(deps: CoreDeps): WalletCore {
-  const chain = current(() => deps.network().rpcUrl, (u) => new RpcChainReader(u, rpcFetch));
-  const bundler = current(() => deps.network().bundlerUrl, (u) => new RpcBundlerClient(u, rpcFetch));
+  const chain = current(() => JSON.stringify(urlList(deps.network().rpcUrl, deps.network().rpcFallbackUrls)), (k) => {
+    const [main, ...fallbackUrls] = JSON.parse(k) as string[];
+    return new RpcChainReader(main!, rpcFetch, undefined, undefined, {}, { fallbackUrls, expectedChainId: QMS_TESTNET_CHAIN_ID });
+  });
+  const bundlers = current(() => JSON.stringify(urlList(deps.network().bundlerUrl, deps.network().bundlerUrls)), (k) =>
+    (JSON.parse(k) as string[]).map((u) => new RpcBundlerClient(u, rpcFetch)));
   return new WalletCore({
     storage: coreStorage(deps.storage),
     chain: new SettingsChainReader(chain),
-    bundler: new SettingsBundler(bundler),
+    bundlers: [new SettingsFailoverBundler(bundlers)],
     chainId: deps.network().chainId,
     ...(deps.onKdfProgress ? { onKdfProgress: deps.onKdfProgress } : {}),
   });

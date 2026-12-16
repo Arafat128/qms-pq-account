@@ -38,10 +38,11 @@ describe("core getLeafUsage in the unlocked watch", () => {
   }, T);
 });
 
-describe("a cancel on a cancel-only leaf below the counter is ours", () => {
-  it("does not flag the owner's own cancel (a cancel-only leaf below the counter) as foreign, unlocked or locked", async () => {
+describe("the owner's cancel after a thief's propose/cancel/propose is ours", () => {
+  it("does not flag the owner's own cancel leaf as foreign, unlocked or locked", async () => {
     const h = await boot(); await h.setup();
-    // D-01 attack: the thief proposes, cancels on 1023 and proposes again; the owner's resync jumps the counter past 1024.
+    // D-01 attack: the thief proposes, cancels on 1023 and proposes again. R5 (B-08): propose and cancel-only leaves no
+    // longer drag the counter forward, so the owner's cancel signs on its next free leaf.
     await h.thiefPropose(1008);
     await h.thiefCancel(1023);
     await h.thiefPropose(1009, FOREIGN2);
@@ -49,16 +50,15 @@ describe("a cancel on a cancel-only leaf below the counter is ours", () => {
     await h.ok({ type: "unlock", passphrase: PASS });
     const c = await h.ok<any>({ type: "cancelRotationFor", accountId: h.account().id });
     expect(c.phase).toBe("cancelled");
+    const q = (await h.ok<any[]>({ type: "getActivity" })).find((a) => a.kind === "rotation-cancelled").leaf as number;
     const root = h.account().keys.find((k: any) => k.epoch === 0).root as string;
-    // R4-09: below the counter the cancel-only leaf is picked at random among the free ones (1016-1022).
-    const mine = [...h.storedSigned(root)].filter((q) => q >= 1016 && q <= 1022);
-    expect(mine).toHaveLength(1);
-    const q = mine[0];
+    expect(h.storedSigned(root)).toContain(q);
     const usage = await h.core().getLeafUsage(h.account().id);
     expect(usage.localNext).toBeGreaterThan(q);
     expect(usage.usedOnChain).toContain(q);
     expect(usage.signedHere).toContain(q);
     expect(usage.foreign).not.toContain(q);
+    expect(usage.foreign).toEqual([1008, 1009, 1023]);
     await h.settle();
     // Whatever the thief burned is reported; our own cancel leaf is never counted among it.
     const burn = (await h.alerts()).alerts.find((a: any) => a.kind === "leaf-burn");

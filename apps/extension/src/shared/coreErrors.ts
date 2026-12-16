@@ -10,10 +10,13 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   ROLLBACK_DETECTED: "This wallet's key counter was behind the chain, usually because another device or an older copy of this wallet signed. Nothing was signed, and the wallet has skipped past the used keys. Review the transaction and send again.",
   BACKUP_REQUIRED: "A new signing key is ready, but your backup doesn't contain it yet. Download a fresh encrypted backup, then continue the rotation.",
   DAILY_LIMIT: "This amount is more than the account can still send today. Nothing was signed. Send less, or wait for the limit to reset at 00:00 UTC.",
-  PREFUND_UNAVAILABLE: "The wallet couldn't check this account's balance and deposit, so nothing was signed. Check your connection or the RPC setting, then try again.",
+  PREFUND_UNAVAILABLE: "Balance unavailable: the wallet couldn't read this account's balance and deposit, so nothing was signed. Check your connection or the RPC setting, then try again.",
+  INSUFFICIENT_FUNDS: "Not enough QMS to cover the amount, the maximum network fee and any sends still pending. Nothing was signed.",
+  FOREIGN_SIGNER: "Ordinary sends are paused: this account's key was used on chain by a transaction this wallet didn't sign. Nothing was signed. Open the security review to rotate the key, or to confirm it was your other device.",
   FEE_CHANGED: "The network fee changed while this transaction was being prepared, so nothing was signed. Review it and send again.",
   ZERO_FEE: "The bundler quoted a zero network fee, which this account refuses. Nothing was signed. Try again shortly, or check the bundler setting.",
-  CANCEL_GAS_CAPPED: "Network fees are too high for this account's gas cap right now, so the cancel wasn't signed. Retry shortly, or top up the account or use a sponsor.",
+  CANCEL_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so the cancel wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a cancel still fits.",
+  ROTATION_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so this key-rotation step wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a proposal still fits.",
   GAS_LIMIT: "This transaction needs more gas than the bundler allows for one transaction, so nothing was signed. Try again later or contact support.",
   GAS_CAP: "The maximum network fee for this transaction is above the account's per-transaction fee cap, so nothing was signed. Try again when fees are lower.",
   ROTATION_PENDING_FOREIGN: "A key change you didn't start is pending on this account. Cancel it on the Key rotation screen before doing anything else.",
@@ -29,11 +32,12 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
 };
 
 const RATE_LIMITED = /rate limit/i;
-const UNFUNDED = /AA21|didn't pay prefund|didn.t pay prefund|insufficient funds/i;
+// Only a bundler's EntryPoint refusal (AA21) is matched by text; the core's own funds refusals carry their own codes.
+const UNFUNDED = /\bAA21\b|didn.t pay prefund/i;
 
 /** Maps a core error (code + internal message) to a stable code and safe text for the UI. */
 export function describeCoreError(code: string, detail: string): { code: string; message: string } {
-  if ((code === "BUNDLER" || code === "CHAIN") && UNFUNDED.test(detail)) {
+  if (code === "BUNDLER" && UNFUNDED.test(detail)) {
     return { code: "INSUFFICIENT_FUNDS", message: "This account doesn't hold enough QMS to pay the network fee. Send QMS to its address first." };
   }
   if (code === "CHAIN" && RATE_LIMITED.test(detail)) {

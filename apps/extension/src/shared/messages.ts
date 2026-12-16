@@ -21,7 +21,7 @@ export type Request =
   | { type: "executeRotation" }
   | { type: "cancelRotation" }
   | { type: "getSettings" }
-  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string; watchAfterRestart?: boolean }
+  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string; watchAfterRestart?: boolean; rpcFallbackUrls?: string[]; bundlerUrls?: string[] }
   | { type: "getSecurityAlerts" }
   | { type: "checkSecurity" }
   | { type: "dismissSecurityAlert"; accountId: string; kind: AlertKind }
@@ -94,7 +94,11 @@ export interface SecurityAlertView {
 /** locked: the wallet is locked, so alerts come from the snapshot of the last unlocked check (kept across restarts when watchAfterRestart is on). */
 export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: number | null; locked: boolean; watching: boolean }
 /** watchAfterRestart: the locked security watch keeps a label-free copy in local storage so it survives a browser restart. */
-export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string; watchAfterRestart: boolean }
+/**
+ * rpcFallbackUrls: backup RPCs of chain 19480 the wallet uses to read transaction logs when the main RPC fails.
+ * bundlerUrls: extra bundlers a signed transaction is handed to, unchanged, when the main one fails or refuses it.
+ */
+export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string; watchAfterRestart: boolean; rpcFallbackUrls: string[]; bundlerUrls: string[] }
 
 export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
@@ -121,6 +125,9 @@ const reviewId = str(32, 32, /^[0-9a-f]+$/);
 const url = str(8, 200, /^https?:\/\/[^\s]+$/);
 const blob = str(2, 1_000_000);
 const bool: Check = (v) => typeof v === "boolean";
+/** At most this many backup RPCs and extra bundlers each. */
+export const MAX_EXTRA_URLS = 3;
+const urls: Check = (v) => Array.isArray(v) && v.length <= MAX_EXTRA_URLS && v.every(url);
 const minutes: Check = (v) => typeof v === "number" && (AUTO_LOCK_OPTIONS as readonly number[]).includes(v);
 
 type Field = { check: Check; optional?: true };
@@ -141,7 +148,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   send: { reviewId: { check: reviewId } },
   exportBackup: { passphrase: { check: passphrase } },
   importBackup: { blob: { check: blob }, passphrase: { check: passphrase }, merge: { check: bool } },
-  updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true }, watchAfterRestart: { check: bool, optional: true } },
+  updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true }, watchAfterRestart: { check: bool, optional: true }, rpcFallbackUrls: { check: urls, optional: true }, bundlerUrls: { check: urls, optional: true } },
 };
 
 export function parseRequest(input: unknown): Request | null {

@@ -1,9 +1,10 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus } from "../core";
-import { fetchChainId } from "../core/chain";
-import { CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
+import { checkBundler, fetchChainId } from "../core/chain";
+import { ENTRYPOINT_V07 } from "@qms-pq/wallet-core";
+import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
+  MAX_EXTRA_URLS, parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
@@ -32,14 +33,14 @@ interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
 interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null }
 
-const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true };
+const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true, rpcFallbackUrls: [], bundlerUrls: [] };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
 const ACTIVITY_LIMIT = 200;
 const FIRST_ACCOUNT_LABEL = "Main";
 
 const ext = new ChromeStorageAdapter(chrome.storage.local, "ext:");
 let settings: SettingsView = { ...DEFAULT_SETTINGS };
-const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl: settings.bundlerUrl });
+const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl: settings.bundlerUrl, rpcFallbackUrls: settings.rpcFallbackUrls, bundlerUrls: settings.bundlerUrls });
 
 // Argon2id runs in 25 ms slices inside this worker; the UI polls getState and shows this progress.
 const kdf = { fraction: 1, at: 0 };
@@ -75,9 +76,21 @@ function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
 }
 
 
+/** Stored settings are re-checked on load: anything malformed falls back to the default (fails closed). */
+function sanitizeSettings(saved: Partial<SettingsView>): SettingsView {
+  const one = (v: unknown, d: string) => (typeof v === "string" && validateServiceUrl(v).ok ? (validateServiceUrl(v) as { url: string }).url : d);
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string" && validateServiceUrl(u).ok).slice(0, MAX_EXTRA_URLS) : []);
+  return {
+    autoLockMinutes: (AUTO_LOCK_OPTIONS as readonly unknown[]).includes(saved.autoLockMinutes) ? saved.autoLockMinutes! : DEFAULT_SETTINGS.autoLockMinutes,
+    rpcUrl: one(saved.rpcUrl, DEFAULT_RPC_URL), bundlerUrl: one(saved.bundlerUrl, DEFAULT_BUNDLER_URL),
+    watchAfterRestart: typeof saved.watchAfterRestart === "boolean" ? saved.watchAfterRestart : true,
+    rpcFallbackUrls: list(saved.rpcFallbackUrls), bundlerUrls: list(saved.bundlerUrls),
+  };
+}
+
 const ready = (async () => {
   const saved = await ext.get<Partial<SettingsView>>("settings");
-  if (saved) settings = { ...DEFAULT_SETTINGS, ...saved };
+  if (saved) settings = sanitizeSettings(saved);
 })();
 
 // Serialises every state-changing core call (the core also locks per account and per key).
@@ -199,6 +212,30 @@ async function proposeBlocked(id: string, leaf: LeafStatus, status: AccountStatu
     return !!used;
   } catch { return null; }
 }
+/**
+ * R5: backup RPCs and extra bundlers. Each must be https (http only for this computer), allowed by the browser, and
+ * on chain 19480; a bundler must also serve this wallet's EntryPoint. The main URL and duplicates are dropped.
+ */
+async function checkedExtraUrls(raw: string[], main: string, kind: "rpc" | "bundler"): Promise<string[]> {
+  if (raw.length > MAX_EXTRA_URLS) throw new UserError("BAD_URL", `Add at most ${MAX_EXTRA_URLS}`);
+  const out: string[] = [];
+  for (const r of raw) {
+    const check = validateServiceUrl(r);
+    if (!check.ok) throw new UserError("BAD_URL", check.error);
+    if (check.url === main || out.includes(check.url)) continue;
+    if (!(await chrome.permissions.contains({ origins: [check.pattern] }))) throw new UserError("PERMISSION", "Allow access to that host first");
+    if (kind === "rpc") {
+      const id = await fetchChainId(check.url).catch(() => null);
+      if (id !== CHAIN_ID) throw new UserError("WRONG_CHAIN", `${check.url} is not QMS Testnet 2 (chain ${CHAIN_ID}), or it didn't answer`);
+    } else {
+      const v = await checkBundler(check.url, CHAIN_ID, ENTRYPOINT_V07).catch(() => null);
+      if (v !== "ok") throw new UserError("WRONG_CHAIN", v === "no-entrypoint" ? `${check.url} doesn't serve this wallet's EntryPoint` : `${check.url} is not a QMS Testnet 2 (chain ${CHAIN_ID}) bundler, or it didn't answer`);
+    }
+    out.push(check.url);
+  }
+  return out;
+}
+
 // ---- handlers ----------------------------------------------------------------
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
@@ -341,7 +378,7 @@ const handlers: Handlers = {
     if (!review || Date.now() > review.expiresAt) throw new UserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
     if (review.params.accountId !== id) throw new UserError("ACCOUNT_CHANGED", "The active account changed. Review the transaction again.");
     if (review.insufficient) {
-      if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Couldn't read this account's balance from the network, so nothing was signed. Try again.");
+      if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
     const res = await exclusive(() => core.buildAndSend(review.params));
@@ -528,6 +565,8 @@ const handlers: Handlers = {
       const id = await fetchChainId(next.rpcUrl).catch(() => null);
       if (id !== CHAIN_ID) throw new UserError("WRONG_CHAIN", `That RPC is not QMS Testnet 2 (chain ${CHAIN_ID})`);
     }
+    if (req.rpcFallbackUrls !== undefined) next.rpcFallbackUrls = await checkedExtraUrls(req.rpcFallbackUrls, next.rpcUrl, "rpc");
+    if (req.bundlerUrls !== undefined) next.bundlerUrls = await checkedExtraUrls(req.bundlerUrls, next.bundlerUrl, "bundler");
     if (req.watchAfterRestart !== undefined) next.watchAfterRestart = req.watchAfterRestart;
     const persistChanged = next.watchAfterRestart !== settings.watchAfterRestart;
     settings = next;

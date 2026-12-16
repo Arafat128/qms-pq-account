@@ -51,3 +51,5 @@ export const releasedToast = (n: number) => (n === 0 ? "No pending sends to rele
 export const LOOKALIKE_WARNING = "This address starts and ends like one you've used before, but the middle is different. This is how address-poisoning scams work. Copy the address again from a trusted source.";
 
 export const WATCH_RESTART_HINT = "Keeps the security watch running after you restart the browser, even while the wallet is locked. Your account addresses (public, never keys or labels) are saved on this device for that.";
+
+export const NETWORK_EXTRAS_HINT = "Backup RPCs are used to check your account's transaction history when the main RPC fails. Extra bundlers receive your already signed transaction, unchanged, if the main one fails or refuses it, so no new one-time key is used. Every URL must use https (http only for this computer) and be on QMS Testnet 2.";

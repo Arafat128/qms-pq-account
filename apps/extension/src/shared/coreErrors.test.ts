@@ -5,6 +5,7 @@ const CORE_CODES = [
   "BAD_PASSPHRASE", "BAD_BACKUP", "LOCKED", "KEYS_EXHAUSTED", "INVALID_INPUT", "WEAK_PASSPHRASE", "NO_VAULT", "VAULT_EXISTS", "CORRUPTED",
   "NOT_FOUND", "LEAF_STATE", "ROLLBACK_DETECTED", "LEAF_REUSE_REFUSED", "DAILY_LIMIT", "ROTATION_PENDING_FOREIGN", "BACKUP_REQUIRED",
   "KEY_MISMATCH", "CONCURRENT_WRITE", "CHAIN", "BUNDLER", "GAS_CAP", "ZERO_FEE", "CANCEL_GAS_CAPPED", "GAS_LIMIT", "PREFUND_UNAVAILABLE", "FEE_CHANGED",
+  "ROTATION_GAS_CAPPED", "INSUFFICIENT_FUNDS", "FOREIGN_SIGNER",
 ];
 
 describe("core error messages", () => {
@@ -14,13 +15,25 @@ describe("core error messages", () => {
   it("says nothing was signed for the refusals that happen before signing", () => {
     for (const c of ["ROLLBACK_DETECTED", "DAILY_LIMIT", "GAS_CAP", "LEAF_REUSE_REFUSED", "ZERO_FEE"]) expect(describeCoreError(c, "").message).toMatch(/Nothing was signed|nothing was signed/);
   });
-  it("explains a capped cancel as high fees with retry, top-up or sponsor advice", () => {
-    const m = describeCoreError("CANCEL_GAS_CAPPED", "a cancel with tight limits (1 gas at 2 wei) would cost 2 wei").message;
-    expect(m).toMatch(/fees are too high/);
-    expect(m).toMatch(/gas cap/);
-    expect(m).toMatch(/Retry shortly/);
-    expect(m).toMatch(/sponsor/);
-    expect(m).not.toMatch(/wei/);
+  it("explains capped cancels and rotation steps as high fees, points to the cap on the rotation screen, and leaks no numbers", () => {
+    for (const c of ["CANCEL_GAS_CAPPED", "ROTATION_GAS_CAPPED"]) {
+      const m = describeCoreError(c, "a cancel with tight limits (1 gas at 2 wei) would cost 2 wei").message;
+      expect(m).toMatch(/fees are too high/);
+      expect(m).toMatch(/rotation gas cap/);
+      expect(m).toMatch(/Nothing was signed/);
+      expect(m).toMatch(/Key rotation screen/);
+      expect(m).not.toMatch(/wei|sponsor/);
+    }
+    expect(describeCoreError("CANCEL_GAS_CAPPED", "").message).toMatch(/cancel/);
+  });
+  it("uses the core's funds codes, never text matching on chain errors", () => {
+    expect(describeCoreError("INSUFFICIENT_FUNDS", "").code).toBe("INSUFFICIENT_FUNDS");
+    expect(describeCoreError("PREFUND_UNAVAILABLE", "balance unavailable: insufficient funds for gas").code).toBe("PREFUND_UNAVAILABLE");
+    expect(describeCoreError("PREFUND_UNAVAILABLE", "").message).toMatch(/^Balance unavailable/);
+    expect(describeCoreError("CHAIN", "fetch failed: insufficient funds for gas * price + value").code).toBe("CHAIN");
+  });
+  it("explains a paused send after a foreign key use", () => {
+    expect(describeCoreError("FOREIGN_SIGNER", "WARNING: leaf 5 ...").message).toMatch(/paused/);
   });
   it("maps an RPC rate limit to its own hint", () => {
     expect(describeCoreError("CHAIN", "batch: the RPC endpoint is rate limiting requests; nothing was signed").code).toBe("RATE_LIMITED");

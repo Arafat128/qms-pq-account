@@ -16,7 +16,13 @@ export interface ChainReader {
   getChainId(): Promise<number>;
 }
 
-export interface CoreNetwork { chainId: number; rpcUrl: string; bundlerUrl: string }
+export interface CoreNetwork {
+  chainId: number; rpcUrl: string; bundlerUrl: string;
+  /** R5: backup RPCs of chain 19480, used by the core's log scan when the main RPC fails or rate limits. */
+  rpcFallbackUrls?: string[];
+  /** R5: extra bundlers tried after bundlerUrl. */
+  bundlerUrls?: string[];
+}
 
 export interface CoreDeps {
   storage: StorageAdapter;
