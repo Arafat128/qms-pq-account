@@ -26,6 +26,7 @@ function parseRec(v: unknown): LeafRec | null {
 export function signedFromRecords(root: string, copies: unknown[]): SignedLeaves {
   const want = root.toLowerCase().replace(/^0x/, "");
   const leaves = new Set<number>();
+  const hashes: Record<number, string> = {};
   let epoch: number | null = null, found = 0;
   for (const c of copies) {
     const r = parseRec(c);
@@ -35,9 +36,15 @@ export function signedFromRecords(root: string, copies: unknown[]): SignedLeaves
     for (const k of Object.keys(r.signed as Record<string, unknown>)) {
       const q = Number(k);
       if (Number.isInteger(q) && q >= 0 && q < 1024) leaves.add(q);
+      // R4-03: keep the userOpHash this wallet bound to the leaf; copies that disagree make it unattributable.
+      if (Number.isInteger(q) && q >= 0 && q < 1024) {
+        const v = (r.signed as Record<string, unknown>)[k];
+        const h = typeof v === "string" ? v.toLowerCase() : "conflict";
+        hashes[q] = hashes[q] === undefined || hashes[q] === h ? h : "conflict";
+      }
     }
   }
-  return { known: found > 0, leaves: [...leaves].sort((a, b) => a - b), epoch };
+  return { known: found > 0, leaves: [...leaves].sort((a, b) => a - b), epoch, hashes };
 }
 
 /** Signed leaves of the key whose root is active on chain. known=false when no readable record exists. */

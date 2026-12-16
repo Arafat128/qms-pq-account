@@ -8,7 +8,7 @@ import {
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { ChromeStorageAdapter } from "./storageAdapter";
-import { createWatchChain, withLeaves } from "../core/watchChain";
+import { createWatchChain, foreignByHash, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
 import {
   acknowledgeBurn, alertKey, chainKeyIdMissing, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
@@ -626,6 +626,16 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
   } else if (!scanFailed) {
     // Locked: the core has no session, so read the same leaf records from storage.
     signed = await readSignedLeaves(acct.root);
+    // R4-03: a used leaf this wallet bound counts as ours only if the UserOp that landed on it carries the userOpHash
+    // this wallet bound. If the landed ops cannot be read, keep the previous leaf-burn state (as for a failed scan).
+    if (signed.known && used && used.some((q) => signed!.leaves.includes(q))) {
+      try {
+        signed = { ...signed, foreign: foreignByHash(used, signed, await watchChainReader.readLandedUserOps(t.address), acct.epoch) };
+      } catch (e) {
+        scanFailed = true;
+        console.warn("watch landed UserOp read failed", String((e as Error)?.message ?? e));
+      }
+    }
   }
   let watch = locked
     ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed)

@@ -54,8 +54,10 @@ export interface WatchChain {
  */
 export interface SignedLeaves {
   known: boolean; leaves: number[]; epoch: number | null;
-  /** Unlocked path (core getLeafUsage): usedOnChain minus signedHere, as the core computed it. */
+  /** Unlocked path (core getLeafUsage) and locked path (R4-03 hash attribution): used leaves this wallet cannot vouch for. */
   foreign?: number[];
+  /** R4-03 locked path: leaf -> userOpHash (hex, no 0x) this wallet bound to it. */
+  hashes?: Record<number, string>;
 }
 
 /**

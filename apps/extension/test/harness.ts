@@ -32,12 +32,13 @@ function area() {
 export interface Hooks {
   leafScanError: Error | null;
   accountReadError: Error | null;
+  landedReadError: Error | null;
 }
 
 export async function boot(opts: { jitter?: boolean } = {}) {
   vi.resetModules();
   const net = new FakeNet();
-  const hooks: Hooks = { leafScanError: null, accountReadError: null };
+  const hooks: Hooks = { leafScanError: null, accountReadError: null, landedReadError: null };
   const listeners = { message: [] as Listener[], alarm: [] as Listener[], button: [] as Listener[], click: [] as Listener[] };
   const notifications: { id: string; title: string; message: string }[] = [];
   const cleared: string[] = [];
@@ -92,6 +93,10 @@ export async function boot(opts: { jitter?: boolean } = {}) {
           return used.flatMap((u: boolean, q: number) => (u ? [q] : []));
         },
         readLeafUsage: (address: string, epoch: number, qs: number[]) => leaves(address, epoch, qs),
+        async readLandedUserOps(address: string) {
+          if (hooks.landedReadError) throw hooks.landedReadError;
+          return net.landedUserOps(address as Address);
+        },
         async read(address: string) {
           const a = await account(address);
           if (!a) return null;
