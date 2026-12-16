@@ -34,7 +34,15 @@ export interface ChainReader {
    * provide it, the core refuses to sign (PREFUND_UNAVAILABLE) instead of skipping the prefund check.
    */
   accountFunds?(account: Address): Promise<AccountFunds>;
+  /**
+   * R4-03: every UserOp the EntryPoint included for this account (UserOperationEvent logs), so a used leaf can be
+   * attributed to the exact userOpHash that landed on it. Optional: a reader without it cannot attribute by hash.
+   */
+  landedUserOps?(account: Address): Promise<LandedUserOp[]>;
 }
+
+/** One included UserOp, from the EntryPoint's UserOperationEvent(userOpHash, sender, paymaster, nonce, success, ...). */
+export interface LandedUserOp { userOpHash: Hex; nonce: bigint; success: boolean; blockNumber: bigint }
 
 /** A-02: kept apart because the EntryPoint takes the prefund from the deposit first, but value only ever comes from the balance. */
 export interface AccountFunds { balance: bigint; deposit: bigint }
@@ -215,14 +223,83 @@ const big = (h: unknown, what: string): bigint => {
   return BigInt(h);
 };
 
+/** keccak256("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)") */
+export const USER_OPERATION_EVENT_TOPIC: Hex = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
+/** Blocks per eth_getLogs request; halved when the endpoint refuses a range or a response. */
+const LOG_RANGE_BLOCKS = 50_000n;
+const RANGE_REFUSED = /range|too many|limit|exceed|more than|too large|response size|query timeout|timed out/i;
+
+interface RawLog { address?: string; topics?: string[]; data?: string; blockNumber?: string; removed?: boolean }
+interface LandedCache { scannedTo: bigint; scannedHash: string; logs: LandedUserOp[] }
+
 export class RpcChainReader implements ChainReader {
   private readonly rpc: JsonRpc;
   private readonly entryPoint: Address;
+  /** R4-03: per account, logs up to a scanned block, so later calls only read newer blocks. Memory only. */
+  private readonly landedCache = new Map<string, LandedCache >();
   private readonly factory: Address;
   constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}) {
     this.rpc = new JsonRpc(url, fetchFn, "CHAIN", retry);
     this.entryPoint = entryPoint;
     this.factory = factory;
+  }
+
+  private async logsIn(account: Address, from: bigint, to: bigint, span: bigint): Promise<LandedUserOp[]> {
+    const out: LandedUserOp[] = [];
+    const senderTopic = "0x" + "0".repeat(24) + account.slice(2).toLowerCase();
+    for (let start = from; start <= to; ) {
+      const end = start + span - 1n < to ? start + span - 1n : to;
+      let logs: RawLog[];
+      try {
+        logs = await this.rpc.call<RawLog[]>("eth_getLogs", [{
+          address: this.entryPoint, fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16),
+          topics: [USER_OPERATION_EVENT_TOPIC, null, senderTopic],
+        }]);
+      } catch (e) {
+        if (span > 1n && e instanceof WalletError && RANGE_REFUSED.test(e.message)) {
+          out.push(...await this.logsIn(account, start, to, span / 2n));
+          return out;
+        }
+        throw e;
+      }
+      if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
+      for (const l of logs) {
+        if (l.removed) continue;
+        const t = l.topics ?? [];
+        if (t.length < 3 || String(t[0]).toLowerCase() !== USER_OPERATION_EVENT_TOPIC || String(t[2]).toLowerCase() !== senderTopic) continue;
+        if (String(l.address ?? this.entryPoint).toLowerCase() !== this.entryPoint.toLowerCase()) continue;
+        if (typeof l.data !== "string" || l.data.length < 2 + 128 || !/^0x[0-9a-fA-F]{64}$/.test(String(t[1]))) throw new WalletError("CHAIN", "malformed UserOperationEvent log");
+        out.push({
+          userOpHash: String(t[1]).toLowerCase() as Hex,
+          nonce: BigInt("0x" + l.data.slice(2, 66)),
+          success: BigInt("0x" + l.data.slice(66, 130)) !== 0n,
+          blockNumber: typeof l.blockNumber === "string" ? BigInt(l.blockNumber) : 0n,
+        });
+      }
+      start = end + 1n;
+    }
+    return out;
+  }
+
+  /**
+   * R4-03: UserOperationEvent logs of this account from block 0 to the latest block, in block-range chunks. Earlier
+   * results are reused while the block they were scanned to is unchanged (same hash); only newer blocks are read.
+   */
+  async landedUserOps(account: Address): Promise<LandedUserOp[]> {
+    const key = account.toLowerCase();
+    const head = await this.rpc.call<{ number: Hex; hash: Hex }>("eth_getBlockByNumber", ["latest", false]);
+    const latest = BigInt(head.number);
+    const c = this.landedCache.get(key);
+    let logs: LandedUserOp[] = [];
+    let from = 0n;
+    if (c && c.scannedTo <= latest) {
+      const b = await this.rpc.call<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
+      if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
+    }
+    if (from <= latest) logs.push(...await this.logsIn(account, from, latest, LOG_RANGE_BLOCKS));
+    const at = from <= latest ? head : await this.rpc.call<{ hash: Hex }>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
+    this.landedCache.set(key, { scannedTo: latest, scannedHash: String(at.hash).toLowerCase(), logs });
+    return logs.map((l) => ({ ...l }));
   }
 
   async chainId(): Promise<number> { return Number(BigInt(await this.rpc.call<Hex>("eth_chainId", []))); }
