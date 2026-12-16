@@ -30,8 +30,8 @@ export interface ChainReader {
   /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
   spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
   /**
-   * Optional. The account's native balance and its EntryPoint deposit, separately.
-   * When absent, the core skips its prefund check.
+   * The account's native balance and its EntryPoint deposit, separately. Required in practice: when a reader does not
+   * provide it, the core refuses to sign (PREFUND_UNAVAILABLE) instead of skipping the prefund check.
    */
   accountFunds?(account: Address): Promise<AccountFunds>;
 }

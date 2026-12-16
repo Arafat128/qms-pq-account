@@ -700,11 +700,12 @@ export class WalletCore {
    * Prefund check: the EntryPoint takes up to totalGas x maxFeePerGas from the account's deposit first and asks the
    * account's balance only for the rest, while any value the call sends can only come from the balance (A-02). So the
    * balance must cover max(0, prefund - deposit) + value. Refuses before signing when it does not, so no leaf is spent
-   * on an op the EntryPoint would reject (AA21) or whose transfer would revert. Skipped when the chain reader cannot
-   * report funds.
+   * on an op the EntryPoint would reject (AA21) or whose transfer would revert. Runs for every mode, cancels included
+   * (cancels skip gas estimation, so this is their only funds check). Fails closed (PREFUND_UNAVAILABLE) when the chain
+   * reader cannot report funds (D-02 / A-04).
    */
   private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<void> {
-    if (typeof this.chain.accountFunds !== "function") return;
+    if (typeof this.chain.accountFunds !== "function") fail("PREFUND_UNAVAILABLE", "the chain reader cannot report the account's balance and EntryPoint deposit, so the prefund check cannot run; nothing was signed");
     const prefund = totalGas * maxFeePerGas;
     const f = await this.chain.accountFunds(account);
     if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");

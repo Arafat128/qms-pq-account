@@ -205,3 +205,43 @@ describe("A-02: RpcChainReader.accountFunds keeps balance and deposit apart", ()
     expect(await c.accountFunds("0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a")).toEqual({ balance: 100n, deposit: 7n });
   });
 });
+
+describe("D-02 / A-04: the prefund check fails closed and also guards cancels", () => {
+  const noFunds = (net: FakeNet) => { (net as any).accountFunds = undefined; };
+
+  it("refuses a send with PREFUND_UNAVAILABLE, without signing, when the reader has no accountFunds", async () => {
+    const { net, w, a } = await setup();
+    noFunds(net);
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("PREFUND_UNAVAILABLE");
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+  });
+
+  it("refuses a cancel with PREFUND_UNAVAILABLE, without burning a cancel leaf, when the reader has no accountFunds", async () => {
+    const { net, w, a, acct } = await setup();
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    noFunds(net);
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    expect(await code(w.cancelRotation(a.id))).toBe("PREFUND_UNAVAILABLE");
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+  });
+
+  it("refuses an underfunded cancel (tight limits) before signing, and sends it once funded", async () => {
+    const { net, w, a, acct } = await setup();
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    const tight = (320_000n + 60_000n + 60_000n) * net.maxFee;
+    let funds = { balance: 0n, deposit: tight - 1n };
+    (net as any).accountFunds = async () => funds;
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    const e = await w.cancelRotation(a.id).catch((x) => x);
+    expect(e.code).toBe("CHAIN");
+    expect(e.message).toMatch(/insufficient funds/);
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+    funds = { balance: 0n, deposit: tight };
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
+    expect(acct.pending).toBeNull();
+  });
+});
