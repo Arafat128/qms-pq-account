@@ -326,3 +326,30 @@ describe("A-05: the committed bundler config matches the core's per-UserOp limit
     expect(MAX_GAS_PER_OP).toBe(7_000_000n);
   });
 });
+
+describe("A-06: the bundler fee floor is re-checked right before the leaf is reserved", () => {
+  it("refuses with FEE_CHANGED, without signing, when maxFeePerGas or the priority fee rose after the quote", async () => {
+    for (const bump of [{ maxFeePerGas: 1_100_000_000n, maxPriorityFeePerGas: 1_000_000_000n }, { maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000_001n }]) {
+      const { net, w, a } = await setup();
+      let calls = 0;
+      net.gasPrice = async () => (++calls === 1 ? { maxFeePerGas: net.maxFee, maxPriorityFeePerGas: net.maxFee } : bump);
+      const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("FEE_CHANGED");
+      expect(calls).toBe(2);
+      expect(net.sent.length).toBe(before);
+      expect((await w.getLeafStatus(a.id)).used).toBe(next);
+    }
+  });
+
+  it("also guards cancels, and sends normally when the price is unchanged or lower", async () => {
+    const { net, w, a, acct } = await setup();
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    let calls = 0;
+    net.gasPrice = async () => (++calls === 1 ? { maxFeePerGas: net.maxFee, maxPriorityFeePerGas: net.maxFee } : { maxFeePerGas: net.maxFee * 2n, maxPriorityFeePerGas: net.maxFee });
+    const next = (await w.getLeafStatus(a.id)).used;
+    expect(await code(w.cancelRotation(a.id))).toBe("FEE_CHANGED");
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+    net.gasPrice = async () => ({ maxFeePerGas: net.maxFee, maxPriorityFeePerGas: net.maxFee });
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
+  });
+});

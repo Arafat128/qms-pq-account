@@ -188,6 +188,12 @@ function randomSkip(span: number, base: number): number {
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
 
+const fee = (v: unknown, what: string): bigint => {
+  if (typeof v === "bigint") return v;
+  try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }
+  return fail("ZERO_FEE", "bundler returned an invalid " + what + "; nothing was signed");
+};
+
 /**
  * Re-derive key roles once the chain-trusted key is known. Older keys can never sign again, so their seeds are
  * wiped. Keys of the following epoch keep their seed (newest is pending) so a rotation in flight can still land.
@@ -625,11 +631,6 @@ export class WalletCore {
     const price = await this.bundler.gasPrice();
     // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster, and a later deployment may reject it even with one.
     // The core never attaches a paymaster, and refuses a zero fee unconditionally, so the guard holds either way.
-    const fee = (v: unknown, what: string): bigint => {
-      if (typeof v === "bigint") return v;
-      try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }
-      return fail("ZERO_FEE", "bundler returned an invalid " + what + "; nothing was signed");
-    };
     const maxFeePerGas = fee(price?.maxFeePerGas, "maxFeePerGas");
     const maxPriorityFeePerGas = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
     if (maxFeePerGas <= 0n) fail("ZERO_FEE", "bundler quoted maxFeePerGas " + maxFeePerGas + "; the account rejects zero-fee UserOps, nothing was signed");
@@ -801,6 +802,13 @@ export class WalletCore {
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
         await this.ensurePendingKey(a);
         warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
+      }
+      // A-06: the bundler rejects an op whose fees are below its current floor, after the leaf is signed. Re-read the
+      // quote right before reserving the leaf and refuse (FEE_CHANGED) if it rose above what this op pays.
+      const again = await this.bundler.gasPrice();
+      const nowFee = fee(again?.maxFeePerGas, "maxFeePerGas"), nowTip = fee(again?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
+      if (nowFee > draft.maxFeePerGas || nowTip > draft.maxPriorityFeePerGas) {
+        fail("FEE_CHANGED", "the bundler's gas price rose from " + draft.maxFeePerGas + " to " + nowFee + " wei maxFeePerGas (priority " + draft.maxPriorityFeePerGas + " to " + nowTip + "); nothing was signed. Retry to use the new price.");
       }
       const signed = await withLock("leaf:" + root, async () => {
         const q = cancelOnly ? await s.leaves.claimCancelLeaf(root, p0Leaf)
