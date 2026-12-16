@@ -49,10 +49,10 @@ describe("QMS-03: the extension runs the real wallet core", () => {
 
   it("forwards accountFunds to the core chain reader so the prefund check runs", async () => {
     const seen: string[] = [];
-    const fake = { accountFunds: async (a: string) => { seen.push(a); return 7n; } };
+    const fake = { accountFunds: async (a: string) => { seen.push(a); return { balance: 7n, deposit: 3n }; } };
     const r = new SettingsChainReader(() => fake as never);
     expect(typeof r.accountFunds).toBe("function");
-    expect(await r.accountFunds("0xabc" as never)).toBe(7n);
+    expect(await r.accountFunds("0xabc" as never)).toEqual({ balance: 7n, deposit: 3n });
     expect(seen).toEqual(["0xabc"]);
   });
 

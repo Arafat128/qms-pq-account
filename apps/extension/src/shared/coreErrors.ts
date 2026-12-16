@@ -10,6 +10,8 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   ROLLBACK_DETECTED: "This wallet's key counter was behind the chain, usually because another device or an older copy of this wallet signed. Nothing was signed, and the wallet has skipped past the used keys. Review the transaction and send again.",
   BACKUP_REQUIRED: "A new signing key is ready, but your backup doesn't contain it yet. Download a fresh encrypted backup, then continue the rotation.",
   DAILY_LIMIT: "This amount is more than the account can still send today. Nothing was signed. Send less, or wait for the limit to reset at 00:00 UTC.",
+  PREFUND_UNAVAILABLE: "The wallet couldn't check this account's balance and deposit, so nothing was signed. Check your connection or the RPC setting, then try again.",
+  FEE_CHANGED: "The network fee changed while this transaction was being prepared, so nothing was signed. Review it and send again.",
   ZERO_FEE: "The bundler quoted a zero network fee, which this account refuses. Nothing was signed. Try again shortly, or check the bundler setting.",
   CANCEL_GAS_CAPPED: "Network fees are too high for this account's gas cap right now, so the cancel wasn't signed. Retry shortly, or top up the account or use a sponsor.",
   GAS_LIMIT: "This transaction needs more gas than the bundler allows for one transaction, so nothing was signed. Try again later or contact support.",

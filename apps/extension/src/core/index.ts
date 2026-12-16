@@ -45,7 +45,7 @@ export class SettingsChainReader implements CoreChainReader {
   latestTimestamp() { return this.c().latestTimestamp(); }
   spendRoom(...a: Parameters<CoreChainReader["spendRoom"]>) { return this.c().spendRoom(...a); }
   spendInfo(...a: Parameters<CoreChainReader["spendInfo"]>) { return this.c().spendInfo(...a); }
-  /** Balance plus EntryPoint deposit, so the core's prefund check runs before signing. */
+  /** Native balance and EntryPoint deposit, kept apart (AccountFunds), so the core's prefund check runs before signing. */
   accountFunds(account: Parameters<NonNullable<CoreChainReader["accountFunds"]>>[0]) {
     const c = this.c();
     return c.accountFunds ? c.accountFunds(account) : Promise.reject(new Error("chain reader has no accountFunds"));
