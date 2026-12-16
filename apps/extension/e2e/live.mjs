@@ -149,7 +149,7 @@ try {
   const item = (act?.items ?? act ?? []).find?.((x) => x.kind === "send");
   summary.txHash = item?.txHash ?? null; summary.userOpHash = item?.userOpHash ?? null;
   check("first send confirmed on chain", title.includes("Confirmed") && !!summary.txHash, title + " tx=" + summary.txHash);
-  const code = await rpc("eth_getCode", [v0.address, "latest"]);
+  const code = await rpc("eth_getCode", [summary.address, "latest"]);
   check("account deployed by the first send", typeof code === "string" && code.length > 4);
 
   await tid(pop, "tab-home").click();
