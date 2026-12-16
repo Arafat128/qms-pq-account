@@ -14,3 +14,4 @@ node_modules/
 web/dist/
 bundler/*.log
 signer/service*.log
+signer/backups/

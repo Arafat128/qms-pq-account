@@ -16,7 +16,7 @@ function writeAtomic(path: string, data: string | Buffer, mode = 0o600): void {
   renameSync(tmp, path);
 }
 
-interface LogEntry { at: string; next: number; leaf?: number; msg?: string }
+interface LogEntry { at: string; next: number; leaf?: number; msg?: string; restored?: boolean }
 
 /** Append one line and fsync it. The log is never rewritten, so it survives a restored or rolled-back state.json. */
 function appendDurable(path: string, line: string): void {
@@ -121,6 +121,19 @@ export class LmsKeystore {
       for (const e of entries) if (e.leaf !== undefined && e.msg) s.signed[e.leaf] = e.msg;
       writeAtomic(p, JSON.stringify(s, null, 1));
       return { next: s.next, signed: Object.keys(s.signed).length };
+    });
+  }
+
+  /** Used only by backup restore on a freshly generated directory: install the recorded history and a counter that only moves forward. */
+  adoptState(signed: Record<string, string>, next: number, log: string): number {
+    return withLock(this.dir, () => {
+      const cur: StateFile = JSON.parse(readFileSync(join(this.dir, "state.json"), "utf8"));
+      if (cur.next !== 0 || Object.keys(cur.signed).length || existsSync(join(this.dir, "state.log"))) throw new Error("adoptState only applies to a fresh key directory");
+      if (!Number.isInteger(next) || next < 0 || next > this.capacity) throw new Error("invalid leaf counter");
+      if (log) appendDurable(join(this.dir, "state.log"), log.endsWith("\n") ? log : log + "\n");
+      const s: StateFile = { version: 1, root: this.key.root, next: Math.max(next, this.logHighWater()), signed: { ...signed } };
+      this.writeState(s, { restored: true });
+      return s.next;
     });
   }
 

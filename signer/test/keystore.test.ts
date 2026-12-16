@@ -94,3 +94,26 @@ test("the mirror log in LMS_STATE_BACKUP_DIR also blocks a rollback when the loc
     assert.throws(() => k.reserve(), /state rollback detected/);
   } finally { delete process.env.LMS_STATE_BACKUP_DIR; }
 });
+
+test("encrypted backup round-trips, rejects a wrong passphrase and never moves the counter backwards", async () => {
+  const { createBackup, decryptBackup, restoreBackup } = await import("../src/backup.ts");
+  const src = fresh();
+  const q = src.reserve();
+  src.sign(q, m1);
+  const pass = "correct horse battery staple";
+  const blob = createBackup(src.dir, pass);
+  assert.equal(blob.includes(Buffer.from(testSeed("ks").toString("hex"))), false);
+  assert.throws(() => decryptBackup(blob, "wrong passphrase!!"), /wrong passphrase/);
+  const tampered = Buffer.from(blob); tampered[40] ^= 1;
+  assert.throws(() => decryptBackup(tampered, pass), /wrong passphrase or corrupted/);
+  assert.throws(() => createBackup(src.dir, "short"), /at least/);
+
+  const dir = mkdtempSync(join(tmpdir(), "lms-restore-"));
+  const r = restoreBackup(blob, pass, dir, 7);
+  assert.deepEqual([r.backupNext, r.next], [1, 7]);
+  const restored = LmsKeystore.open(dir);
+  assert.equal(restored.status().next, 7);
+  assert.throws(() => restored.sign(0, m2), /already signed a different message/);
+  assert.equal(restored.reserve(), 7);
+  assert.throws(() => restoreBackup(blob, pass, dir), /already exists/);
+});
