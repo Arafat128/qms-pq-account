@@ -517,7 +517,7 @@ async function localAccounts(): Promise<LocalAccount[]> {
       // B-04: keyHeld only means something once the account is deployed. A chain key identifier of all zeros is not a
       // real chain state; only then does a leaf record for the chain root on this device count as "held" (test chains).
       // A real key someone else activated has a non-zero I and a root this wallet never created, so it is still foreign.
-      keyHeldKnown: status.deployed && (status.keyHeld || !chainKeyUnidentified(await watchChainReader.readAccount(a.address).catch(() => null))),
+      keyHeldKnown: status.deployed && (status.keyHeld || !(await chainKeyUnidentified(await watchChainReader.readAccount(a.address).catch(() => null)))),
     });
   }
   return out;
