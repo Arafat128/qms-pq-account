@@ -8,6 +8,10 @@ interface Status {
   account: string; chainId: number; explorer: string; balance: string; deposit: string; keyEpoch: number;
   keyMatchesChain: boolean; leaves: { used: number; capacity: number }; bundlerOnline: boolean; history: Op[];
 }
+interface Bench {
+  cap: number; verificationGasLimit: number; rows: { label: string; gas: number; kind: "ref" | "opt" | "worst" }[];
+  samples: { local: number; qms: number }; live: { ops: number; mean: number; min: number; max: number } | null;
+}
 type Phase = { kind: "idle" } | { kind: "sending" } | { kind: "done"; op: Op } | { kind: "error"; message: string };
 
 const short = (h: string, n = 6) => `${h.slice(0, n + 2)}…${h.slice(-4)}`;
@@ -21,6 +25,7 @@ export function App() {
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("0.0001");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  const [bench, setBench] = useState<Bench | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -30,6 +35,10 @@ export function App() {
       setLoadError(false);
     } catch { setLoadError(true); }
   }, []);
+
+  useEffect(() => {
+    fetch("/api/benchmark").then((r) => (r.ok ? r.json() : null)).then(setBench).catch(() => setBench(null));
+  }, [status?.history.length]);
 
   useEffect(() => { refresh(); const t = setInterval(refresh, 15000); return () => clearInterval(t); }, [refresh]);
 
@@ -127,6 +136,28 @@ export function App() {
           </ol>
         </div>
       </section>
+
+      {bench && (
+        <section className="card" data-testid="benchmark">
+          <div className="label">Gas benchmark · signature verification</div>
+          <p className="meta">Mean execution gas per signature (randomizer grinding 256). The dashed line is the 500,000 ERC-7562
+            verification cap; the bundler gives each operation {fmt(bench.verificationGasLimit)}.</p>
+          <div className="bench">
+            {bench.rows.map((r) => (
+              <div className="brow" key={r.label}>
+                <span>{r.label}</span>
+                <div className="btrack">
+                  <div className={`bfill ${r.kind}`} style={{ width: `${Math.min(100, (r.gas / bench.cap) * 100)}%` }} />
+                  <i className="cap" />
+                </div>
+                <span className="mono r">{fmt(r.gas)}</span>
+              </div>
+            ))}
+          </div>
+          <p className="meta">Local: Foundry, {bench.samples.local} signatures. QMS: live <span className="mono">eth_call</span> on QMS Testnet 2, {bench.samples.qms} signatures.
+            {bench.live && <> Live operations on this account cost {fmt(bench.live.mean)} gas per transaction on average ({fmt(bench.live.min)}–{fmt(bench.live.max)}, {bench.live.ops} ops, signature calldata included).</>}</p>
+        </section>
+      )}
 
       <section className="card">
         <div className="label">Activity</div>

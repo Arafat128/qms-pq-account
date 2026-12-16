@@ -58,7 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
 export interface OpRecord {
   label: string; via: "bundler" | "self-bundled"; leaf: number; userOpHash: Hex; tx: Hex; block?: number;
-  receiptGasUsed?: number; userOpActualGasUsed: number; actualGasCostWei: string; success: boolean; at?: string;
+  receiptGasUsed?: number; userOpActualGasUsed: number; actualGasCostWei: string; success: boolean; at?: string; deployedAccount?: boolean;
 }
 
 type Unpacked = {

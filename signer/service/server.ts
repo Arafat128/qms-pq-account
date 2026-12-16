@@ -12,6 +12,28 @@ const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:$
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
 
 const wallet = new PQWallet();
+const VERIFICATION_CAP = 500_000;
+
+function benchmark() {
+  const read = (f: string) => JSON.parse(readFileSync(join(ROOT_DIR, "gas-report", f), "utf8"));
+  const local = read("local.json"), node = read("node.json");
+  const qms = node.target_qms_grind_256;
+  const live = wallet.history().filter((o) => o.success && !o.deployedAccount && o.receiptGasUsed);
+  const gas = live.map((o) => o.receiptGasUsed as number);
+  return {
+    cap: VERIFICATION_CAP,
+    verificationGasLimit: 300_000,
+    rows: [
+      { label: "Reference verifier (before optimization)", gas: local.grind_256.verifier_ref.mean, kind: "ref" },
+      { label: "Optimized verifier", gas: local.grind_256.verifier_asm.mean, kind: "opt" },
+      { label: "Optimized verifier on QMS Testnet 2", gas: qms.verifier_asm.mean, kind: "opt" },
+      { label: "validateUserOp on QMS Testnet 2", gas: qms.validateUserOp_frame_est.mean, kind: "opt" },
+      { label: "Verifier worst case (any signature)", gas: local.grind_1.fit_verifier_asm.worst_case_990_steps, kind: "worst" },
+    ],
+    samples: { local: local.grind_256.verifier_asm.n ?? 64, qms: qms.verifier_asm.n },
+    live: gas.length ? { ops: gas.length, mean: Math.round(gas.reduce((a, b) => a + b, 0) / gas.length), min: Math.min(...gas), max: Math.max(...gas) } : null,
+  };
+}
 
 function json(res: ServerResponse, code: number, body: unknown) {
   res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
@@ -48,6 +70,7 @@ function serveStatic(req: IncomingMessage, res: ServerResponse) {
 createServer(async (req, res) => {
   try {
     if (req.url === "/api/status" && req.method === "GET") return json(res, 200, await wallet.status());
+    if (req.url === "/api/benchmark" && req.method === "GET") return json(res, 200, benchmark());
     if (req.url === "/api/send" && req.method === "POST") {
       const origin = req.headers.origin;
       if (!origin || !ALLOWED_ORIGINS.has(origin)) return json(res, 403, { error: "Requests are only accepted from the local app." });

@@ -12,6 +12,7 @@ const browser = await chromium.launch({ channel, headless: true });
 const page = await browser.newPage({ viewport: { width: 1280, height: 980 }, deviceScaleFactor: 1 });
 await page.goto(URL, { waitUntil: "networkidle" });
 await page.getByText("Bundler online").waitFor({ timeout: 30000 });
+await page.getByTestId("benchmark").waitFor({ timeout: 15000 });
 await page.screenshot({ path: `${out}demo-overview.png`, fullPage: true });
 if (process.argv.includes("--send")) {
   await page.getByRole("button", { name: "No-op call" }).click();
