@@ -59,7 +59,7 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     let funds = 0n;
     (net as any).accountFunds = async () => ({ balance: funds, deposit: 0n });
     const err = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((e) => e);
-    expect(err.code).toBe("CHAIN");
+    expect(err.code).toBe("INSUFFICIENT_FUNDS");
     expect(err.message).toMatch(/insufficient funds/);
     expect(net.sent.length).toBe(0);
     expect((await w.getLeafStatus(a.id)).used).toBe(0);
@@ -67,7 +67,7 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
     const { w: w2, a: a2, net: net2 } = await fresh();
     (net2 as any).accountFunds = async () => ({ balance: 6_290_012n * 1_000_000_000n, deposit: 0n }); // one wei short of prefund + value
-    expect(await code(w2.buildAndSend({ accountId: a2.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    expect(await code(w2.buildAndSend({ accountId: a2.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     expect(net2.sent.length).toBe(0);
   });
 });

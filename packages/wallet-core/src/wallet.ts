@@ -1101,13 +1101,17 @@ export class WalletCore {
     const own = totalGas * maxFeePerGas;
     const pend = await this.pendingCharges(account, chainEpoch, exclude);
     const prefund = own + pend.prefund;
-    const f = await readFunds!(account);
-    if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");
+    let f: { balance: bigint; deposit: bigint };
+    try { f = await readFunds!(account); } catch (e) {
+      if (e instanceof CoreError && (e.code === "LOCKED" || e.code === "CORRUPTED" || e.code === "PREFUND_UNAVAILABLE")) throw e;
+      return fail("PREFUND_UNAVAILABLE", "balance unavailable: the account's balance and EntryPoint deposit could not be read (" + (e instanceof Error ? e.message : String(e)) + "); nothing was signed");
+    }
+    if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("PREFUND_UNAVAILABLE", "balance unavailable: the chain reader returned invalid account funds; nothing was signed");
     const allValue = value + pend.value;
     const fromBalance = prefund > f.deposit ? prefund - f.deposit : 0n;
     const needed = fromBalance + allValue;
     if (f.balance < needed) {
-      fail("CHAIN", "insufficient funds: the account's balance is " + f.balance + " wei (EntryPoint deposit " + f.deposit + " wei), but this UserOp needs "
+      fail("INSUFFICIENT_FUNDS", "insufficient funds: the account's balance is " + f.balance + " wei (EntryPoint deposit " + f.deposit + " wei), but this UserOp needs "
         + needed + " wei from the balance (" + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei" + (pend.prefund > 0n ? " plus pending sends" : "") + ", " + (prefund - fromBalance) + " of it from the deposit"
         + (allValue > 0n ? ", plus " + allValue + " wei value, which the deposit cannot pay" : "")
         + (pend.prefund + pend.value > 0n ? "; includes " + pend.prefund + " wei prefund and " + pend.value + " wei value of this wallet's sends that are still pending" : "") + "); nothing was signed");
@@ -1178,7 +1182,7 @@ export class WalletCore {
         const c = await this.checkPrefund(a.address, p.totalGas, p.draft.maxFeePerGas, value, p.cs.epoch);
         prefund = { ok: true, balanceWei: c.balance, depositWei: c.deposit, neededFromBalanceWei: c.neededFromBalance, pendingPrefundWei: c.pendingPrefund, pendingValueWei: c.pendingValue };
       } catch (e) {
-        if (!(e instanceof CoreError) || !(e.code === "CHAIN" || e.code === "PREFUND_UNAVAILABLE")) throw e;
+        if (!(e instanceof CoreError) || !(e.code === "CHAIN" || e.code === "PREFUND_UNAVAILABLE" || e.code === "INSUFFICIENT_FUNDS")) throw e;
         prefund = { ok: false, code: e.code, message: e.message };
       }
       return {

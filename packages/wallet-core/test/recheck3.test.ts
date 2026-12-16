@@ -172,7 +172,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     (net as any).accountFunds = async () => ({ balance: 0n, deposit: 10n ** 18n });
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 5n * 10n ** 16n }).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/deposit cannot pay/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -184,7 +184,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     const deposit = prefund / 3n;
     let balance = prefund - deposit + value - 1n;
     (net as any).accountFunds = async () => ({ balance, deposit });
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value }))).toBe("INSUFFICIENT_FUNDS");
     balance += 1n;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value })).status).toBe("included");
   });
@@ -193,7 +193,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
     const { net, w, a, prefund } = await deployed();
     let balance = 99n;
     (net as any).accountFunds = async () => ({ balance, deposit: prefund * 2n });
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n }))).toBe("INSUFFICIENT_FUNDS");
     balance = 100n;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n })).status).toBe("included");
   });
@@ -201,7 +201,7 @@ describe("A-02: the EntryPoint deposit pays gas, never value", () => {
   it("fails closed on a reader that still returns one combined number", async () => {
     const { net, w, a } = await deployed();
     (net as any).accountFunds = async () => 10n ** 18n;
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("PREFUND_UNAVAILABLE");
   });
 });
 
@@ -250,7 +250,7 @@ describe("D-02 / A-04: the prefund check fails closed and also guards cancels", 
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.cancelRotation(a.id).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/insufficient funds/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -271,7 +271,7 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     expect(first.status).toBe("pending");
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((x) => x);
-    expect(e.code).toBe("CHAIN");
+    expect(e.code).toBe("INSUFFICIENT_FUNDS");
     expect(e.message).toMatch(/still pending/);
     expect(net.sent.length).toBe(before);
     expect((await w.getLeafStatus(a.id)).used).toBe(next);
@@ -286,13 +286,13 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
     (net as any).accountFunds = async () => ({ balance: ((q.maxCostWei + 1n) * 3n) / 2n, deposit: 0n });
     net.dropNext = 1;
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     const realNow = Date.now;
     try {
       Date.now = () => realNow() + 31 * 60_000;
-      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
       Date.now = () => realNow() + 30 * 24 * 3600_000;
-      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+      expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     } finally { Date.now = realNow; }
     const [p] = await w.pendingSends(a.id);
     net.markUsed(a.address, 0n, p.leaf);

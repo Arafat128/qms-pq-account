@@ -363,11 +363,18 @@ export class RpcChainReader implements ChainReader {
   }
 
   async accountFunds(account: Address): Promise<AccountFunds> {
-    const [bal, dep] = await Promise.all([
-      this.rpc.call<Hex>("eth_getBalance", [account, "latest"]),
-      this.rpc.call<Hex>("eth_call", [{ to: this.entryPoint, data: encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", args: [account] }) }, "latest"]),
-    ]);
-    return { balance: BigInt(bal), deposit: decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint };
+    // R5: a network, RPC or decoding failure here says nothing about the funds: typed PREFUND_UNAVAILABLE (balance
+    // unavailable), never a raw fetch error and never confused with real insufficient funds.
+    try {
+      const [bal, dep] = await Promise.all([
+        this.rpc.call<Hex>("eth_getBalance", [account, "latest"]),
+        this.rpc.call<Hex>("eth_call", [{ to: this.entryPoint, data: encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", args: [account] }) }, "latest"]),
+      ]);
+      return { balance: BigInt(bal), deposit: decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint };
+    } catch (e) {
+      if (e instanceof WalletError && e.code === "PREFUND_UNAVAILABLE") throw e;
+      throw new WalletError("PREFUND_UNAVAILABLE", "balance unavailable: " + (e instanceof Error ? e.message : String(e)) + "; nothing was signed");
+    }
   }
 
   async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {
