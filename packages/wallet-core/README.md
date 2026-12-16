@@ -175,5 +175,5 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
 npm install
 npm run typecheck && npx tsc -p tsconfig.test.json
 npm test                     # vitest: vault, leaf state, crash/rollback, backup, rotation, UserOp, LMS vectors
-QMS_ENV_FILE=../../.env node scripts/live-check.ts   # live check on QMS Testnet 2 through the local bundler
+npm run live                 # optional live check on QMS Testnet 2 (needs a funded testnet deployer; see scripts/live-check.ts)
 ```
