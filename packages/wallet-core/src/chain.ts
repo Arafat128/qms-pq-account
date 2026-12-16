@@ -1,7 +1,7 @@
-import { decodeFunctionResult, encodeFunctionData, getAddress, isHex, type Address, type Hex } from "viem";
+import { decodeAbiParameters, decodeFunctionResult, encodeFunctionData, getAddress, isHex, type Address, type Hex } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { BundlerRejection, BundlerUncertain, WalletError } from "./errors.ts";
-import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
+import { BundlerRejection, BundlerUncertain, CoreError, WalletError } from "./errors.ts";
+import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, handleOpsCalldata, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
 /** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
 export interface PendingRotation { I: Hex; root: Hex; executeAfter: number }
@@ -39,6 +39,45 @@ export interface ChainReader {
    * attributed to the exact userOpHash that landed on it. Optional: a reader without it cannot attribute by hash.
    */
   landedUserOps?(account: Address): Promise<LandedUserOp[]>;
+  /**
+   * R5: the latest block number. Optional: without it the core times censorship checks by receiptPollMs rounds.
+   */
+  blockNumber?(): Promise<bigint>;
+  /** R5: how many UserOps (any sender) the EntryPoint included from fromBlock on; tells censorship from a stalled chain. */
+  userOpsLandedSince?(fromBlock: bigint): Promise<number>;
+  /**
+   * R5: eth_call of EntryPoint.handleOps([op]) against the latest state, signature included. ok: the chain would accept
+   * the op now (so a bundler refusing it is censoring or applying its own policy); otherwise the EntryPoint's reason.
+   * Throws when the simulation itself could not run.
+   */
+  simulateHandleOps?(op: UserOperationV07): Promise<{ ok: true } | { ok: false; reason: string }>;
+}
+
+/**
+ * R5: the UserOperationEvent scan could not cover every block, so attribution is unknown (not safe, not foreign).
+ * scannedTo is the last block read completely (-1 when none).
+ */
+export class LogScanError extends CoreError {
+  readonly scannedTo: bigint;
+  /** @internal logs of the blocks that were read, so another endpoint can resume after scannedTo. */
+  readonly partial: LandedUserOp[];
+  constructor(message: string, scannedTo: bigint, partial: LandedUserOp[] = []) {
+    super("CHAIN", message);
+    this.scannedTo = scannedTo;
+    this.partial = partial;
+  }
+}
+
+/** R5: extra RpcChainReader settings. */
+export interface ChainReaderOptions {
+  /** Other RPC endpoints of the same chain, used for the log scan (and its head reads) when the main one fails. */
+  fallbackUrls?: string[];
+  /** A fallback is used only when it reports this chain id (default: the main endpoint's chain id). */
+  expectedChainId?: number;
+  /** Failed attempts per endpoint and chunk before moving to the next endpoint. Default 3. */
+  logRetries?: number;
+  /** Deadline of one eth_getLogs request, rate-limit backoff included. Default 20 000 ms. */
+  logDeadlineMs?: number;
 }
 
 /** One included UserOp, from the EntryPoint's UserOperationEvent(userOpHash, sender, paymaster, nonce, success, ...). */
@@ -59,6 +98,8 @@ export interface BundlerClient {
   estimate(op: UserOperationV07): Promise<GasEstimate>;
   send(op: UserOperationV07): Promise<Hex>;
   receipt(userOpHash: Hex): Promise<UserOpReceipt | null>;
+  /** R5: the lowest current quote among several bundlers (FailoverBundler). */
+  lowestGasPrice?(): Promise<GasPrice>;
 }
 
 type FetchFn = (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
@@ -81,6 +122,8 @@ const RATE_LIMITED = /rate limit|too many requests|HTTP 429/i;
 const MAX_DELAY_MS = 8000;
 
 class RateLimited extends Error {}
+export interface RpcErrorBody { message: string; code?: unknown; data?: unknown }
+class RpcErrorReply { readonly error: RpcErrorBody; constructor(error: RpcErrorBody) { this.error = error; } }
 
 /** ERC-4337 bundler rejection codes (EIP-7769): validation (-32500..-32507) and invalid fields (-32602). */
 const REJECTION_CODES = new Set([-32500, -32501, -32502, -32503, -32504, -32505, -32506, -32507, -32602]);
@@ -136,7 +179,7 @@ export class JsonRpc {
     } finally { clearTimeout(timer); }
   }
 
-  private async once<T>(method: string, params: unknown[], deadline: number): Promise<T> {
+  private async once<T>(method: string, params: unknown[], deadline: number, raw?: (e: RpcErrorBody) => T): Promise<T> {
     const left = deadline - this.o.now();
     if (left <= 0) throw this.timedOut(method);
     const res = await this.fetchWithin(JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }), Math.min(left, this.o.requestTimeoutMs), method);
@@ -149,6 +192,7 @@ export class JsonRpc {
     if (j?.error) {
       const m = String(j.error.message ?? "error");
       if (RATE_LIMITED.test(m)) throw new RateLimited();
+      if (raw && res.status === 200) return raw({ message: m, code: j.error.code, data: (j.error as { data?: unknown }).data });
       // R4-06: only an HTTP 200 JSON-RPC error that is an ERC-4337 rejection proves the bundler refused the op.
       if (send && res.status === 200 && definiteRejection(j.error.code, m)) throw new BundlerRejection(method + ": " + m, typeof j.error.code === "number" ? j.error.code : undefined);
       throw err(method + ": " + (res.ok ? "" : "HTTP " + res.status + ", ") + m);
@@ -174,6 +218,15 @@ export class JsonRpc {
     const deadline = this.o.now() + Math.max(this.o.deadlineMs, this.o.requestTimeoutMs);
     try { return await this.withBackoff(deadline, method, () => this.once<T>(method, params, deadline)); }
     catch (e) { if (e instanceof RateLimited) throw this.rateLimited(method); throw e; }
+  }
+
+  /** R5: like call, but a JSON-RPC error reply (HTTP 200) is returned instead of thrown (e.g. revert data of eth_call). */
+  async callOrError<T>(method: string, params: unknown[]): Promise<{ result: T } | { error: RpcErrorBody }> {
+    const deadline = this.o.now() + Math.max(this.o.deadlineMs, this.o.requestTimeoutMs);
+    try {
+      const r = await this.withBackoff(deadline, method, () => this.once<unknown>(method, params, deadline, (error) => new RpcErrorReply(error)));
+      return r instanceof RpcErrorReply ? { error: r.error } : { result: r as T };
+    } catch (e) { if (e instanceof RateLimited) throw this.rateLimited(method); throw e; }
   }
 
   /**
@@ -225,81 +278,211 @@ const big = (h: unknown, what: string): bigint => {
 
 /** keccak256("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)") */
 export const USER_OPERATION_EVENT_TOPIC: Hex = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
-/** Blocks per eth_getLogs request; halved when the endpoint refuses a range or a response. */
+/** Blocks per eth_getLogs request; halved when the endpoint refuses a range or a request fails, grown back after successes. */
 const LOG_RANGE_BLOCKS = 50_000n;
 const RANGE_REFUSED = /range|too many|limit|exceed|more than|too large|response size|query timeout|timed out/i;
+/** Smallest chunk a failing (not range-refused) request is shrunk to before the endpoint counts as failed. */
+const MIN_RETRY_SPAN = 1_000n;
+/** FailedOp(uint256,string) and FailedOpWithRevert(uint256,string,bytes) selectors. */
+const FAILED_OP = "0x220266b6";
+const FAILED_OP_WITH_REVERT = "0x65c8fd4d";
+/** Simulation sender and beneficiary for simulateHandleOps (no key; eth_call only). */
+const SIM_FROM = "0x000000000000000000000000000000000000dEaD" as Address;
 
 interface RawLog { address?: string; topics?: string[]; data?: string; blockNumber?: string; removed?: boolean }
 interface LandedCache { scannedTo: bigint; scannedHash: string; logs: LandedUserOp[] }
 
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export class RpcChainReader implements ChainReader {
   private readonly rpc: JsonRpc;
+  /** R5: log scans use a shorter deadline, so a rate-limited chunk is retried smaller or on a fallback sooner. */
+  private readonly logRpc: JsonRpc;
+  private readonly fallbacks: { url: string; rpc: JsonRpc; ok?: boolean }[];
+  private readonly expectedChainId?: number;
+  private readonly logRetries: number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly entryPoint: Address;
   /** R4-03: per account, logs up to a scanned block, so later calls only read newer blocks. Memory only. */
   private readonly landedCache = new Map<string, LandedCache >();
   private readonly factory: Address;
-  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}) {
+  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}, opts: ChainReaderOptions = {}) {
     this.rpc = new JsonRpc(url, fetchFn, "CHAIN", retry);
+    const logMs = typeof opts.logDeadlineMs === "number" && opts.logDeadlineMs > 0 ? opts.logDeadlineMs : 20_000;
+    const logRetry = { ...retry, deadlineMs: Math.min(retry.deadlineMs ?? logMs, logMs), requestTimeoutMs: Math.min(retry.requestTimeoutMs ?? logMs, logMs) };
+    this.logRpc = new JsonRpc(url, fetchFn, "CHAIN", logRetry);
+    const seen = new Set([url]);
+    this.fallbacks = (opts.fallbackUrls ?? []).filter((u) => typeof u === "string" && /^https?:\/\//i.test(u) && !seen.has(u) && (seen.add(u), true))
+      .map((u) => ({ url: u, rpc: new JsonRpc(u, fetchFn, "CHAIN", logRetry) }));
+    this.expectedChainId = opts.expectedChainId;
+    this.logRetries = Math.max(1, Math.floor(opts.logRetries ?? 3));
+    this.sleep = retry.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.entryPoint = entryPoint;
     this.factory = factory;
   }
 
-  private async logsIn(account: Address, from: bigint, to: bigint, span: bigint): Promise<LandedUserOp[]> {
-    const out: LandedUserOp[] = [];
+  /** One eth_getLogs request, decoded and checked: every log must be a UserOperationEvent of this account inside the range. */
+  private async getLogs(rpc: JsonRpc, account: Address, start: bigint, end: bigint): Promise<LandedUserOp[]> {
     const senderTopic = "0x" + "0".repeat(24) + account.slice(2).toLowerCase();
-    for (let start = from; start <= to; ) {
-      const end = start + span - 1n < to ? start + span - 1n : to;
-      let logs: RawLog[];
-      try {
-        logs = await this.rpc.call<RawLog[]>("eth_getLogs", [{
-          address: this.entryPoint, fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16),
-          topics: [USER_OPERATION_EVENT_TOPIC, null, senderTopic],
-        }]);
-      } catch (e) {
-        if (span > 1n && e instanceof WalletError && RANGE_REFUSED.test(e.message)) {
-          out.push(...await this.logsIn(account, start, to, span / 2n));
-          return out;
-        }
-        throw e;
-      }
-      if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
-      for (const l of logs) {
-        if (l.removed) continue;
-        const t = l.topics ?? [];
-        if (t.length < 3 || String(t[0]).toLowerCase() !== USER_OPERATION_EVENT_TOPIC || String(t[2]).toLowerCase() !== senderTopic) continue;
-        if (String(l.address ?? this.entryPoint).toLowerCase() !== this.entryPoint.toLowerCase()) continue;
-        if (typeof l.data !== "string" || l.data.length < 2 + 128 || !/^0x[0-9a-fA-F]{64}$/.test(String(t[1]))) throw new WalletError("CHAIN", "malformed UserOperationEvent log");
-        out.push({
-          userOpHash: String(t[1]).toLowerCase() as Hex,
-          nonce: BigInt("0x" + l.data.slice(2, 66)),
-          success: BigInt("0x" + l.data.slice(66, 130)) !== 0n,
-          blockNumber: typeof l.blockNumber === "string" ? BigInt(l.blockNumber) : 0n,
-        });
-      }
-      start = end + 1n;
+    const logs = await rpc.call<RawLog[]>("eth_getLogs", [{
+      address: this.entryPoint, fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16),
+      topics: [USER_OPERATION_EVENT_TOPIC, null, senderTopic],
+    }]);
+    if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
+    const out: LandedUserOp[] = [];
+    for (const l of logs) {
+      if (l.removed) continue;
+      const t = l.topics ?? [];
+      if (t.length < 3 || String(t[0]).toLowerCase() !== USER_OPERATION_EVENT_TOPIC || String(t[2]).toLowerCase() !== senderTopic) continue;
+      if (String(l.address ?? this.entryPoint).toLowerCase() !== this.entryPoint.toLowerCase()) continue;
+      if (typeof l.data !== "string" || l.data.length < 2 + 128 || !/^0x[0-9a-fA-F]{64}$/.test(String(t[1]))) throw new WalletError("CHAIN", "malformed UserOperationEvent log");
+      // R5: a log outside the requested range means the reply cannot be trusted to be this range's complete answer.
+      if (typeof l.blockNumber !== "string" || !isHex(l.blockNumber)) throw new WalletError("CHAIN", "UserOperationEvent log without a block number");
+      const bn = BigInt(l.blockNumber);
+      if (bn < start || bn > end) throw new WalletError("CHAIN", "eth_getLogs returned a log outside the requested blocks");
+      out.push({
+        userOpHash: String(t[1]).toLowerCase() as Hex,
+        nonce: BigInt("0x" + l.data.slice(2, 66)),
+        success: BigInt("0x" + l.data.slice(66, 130)) !== 0n,
+        blockNumber: bn,
+      });
     }
     return out;
   }
 
   /**
-   * R4-03: UserOperationEvent logs of this account from block 0 to the latest block, in block-range chunks. Earlier
-   * results are reused while the block they were scanned to is unchanged (same hash); only newer blocks are read.
+   * R5: scans from..to on one endpoint. A refused range is halved (down to one block) without counting as a failure; any
+   * other failure is retried with backoff on a halved chunk (down to MIN_RETRY_SPAN) up to logRetries times. Throws
+   * LogScanError with the blocks read so far when the endpoint keeps failing.
+   */
+  private async scanWith(rpc: JsonRpc, account: Address, from: bigint, to: bigint): Promise<LandedUserOp[]> {
+    const out: LandedUserOp[] = [];
+    let span = LOG_RANGE_BLOCKS, failures = 0;
+    for (let start = from; start <= to; ) {
+      const end = start + span - 1n < to ? start + span - 1n : to;
+      try {
+        out.push(...await this.getLogs(rpc, account, start, end));
+        start = end + 1n;
+        failures = 0;
+        if (span < LOG_RANGE_BLOCKS) span = span * 2n > LOG_RANGE_BLOCKS ? LOG_RANGE_BLOCKS : span * 2n;
+      } catch (e) {
+        // R5: "rate limiting" / "too many requests" contain "limit" but are not a refused range: retry smaller, then fail over.
+        const refused = e instanceof WalletError && RANGE_REFUSED.test(e.message) && !RATE_LIMITED.test(e.message);
+        if (refused && span > 1n) { span = span / 2n; continue; }
+        failures += 1;
+        if (failures >= this.logRetries) throw new LogScanError("eth_getLogs for blocks " + start + "-" + end + " failed " + failures + " times (" + errText(e) + ")", start - 1n, out);
+        if (span > MIN_RETRY_SPAN) span = span / 2n > MIN_RETRY_SPAN ? span / 2n : MIN_RETRY_SPAN;
+        await this.sleep(Math.min(500 * 2 ** failures, 8000));
+      }
+    }
+    return out;
+  }
+
+  /** R5: a fallback is used only once it answered eth_chainId with the expected chain. */
+  private async fallbackUsable(f: { rpc: JsonRpc; ok?: boolean }): Promise<boolean> {
+    if (f.ok !== undefined) return f.ok;
+    let want = this.expectedChainId;
+    if (want === undefined) want = await this.chainId().catch(() => undefined);
+    if (want === undefined) return false;
+    const got = await f.rpc.call<Hex>("eth_chainId", []).then((h) => Number(BigInt(h))).catch(() => undefined);
+    if (got === undefined) return false;
+    f.ok = got === want;
+    return f.ok;
+  }
+
+  /** R5: an RPC read on the main endpoint, then on each usable fallback. */
+  private async callAny<T>(method: string, params: unknown[]): Promise<T> {
+    let first: unknown;
+    try { return await this.rpc.call<T>(method, params); } catch (e) { first = e; }
+    for (const f of this.fallbacks) {
+      if (!(await this.fallbackUsable(f))) continue;
+      try { return await f.rpc.call<T>(method, params); } catch { /* next */ }
+    }
+    throw first;
+  }
+
+  /** R5: from..to across the main endpoint and the fallbacks; each resumes where the previous one stopped. */
+  private async logsIn(account: Address, from: bigint, to: bigint): Promise<LandedUserOp[]> {
+    const out: LandedUserOp[] = [];
+    const endpoints: JsonRpc[] = [this.logRpc];
+    let fallbacksAdded = false, next = from, idle = 0, i = 0;
+    const why: string[] = [];
+    while (next <= to) {
+      if (i >= endpoints.length) {
+        if (!fallbacksAdded) {
+          fallbacksAdded = true;
+          for (const f of this.fallbacks) if (await this.fallbackUsable(f)) endpoints.push(f.rpc);
+        }
+        if (i >= endpoints.length) {
+          if (idle >= endpoints.length) {
+            throw new LogScanError("couldn't read the account's transaction logs from block " + next + " on " + endpoints.length + " RPC endpoint(s): " + why.join("; "), next - 1n, out);
+          }
+          i = 0;
+        }
+      }
+      try {
+        out.push(...await this.scanWith(endpoints[i], account, next, to));
+        return out;
+      } catch (e) {
+        if (!(e instanceof LogScanError)) throw e;
+        out.push(...e.partial);
+        if (e.scannedTo >= next) { next = e.scannedTo + 1n; idle = 0; } else idle += 1;
+        why.push(endpoints[i].url + ": " + e.message);
+        i += 1;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * R4-03 / R5: UserOperationEvent logs of this account from block 0 to the latest block, complete or not at all. Earlier
+   * results are reused while the block they were scanned to is unchanged (same hash); only newer blocks are read. Fails
+   * with LogScanError when any block range could not be read on any endpoint, or the head changed during the scan.
    */
   async landedUserOps(account: Address): Promise<LandedUserOp[]> {
     const key = account.toLowerCase();
-    const head = await this.rpc.call<{ number: Hex; hash: Hex }>("eth_getBlockByNumber", ["latest", false]);
+    const head = await this.callAny<{ number: Hex; hash: Hex }>("eth_getBlockByNumber", ["latest", false]);
+    if (!head || typeof head.number !== "string" || typeof head.hash !== "string") throw new LogScanError("the RPC returned no latest block", -1n);
     const latest = BigInt(head.number);
     const c = this.landedCache.get(key);
     let logs: LandedUserOp[] = [];
     let from = 0n;
     if (c && c.scannedTo <= latest) {
-      const b = await this.rpc.call<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
+      const b = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
       if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
     }
-    if (from <= latest) logs.push(...await this.logsIn(account, from, latest, LOG_RANGE_BLOCKS));
-    const at = from <= latest ? head : await this.rpc.call<{ hash: Hex }>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
+    if (from <= latest) logs.push(...await this.logsIn(account, from, latest));
+    // R5: the scanned head must still be canonical, or the logs may mix two forks.
+    const at = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
+    if (!at || String(at.hash).toLowerCase() !== String(head.hash).toLowerCase()) {
+      this.landedCache.delete(key);
+      throw new LogScanError("the chain reorganised while its logs were read; try again", -1n);
+    }
     this.landedCache.set(key, { scannedTo: latest, scannedHash: String(at.hash).toLowerCase(), logs });
     return logs.map((l) => ({ ...l }));
+  }
+
+  async blockNumber(): Promise<bigint> { return BigInt(await this.callAny<Hex>("eth_blockNumber", [])); }
+
+  async userOpsLandedSince(fromBlock: bigint): Promise<number> {
+    const logs = await this.callAny<RawLog[]>("eth_getLogs", [{ address: this.entryPoint, fromBlock: "0x" + fromBlock.toString(16), toBlock: "latest", topics: [USER_OPERATION_EVENT_TOPIC] }]);
+    if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
+    return logs.filter((l) => !l.removed).length;
+  }
+
+  async simulateHandleOps(op: UserOperationV07): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const data = handleOpsCalldata(op, SIM_FROM);
+    const r = await this.rpc.callOrError<Hex>("eth_call", [{ from: SIM_FROM, to: this.entryPoint, data }, "latest"]);
+    if ("result" in r) return { ok: true };
+    const d = typeof r.error.data === "string" ? r.error.data : typeof (r.error.data as { data?: unknown })?.data === "string" ? (r.error.data as { data: string }).data : "";
+    if (d.startsWith(FAILED_OP) || d.startsWith(FAILED_OP_WITH_REVERT)) {
+      try {
+        const [, reason] = decodeAbiParameters([{ type: "uint256" }, { type: "string" }], ("0x" + d.slice(10)) as Hex);
+        return { ok: false, reason };
+      } catch { /* fall through */ }
+    }
+    if (/revert/i.test(r.error.message) || d) return { ok: false, reason: r.error.message + (d ? " " + d.slice(0, 74) : "") };
+    throw new WalletError("CHAIN", "handleOps simulation failed: " + r.error.message);
   }
 
   async chainId(): Promise<number> { return Number(BigInt(await this.rpc.call<Hex>("eth_chainId", []))); }

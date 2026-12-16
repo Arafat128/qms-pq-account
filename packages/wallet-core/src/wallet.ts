@@ -3,7 +3,8 @@ import { bytesToHex, ctEqual, hexToBytes, randomBytes, zeroize } from "./bytes.t
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8 } from "./bytes.ts";
-import { AA_REASON, RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
+import { AA_REASON, LogScanError, RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader, type LandedUserOp } from "./chain.ts";
+import { attributeLeaves, attributionWarnings, landedByLeaf, type Attribution } from "./attrib.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
@@ -45,6 +46,8 @@ export interface WalletCoreOptions {
   onKdfProgress?: KdfProgress;
   /** The bundler's max-gas-per-user-op and executor-gas-multiplier (percent). Default: MAX_GAS_PER_OP and BUNDLER_EXECUTOR_GAS_MULTIPLIER, Alto's committed config. */
   bundlerGasLimits?: Partial<BundlerGasLimits>;
+  /** R5: other RPC endpoints of chain 19480, used for the attribution log scan when the main RPC fails or rate limits. */
+  rpcFallbackUrls?: string[];
 }
 
 /** Read-only chain view of one account: never generates keys, never writes, never signs. */
@@ -101,10 +104,21 @@ export interface LeafUsageReport {
    */
   foreign: number[];
   /**
-   * R4-03: false when the landed UserOps could not be read, so leaves bound here could not be checked by hash;
-   * foreign then lists only leaves this wallet never bound (the pre-R4-03 rule).
+   * R5: true only when every used leaf is attributed (ours or foreign) from complete, consistent evidence. false means
+   * some leaves are unverified or a read was incomplete: never treat that as safe.
    */
   attributed: boolean;
+  /**
+   * R5: used leaves whose user could not be verified (logs unreadable or incomplete, a used nonce with no
+   * UserOperationEvent, unreadable local leaf records). Not ours, not proven foreign.
+   */
+  unverified: number[];
+  /** R5: "key-compromise" only when foreign is non-empty (complete evidence); "unverified" for the softer warning. */
+  alert: "key-compromise" | "unverified" | null;
+  /** R5: plain-words reasons the evidence is incomplete. */
+  gaps: string[];
+  /** R5: the warnings to show, distinct for foreign and unverified leaves. */
+  warnings: string[];
 }
 
 export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
@@ -229,21 +243,7 @@ const now = () => new Date().toISOString();
 const eqHex = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const rootKey = (k: KeyRecord) => k.root.slice(2);
 
-/**
- * R4-03: leaf -> userOpHashes of the UserOps that landed on it in this epoch (normally exactly one). The nonce is
- * key << 64 | sequence with key = epoch << 32 | leaf.
- */
-export function landedByLeaf(landed: { userOpHash: string; nonce: bigint }[], epoch: number): Map<number, Set<string>> {
-  const out = new Map<number, Set<string>>();
-  for (const e of landed) {
-    if (e.nonce >> 96n !== BigInt(epoch)) continue;
-    const q = Number((e.nonce >> 64n) & 0xffffffffn);
-    const set = out.get(q) ?? new Set<string>();
-    set.add(e.userOpHash.toLowerCase().replace(/^0x/, ""));
-    out.set(q, set);
-  }
-  return out;
-}
+export { landedByLeaf };
 
 /** R4-03: the leaf is ours only if exactly the hash this wallet bound (hex, no 0x) landed on it. */
 export function landedIsOurs(landed: Set<string> | undefined, bound: string | undefined): boolean {
@@ -327,7 +327,7 @@ export class WalletCore {
     if (!opts?.storage) throw new WalletError("INVALID_INPUT", "a StorageAdapter is required");
     if (opts.chainId !== undefined && opts.chainId !== QMS_TESTNET_CHAIN_ID) throw new WalletError("INVALID_INPUT", "testnet only: chain id must be 19480");
     this.storage = opts.storage;
-    this.chain = opts.chain ?? new RpcChainReader(opts.rpcUrl ?? DEFAULT_RPC_URL, opts.fetch);
+    this.chain = opts.chain ?? new RpcChainReader(opts.rpcUrl ?? DEFAULT_RPC_URL, opts.fetch, undefined, undefined, {}, { fallbackUrls: opts.rpcFallbackUrls, expectedChainId: QMS_TESTNET_CHAIN_ID });
     this.bundler = opts.bundler ?? new RpcBundlerClient(opts.bundlerUrl ?? DEFAULT_BUNDLER_URL, opts.fetch);
     this.kdf = opts.kdf ?? KDF_DEFAULT;
     validateKdf(this.kdf);
@@ -572,24 +572,38 @@ export class WalletCore {
     if (!k) return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; every leaf it uses is foreign");
     const usage = await this.scanUsage(a.address, k.epoch);
     const l = await s.leaves.load(rootKey(k));
-    const signed = l.state?.signed ?? {};
-    const bound = new Set(Object.keys(signed).map(Number));
+    // R5: leaf records that are missing or failed authentication cannot say which leaves are ours: unverified, not foreign.
+    const signed = l.status === "ok" ? l.state.signed : null;
+    const bound = new Set(Object.keys(l.state?.signed ?? {}).map(Number));
     const usedOnChain = usage.flatMap((u, q) => (u ? [q] : []));
-    const foreign = new Set(usedOnChain.filter((q) => !bound.has(q)));
-    const check = usedOnChain.filter((q) => bound.has(q));
-    let attributed = true;
-    if (check.length && cs.deployed) {
-      if (!this.chain.landedUserOps) attributed = false;
-      else {
-        const landed = landedByLeaf(await this.chain.landedUserOps(a.address), k.epoch);
-        // No event for a used leaf means the landed op cannot be shown to be ours: fail closed (foreign).
-        for (const q of check) if (!landedIsOurs(landed.get(q), signed[q])) foreign.add(q);
-      }
-    }
+    const att = await this.attribute(a.address, k.epoch, usedOnChain, signed, cs.deployed, cs.deployed ? cs.leavesUsed : undefined);
+    if (l.status !== "ok") att.gaps.push("leaf records: " + l.detail);
     return {
       accountId: a.id, address: a.address, deployed: cs.deployed, epoch: k.epoch, localNext: l.state?.next ?? 0,
-      usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: [...foreign].sort((x, y) => x - y), attributed,
+      usedOnChain, signedHere: [...bound].sort((x, y) => x - y), foreign: att.foreign, unverified: att.unverified, attributed: att.complete,
+      alert: att.foreign.length ? "key-compromise" : att.unverified.length || att.gaps.length ? "unverified" : null,
+      gaps: att.gaps, warnings: attributionWarnings(att),
     };
+  }
+
+  /**
+   * R5: ours / foreign / unverified for used leaves of one key. The logs are read only when a leaf this wallet bound
+   * needs checking by hash; a failed or incomplete read makes those leaves unverified, never ours and never foreign.
+   */
+  private async attribute(address: Address, epoch: number, usedOnChain: number[], signed: Record<number, string> | null, deployed: boolean,
+    leavesUsed: number | undefined, subset = false): Promise<Attribution> {
+    let landed: LandedUserOp[] | null = [];
+    let landedError: string | undefined;
+    if (deployed && signed && usedOnChain.some((q) => signed[q] !== undefined)) {
+      if (!this.chain.landedUserOps) { landed = null; landedError = "this chain reader cannot read transaction logs"; }
+      else {
+        try { landed = await this.chain.landedUserOps(address); } catch (e) {
+          landed = null;
+          landedError = e instanceof LogScanError || e instanceof CoreError ? e.message : "log read failed";
+        }
+      }
+    }
+    return attributeLeaves({ epoch, usedOnChain, signed, landed, landedError, leavesUsed, subset });
   }
 
   private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
@@ -1126,12 +1140,13 @@ export class WalletCore {
     // R4-03: a stored op whose leaf is used on chain by a different userOpHash means someone else signed with this key.
     let foreignNote: string | undefined;
     const gone = all.filter((_, i) => used[i]);
-    if (gone.length && this.chain.landedUserOps) {
-      try {
-        const landed = landedByLeaf(await this.chain.landedUserOps(a.address), key.epoch);
-        const theirs = gone.filter((o) => !landedIsOurs(landed.get(o.leaf), o.hash.slice(2)));
-        if (theirs.length) foreignNote = "WARNING: leaf " + theirs.map((o) => o.leaf).join(", ") + " of an earlier signed " + mode + " was used on chain by a UserOp this wallet did not sign; someone else may hold this key.";
-      } catch { /* advisory only: the leaf is used either way, so the stored op is dropped */ }
+    if (gone.length) {
+      // R5: unreadable or incomplete logs no longer pass silently: those leaves are reported unverified.
+      const att = await this.attribute(a.address, key.epoch, gone.map((o) => o.leaf), Object.fromEntries(gone.map((o) => [o.leaf, o.hash.slice(2)])), cs.deployed, undefined, true);
+      const notes: string[] = [];
+      if (att.foreign.length) notes.push("WARNING: leaf " + att.foreign.join(", ") + " of an earlier signed " + mode + " was used on chain by a UserOp this wallet did not sign; someone else may hold this key.");
+      if (att.unverified.length) notes.push("Couldn't verify who used key slot " + att.unverified.join(", ") + " of an earlier signed " + mode + " (" + att.gaps.join("; ") + "); it is not confirmed safe.");
+      if (notes.length) foreignNote = notes.join(" ");
     }
     const withNote = (r: { result: SendResult | null; note?: string }): { result: SendResult | null; note?: string } => {
       if (!foreignNote) return r;
