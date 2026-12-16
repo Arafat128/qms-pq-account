@@ -1123,8 +1123,23 @@ export class WalletCore {
     if (used.length !== all.length) fail("CHAIN", "incomplete leaf usage reply");
     const live = all.filter((_, i) => !used[i]);
     if (live.length !== all.length) await saveRotationOps(this.storage, root, live);
+    // R4-03: a stored op whose leaf is used on chain by a different userOpHash means someone else signed with this key.
+    let foreignNote: string | undefined;
+    const gone = all.filter((_, i) => used[i]);
+    if (gone.length && this.chain.landedUserOps) {
+      try {
+        const landed = landedByLeaf(await this.chain.landedUserOps(a.address), key.epoch);
+        const theirs = gone.filter((o) => !landedIsOurs(landed.get(o.leaf), o.hash.slice(2)));
+        if (theirs.length) foreignNote = "WARNING: leaf " + theirs.map((o) => o.leaf).join(", ") + " of an earlier signed " + mode + " was used on chain by a UserOp this wallet did not sign; someone else may hold this key.";
+      } catch { /* advisory only: the leaf is used either way, so the stored op is dropped */ }
+    }
+    const withNote = (r: { result: SendResult | null; note?: string }): { result: SendResult | null; note?: string } => {
+      if (!foreignNote) return r;
+      if (r.result) return { result: { ...r.result, warning: [foreignNote, r.result.warning].filter(Boolean).join(" ") } };
+      return { result: null, note: [foreignNote, r.note].filter(Boolean).join(" ") };
+    };
     const l = await this.session().leaves.load(root);
-    if (l.status !== "ok") return { result: null };
+    if (l.status !== "ok") return withNote({ result: null });
     const pk = { lmsType: WALLET_LMS.type, lmotsType: WALLET_LMOTS.type, I: hexToBytes(key.I.slice(2)), root: hexToBytes(key.root.slice(2)) };
     const usable = live.filter((o) => {
       if (o.mode !== mode || o.epoch !== key.epoch || o.op.callData.toLowerCase() !== callData.toLowerCase()) return false;
@@ -1133,13 +1148,13 @@ export class WalletCore {
       if ((userOpHash({ ...o.op, signature: "0x" }, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex) !== o.hash) return false;
       try { return lmsVerify(pk, hexToBytes(o.hash.slice(2)), hexToBytes(o.op.signature.slice(2))); } catch { return false; }
     });
-    if (!usable.length) return { result: null };
+    if (!usable.length) return withNote({ result: null });
     usable.sort((x, y) => x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1);
     const o = usable[0];
     const price = await this.bundler.gasPrice();
     const nowFee = fee(price?.maxFeePerGas, "maxFeePerGas"), nowTip = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
     if (nowFee > o.op.maxFeePerGas || nowTip > o.op.maxPriorityFeePerGas) {
-      return { result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed; the earlier one may still land." };
+      return withNote({ result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed; the earlier one may still land." });
     }
     // The resent op's own ledger entry (if any) is left in place and excluded here, so its charge is counted once.
     const funds = await this.checkPrefund(a.address, o.op.callGasLimit + o.op.verificationGasLimit + o.op.preVerificationGas, o.op.maxFeePerGas, 0n, cs.epoch, o.hash);
@@ -1148,12 +1163,12 @@ export class WalletCore {
     // bundler's check) is resent a few times: each such round costs the thief a proposal leaf and the owner nothing.
     for (let attempt = 0; ; attempt++) {
       try {
-        return { result: await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, false, undefined, charge, true) };
+        return withNote({ result: await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, false, undefined, charge, true) });
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
-        if (!retry) return { result: null, note: "the bundler refused to resend the earlier signed " + mode + " on leaf " + o.leaf + " (" + why + "), so a new one was signed." };
+        if (!retry) return withNote({ result: null, note: "the bundler refused to resend the earlier signed " + mode + " on leaf " + o.leaf + " (" + why + "), so a new one was signed." });
       }
     }
   }
