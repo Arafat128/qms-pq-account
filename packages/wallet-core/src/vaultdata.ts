@@ -37,7 +37,19 @@ export interface VaultData {
   lastBackupAt: string | null;
   /** Only present inside backups. */
   leaves?: Record<string, LeafSnapshot>;
+  /**
+   * R5-2: backup format version. Absent means 1 (leaf journal only); 2 adds rotops. Only present inside backups.
+   * A backup from a newer format is refused rather than restored with parts silently missing.
+   */
+  bv?: number;
+  /** R5-2: stored signed rotation ops per key root (0x-prefixed), in the rotops.ts JSON encoding. Only inside backups. */
+  rotops?: Record<string, unknown[]>;
+  /** R5-1: random id of this install (vault only, never copied into a backup, so every restore gets a fresh one). */
+  installId?: string;
 }
+
+/** R5-2: the backup format this build writes; it reads every version up to it. */
+export const BACKUP_FORMAT = 2;
 
 const MAGIC = utf8("QPW1");
 const hexRe = (bytes: number) => new RegExp("^0x[0-9a-f]{" + bytes * 2 + "}$");
@@ -55,7 +67,7 @@ export function validLabel(label: unknown): string {
 export function encodeVault(d: VaultData): Uint8Array {
   const secrets: Uint8Array[] = [];
   const json = {
-    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves,
+    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, installId: d.installId,
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -125,7 +137,19 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
       leaves[root] = { next: s.next, signed: { ...s.signed } };
     }
   }
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves };
+  if (j.bv !== undefined && (!opts.allowLeaves || !Number.isInteger(j.bv) || j.bv < 1)) fail("CORRUPTED", "bad backup format version");
+  if (j.bv !== undefined && j.bv > BACKUP_FORMAT) fail("CORRUPTED", "backup was made by a newer wallet version (format " + j.bv + "); update the wallet to restore it");
+  let rotops: Record<string, unknown[]> | undefined;
+  if (j.rotops !== undefined) {
+    if (!opts.allowLeaves || (j.bv ?? 1) < 2 || typeof j.rotops !== "object" || j.rotops === null) fail("CORRUPTED", "unexpected rotation op section");
+    rotops = {};
+    for (const [root, list] of Object.entries<any>(j.rotops)) {
+      if (!ROOT_RE.test(root) || !Array.isArray(list) || list.length > TOTAL_LEAVES) fail("CORRUPTED", "bad rotation op section");
+      rotops[root] = list;
+    }
+  }
+  if (j.installId !== undefined && (opts.allowLeaves || typeof j.installId !== "string" || !/^[0-9a-f]{32}$/.test(j.installId))) fail("CORRUPTED", "bad install id");
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(j.installId ? { installId: j.installId } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {

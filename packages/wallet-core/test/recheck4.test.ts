@@ -221,14 +221,22 @@ describe("C3 / C6 / C7: pending rotation results", () => {
 });
 
 describe("R4-09: cancel-only leaves below the counter", () => {
-  it("are picked at random among free, never-bound leaves, so two devices rarely pick the same one", async () => {
+  it("R5-1: each install walks free, never-bound leaves in its own fixed order, so two installs start on different leaves", async () => {
     const { net, w, a, key } = await setup();
     await thief(net, key, a, NORMAL_LEAVES, proposeData(FOREIGN));
     await thief(net, key, a, 1023, cancelData());
-    const st = { root: "", epoch: 0, next: 1024, seq: 1, signed: { 1017: "ab".repeat(32) } as Record<number, string> };
-    const seen = new Set<number>();
-    for (let i = 0; i < 60; i++) seen.add(await (w as any).pickCancelLeaf(a.address, 0, st));
-    for (const q of seen) expect([1016, 1018, 1019, 1020, 1021, 1022]).toContain(q);
-    expect(seen.size).toBeGreaterThan(2);
+    const st = { root: "ab".repeat(32), epoch: 0, next: 1024, seq: 1, signed: { 1017: "ab".repeat(32) } as Record<number, string> };
+    const pick = () => (w as any).pickCancelLeaf(a.address, 0, st) as Promise<number>;
+    const first = await pick();
+    expect([1016, 1018, 1019, 1020, 1021, 1022]).toContain(first);
+    for (let i = 0; i < 5; i++) expect(await pick()).toBe(first);
+    // Other installs (fresh install ids) start elsewhere often enough: over 24 installs at least 3 distinct first picks.
+    const firsts = new Set<number>([first]);
+    for (let i = 0; i < 24; i++) {
+      (w as any).s.data.installId = Array.from({ length: 32 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+      firsts.add(await pick());
+    }
+    for (const q of firsts) expect([1016, 1018, 1019, 1020, 1021, 1022]).toContain(q);
+    expect(firsts.size).toBeGreaterThan(2);
   });
 });

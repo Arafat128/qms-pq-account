@@ -91,10 +91,15 @@ describe("PQAccountV2.2 leaf classes and allocation", () => {
     const { net, w, a, acct } = await setup(CANCEL_ONLY_LEAVES_START + 1);
     expect(await code(w.executeRotation(a.id))).toBe("KEYS_EXHAUSTED");
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    // R4-09: leaves at or above the counter go first, in order; 1016 (skipped, never signed, free) stays available.
-    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 1 });
+    // R5-1: each install walks the free cancel-only leaves in its own fixed order; 1016 (skipped, never signed) is one of them.
+    const c1 = await w.cancelRotation(a.id);
+    expect(c1.status).toBe("included");
+    expect(c1.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 2 });
+    const c2 = await w.cancelRotation(a.id);
+    expect(c2.status).toBe("included");
+    expect(c2.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
+    expect(c2.leaf).not.toBe(c1.leaf);
     expect(net.reuse).toEqual([]);
   });
 });
@@ -142,7 +147,8 @@ describe("PQAccountV2.2 thief scenario", () => {
     // The owner's counter (30) is behind: the guard sees thief leaves, resyncs, and must not jump past 1016..1023.
     expect(await code(w.cancelRotation(a.id))).toBe("ROLLBACK_DETECTED");
     const r = await w.cancelRotation(a.id);
-    expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
   });
@@ -184,7 +190,9 @@ describe("PQAccountV2.2 thief scenario", () => {
     }
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
-    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    const r = await w2.cancelRotation(a.id);
+    expect(r.status).toBe("included");
+    expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
     expect(acct.pending).toBeNull();
   });
 });

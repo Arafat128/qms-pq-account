@@ -136,6 +136,8 @@ describe("B-02: leaves a thief used stay foreign after a resync", () => {
     await thief(net, key, a, 6, exec, { verificationGasLimit: 400_000n });
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("FOREIGN_SIGNER");
+    expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(2);
     const mine = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(mine.status).toBe("included");
     const u = await w2.getLeafUsage(a.id);

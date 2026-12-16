@@ -70,6 +70,10 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     expect((await w2.getLeafStatus(a.id)).used).toBe(1);
+    // R5-1: a rollback is indistinguishable from another signer, so the rolled-back leaves are flagged first.
+    expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
+    expect((await w2.getForeignLeafAlert(a.id)).flagged).toEqual([1, 2, 3, 4]);
+    expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(4);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(r.leaf).toBe(5 + 16);
     expect(net.reuse).toEqual([]);
@@ -82,6 +86,9 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     const before = net.sent.length;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("ROLLBACK_DETECTED");
     expect(net.sent.length).toBe(before);
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
+    expect(net.sent.length).toBe(before);
+    expect(await w.acknowledgeForeignLeaves(a.id)).toBe(1);
     const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(r.leaf).toBe(4 + 16);
     expect(net.reuse).toEqual([]);
@@ -97,6 +104,8 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
     expect((await w2.getLeafStatus(a.id)).state).toBe("missing");
+    expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
+    expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(3);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(r.leaf).toBe(3 + 16);
     const root = [...storage.inner.data.keys()].find((k) => k.endsWith("/a"))!;
@@ -176,7 +185,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
             if (s.drop) { net.dropNext = 1; lastDrop = snaps.length - 1; }
             storage.sets = 0; storage.crashAt = s.crashAt ?? Infinity;
             try { await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: ++value }); }
-            catch (e) { if (!(e instanceof CrashError) && !["ROLLBACK_DETECTED", "LEAF_STATE"].includes((e as any).code)) throw e; }
+            catch (e) { if (!(e instanceof CrashError) && !["ROLLBACK_DETECTED", "LEAF_STATE", "FOREIGN_SIGNER"].includes((e as any).code)) throw e; }
             storage.crashAt = Infinity; net.dropNext = 0;
           } else if (s.t === "foreign") {
             const used = [...net.nonces.keys()].filter((k) => k.startsWith(a.address)).length;
@@ -197,8 +206,12 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
           expect(net.reuse).toEqual([]);
         }
         let sentFinal = false;
-        for (let i = 0; i < 3 && !sentFinal; i++) {
-          try { await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: ++value }); sentFinal = true; } catch (e) { if ((e as any).code !== "ROLLBACK_DETECTED") throw e; }
+        for (let i = 0; i < 5 && !sentFinal; i++) {
+          try { await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: ++value }); sentFinal = true; } catch (e) {
+            const c = (e as any).code;
+            if (c === "FOREIGN_SIGNER") await w.acknowledgeForeignLeaves(a.id);
+            else if (c !== "ROLLBACK_DETECTED") throw e;
+          }
         }
         expect(sentFinal).toBe(true);
         expect(net.reuse).toEqual([]);
