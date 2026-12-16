@@ -3,21 +3,22 @@ import type { AccountChainState, BundlerClient, ChainReader, GasEstimate, GasPri
 import { CoreError } from "../../src/errors.ts";
 import { lmsVerify, WALLET_SIG_LEN } from "../../src/lms.ts";
 import { ACCOUNT_ABI, FACTORY_ABI, nonceKey, predictAccountAddress, userOpHash, type PackedUserOperation, type UserOperationV07 } from "../../src/userop.ts";
-import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "../../src/constants.ts";
+import { CANCEL_ONLY_LEAVES_START, ENTRYPOINT_V07, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY } from "../../src/constants.ts";
 
 interface Acct {
   epoch: bigint; I: Hex; root: Hex; leavesUsed: number; pending: { I: Hex; root: Hex; executeAfter: number } | null;
+  retired: Set<string>;
   dailyLimit: bigint; spent: bigint; gasCapWei: bigint; delay: number;
 }
 
 const sel = (sig: string) => toFunctionSelector(sig);
-const KEYMGMT = new Set([sel("proposeKeyRotation(bytes16,bytes32)"), sel("cancelKeyRotation()"), sel("rotateKeyEmergency(bytes16,bytes32)")]);
+const KEYMGMT = new Set([sel("proposeKeyRotation(bytes16,bytes32)"), sel("cancelKeyRotation()")]);
 const FINALIZE = sel("finalizeKeyRotation(bytes32)");
 
 /**
  * In-memory EntryPoint + PQAccountV2 + bundler with the contract's rules: leaf bound to the 2D nonce (seq 0),
- * leaves >= 1008 only for propose/cancel/emergency, finalize only signed by the pending key at epoch + 1 and only
- * from executeAfter, emergency only after 896 used leaves, gas cost cap and daily limit. Every signature it ever
+ * V2.2 leaf classes and validation-time propose/cancel, finalize only signed by the pending key at epoch + 1 and only
+ * from executeAfter, gas cost cap and daily limit. There is no emergency rotation (removed in V2.1). Every signature it ever
  * sees (included or not) is recorded per (key, leaf), so any one-time-key reuse is caught.
  */
 export class FakeNet implements ChainReader, BundlerClient {
@@ -33,6 +34,11 @@ export class FakeNet implements ChainReader, BundlerClient {
   block = 100n;
   now = 1_800_000_000;
   maxFee = 1_000_000_000n;
+  /** Next propose UserOp is included but its execution reverts: the proposal stays half-pending (executeAfter 0). */
+  failNextProposeExecution = false;
+  /** Next finalize UserOp is included but reverts (e.g. a cancel in the same bundle cleared the proposal): pending cleared, new-key leaf spent. */
+  failNextFinalizeExecution = false;
+  events: { name: string; I?: Hex; root?: Hex; executeAfter?: number }[] = [];
 
   private up() { if (this.offline) throw new CoreError("CHAIN", "network down"); }
 
@@ -90,23 +96,39 @@ export class FakeNet implements ChainReader, BundlerClient {
       if (!op.factory || getAddress(op.factory) !== getAddress(PQ_ACCOUNT_FACTORY)) throw new CoreError("BUNDLER", "AA20 account not deployed");
       const [I, root, limit, salt] = decodeFunctionData({ abi: FACTORY_ABI, data: op.factoryData! }).args as [Hex, Hex, bigint, bigint];
       if (predictAccountAddress(I, root, limit, salt) !== sender) throw new CoreError("BUNDLER", "AA14 initCode must return sender");
-      acct = { epoch: 0n, I: I.toLowerCase() as Hex, root: root.toLowerCase() as Hex, leavesUsed: 0, pending: null, dailyLimit: limit, spent: 0n, gasCapWei: 10n ** 16n, delay: 172800 };
+      acct = { epoch: 0n, I: I.toLowerCase() as Hex, root: root.toLowerCase() as Hex, leavesUsed: 0, pending: null, retired: new Set(), dailyLimit: limit, spent: 0n, gasCapWei: 10n ** 16n, delay: 172800 };
       deploying = true;
     } else if (op.factory) throw new CoreError("BUNDLER", "AA10 sender already constructed");
     if (op.nonce & ((1n << 64n) - 1n)) throw new CoreError("BUNDLER", "AA24 nonce sequence must be 0");
     if (Number((op.nonce >> 64n) & 0xffffffffn) !== q) throw new CoreError("BUNDLER", "AA24 leaf/nonce mismatch");
     const epoch = op.nonce >> 96n;
-    const selector = op.callData.slice(0, 10) as Hex;
+
+    const selector = (op.callData.length >= 10 ? op.callData.slice(0, 10) : "0x") as Hex;
+    const len = (op.callData.length - 2) / 2;
+    const isPropose = selector === sel("proposeKeyRotation(bytes16,bytes32)");
+    const isCancel = selector === sel("cancelKeyRotation()");
     let signer: { I: Hex; root: Hex };
     if (epoch === acct.epoch) {
-      if (selector === FINALIZE) throw new CoreError("BUNDLER", "AA24 finalize with current key");
-      if (q >= 1008 && !KEYMGMT.has(selector)) throw new CoreError("BUNDLER", "AA24 reserved leaf");
+      if (isCancel) {
+        if (len !== 4 || !acct.pending) throw new CoreError("BUNDLER", "AA24 cancel: not exactly 4 bytes or nothing pending");
+      } else if (isPropose) {
+        if (q < NORMAL_LEAVES || q >= CANCEL_ONLY_LEAVES_START) throw new CoreError("BUNDLER", "AA24 propose outside propose leaves");
+        if (len !== 68 || acct.pending) throw new CoreError("BUNDLER", "AA24 propose: wrong length or rotation pending");
+        if (!/^0{32}$/.test(op.callData.slice(42, 74))) throw new CoreError("BUNDLER", "AA24 propose: dirty bytes16 padding");
+        const nI = ("0x" + op.callData.slice(10, 42)).toLowerCase();
+        const nRoot = ("0x" + op.callData.slice(74, 138)).toLowerCase();
+        if (/^0x0+$/.test(nI) || /^0x0+$/.test(nRoot) || nRoot === acct.root.toLowerCase() || acct.retired.has(nRoot)) throw new CoreError("BUNDLER", "AA24 propose: InvalidKey");
+      } else if (q >= NORMAL_LEAVES || selector === FINALIZE) {
+        throw new CoreError("BUNDLER", "AA24 leaf class or finalize with current key");
+      }
       signer = acct;
     } else if (epoch === acct.epoch + 1n) {
-      if (!acct.pending || op.callData !== FINALIZE + acct.pending.root.slice(2)) throw new CoreError("BUNDLER", "AA24 pending key may only finalize");
+      if (!acct.pending || acct.pending.executeAfter === 0 || op.callData !== FINALIZE + acct.pending.root.slice(2)) throw new CoreError("BUNDLER", "AA24 pending key may only finalize");
       if (this.now < acct.pending.executeAfter) throw new CoreError("BUNDLER", "AA22 not due");
       signer = acct.pending;
     } else throw new CoreError("BUNDLER", "AA24 wrong epoch");
+    // maxFeePerGas must be non-zero. Checked unconditionally (with or without a paymaster), matching the stricter rule.
+    if (op.maxFeePerGas === 0n) throw new CoreError("BUNDLER", "AA23 reverted: zero maxFeePerGas");
     const gas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas;
     if (gas > acct.gasCapWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");
     const seenKey = signer.root + ":" + q;
@@ -120,26 +142,36 @@ export class FakeNet implements ChainReader, BundlerClient {
     if (this.dropNext > 0) { this.dropNext--; return hash; }
     if (deploying) this.accounts.set(sender, acct);
     this.nonces.set(nk, 1n);
+    // Validation-time effects (V2.2), after every check passed.
     if (epoch === acct.epoch) acct.leavesUsed += 1;
+    if (epoch === acct.epoch && isPropose) {
+      acct.pending = { I: ("0x" + op.callData.slice(10, 42)).toLowerCase() as Hex, root: ("0x" + op.callData.slice(74, 138)).toLowerCase() as Hex, executeAfter: 0 };
+      this.events.push({ name: "KeyRotationRecorded", I: acct.pending.I, root: acct.pending.root });
+    } else if (epoch === acct.epoch && isCancel) {
+      this.events.push({ name: "KeyRotationCancelled", I: acct.pending!.I, root: acct.pending!.root });
+      acct.pending = null;
+    }
     let success = true, reason: string | undefined;
-    const call = decodeFunctionData({ abi: ACCOUNT_ABI, data: op.callData });
-    const activate = (I: Hex, root: Hex, used: number) => { acct!.epoch += 1n; acct!.I = I.toLowerCase() as Hex; acct!.root = root.toLowerCase() as Hex; acct!.leavesUsed = used; acct!.pending = null; };
-    if (call.functionName === "execute") {
-      const [dest, value] = call.args as [Address, bigint, Hex];
-      if (getAddress(dest) === getAddress(ENTRYPOINT_V07)) { success = false; reason = "ForbiddenTarget"; }
-      else if (getAddress(dest) !== sender && value > 0n) {
-        if (acct.spent + value > acct.dailyLimit) { success = false; reason = "DailyLimitExceeded"; } else acct.spent += value;
+    const call = len >= 4 ? decodeFunctionData({ abi: ACCOUNT_ABI, data: op.callData }) : { functionName: "", args: [] as unknown[] };
+    const activate = (I: Hex, root: Hex, used: number) => { acct!.retired.add(acct!.root.toLowerCase()); acct!.epoch += 1n; acct!.I = I.toLowerCase() as Hex; acct!.root = root.toLowerCase() as Hex; acct!.leavesUsed = used; acct!.pending = null; };
+    if (call.functionName === "execute" || call.functionName === "executeBatch") {
+      if (call.functionName === "execute") {
+        const [dest, value] = call.args as [Address, bigint, Hex];
+        if (getAddress(dest) === getAddress(ENTRYPOINT_V07)) { success = false; reason = "ForbiddenTarget"; }
+        else if (getAddress(dest) !== sender && value > 0n) {
+          if (acct.spent + value > acct.dailyLimit) { success = false; reason = "DailyLimitExceeded"; } else acct.spent += value;
+        }
       }
     } else if (call.functionName === "proposeKeyRotation") {
       const [I, root] = call.args as [Hex, Hex];
-      if (acct.pending) { success = false; reason = "RotationAlreadyPending"; } else acct.pending = { I: I.toLowerCase() as Hex, root: root.toLowerCase() as Hex, executeAfter: this.now + acct.delay };
+      if (this.failNextProposeExecution) { this.failNextProposeExecution = false; success = false; reason = "out of gas"; }
+      else if (!acct.pending || acct.pending.root !== root.toLowerCase() || acct.pending.I !== I.toLowerCase() || acct.pending.executeAfter !== 0) { success = false; reason = "RotationNotRecorded"; }
+      else { acct.pending.executeAfter = this.now + acct.delay; this.events.push({ name: "KeyRotationProposed", I: acct.pending.I, root: acct.pending.root, executeAfter: acct.pending.executeAfter }); }
     } else if (call.functionName === "cancelKeyRotation") {
-      if (!acct.pending) { success = false; reason = "NoPendingRotation"; } else acct.pending = null;
+      // validation already cleared it
     } else if (call.functionName === "finalizeKeyRotation") {
-      activate(acct.pending!.I, acct.pending!.root, 1);
-    } else if (call.functionName === "rotateKeyEmergency") {
-      const [I, root] = call.args as [Hex, Hex];
-      if (acct.leavesUsed < 896) { success = false; reason = "EmergencyRotationLocked"; } else activate(I, root, 0);
+      if (this.failNextFinalizeExecution) { this.failNextFinalizeExecution = false; success = false; reason = "NoPendingRotation"; acct.pending = null; }
+      else activate(acct.pending!.I, acct.pending!.root, 1);
     } else { success = false; reason = "unsupported in fake"; }
     this.block += 1n;
     this.receipts.set(hash, { userOpHash: hash, success, reason, actualGasUsed: 280_000n, actualGasCost: 280_000n * op.maxFeePerGas, txHash: hash, blockNumber: this.block });

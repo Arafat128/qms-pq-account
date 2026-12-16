@@ -3,6 +3,7 @@ import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
 import { WalletError } from "./errors.ts";
 import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
+/** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
 export interface PendingRotation { I: Hex; root: Hex; executeAfter: number }
 
 export interface AccountChainState {
@@ -46,48 +47,138 @@ export interface BundlerClient {
 
 type FetchFn = (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
+/** Tuning for RPC retries. Defaults suit the public QMS Testnet RPC. */
+export interface RpcRetryOptions {
+  /** Calls per JSON-RPC batch request. Default 128. */
+  batchSize?: number;
+  /** Overall time budget for one batch() (all slices and retries). Default 90 000 ms. */
+  deadlineMs?: number;
+  /** Per-request timeout for single calls. Default 30 000 ms. */
+  requestTimeoutMs?: number;
+  /** First backoff delay after a rate-limit reply; doubled each time up to 8 000 ms. Default 500 ms. */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+const RATE_LIMITED = /rate limit|too many requests|HTTP 429/i;
+const MAX_DELAY_MS = 8000;
+
+class RateLimited extends Error {}
+
 export class JsonRpc {
   private id = 0;
   readonly url: string;
   private readonly fetchFn: FetchFn;
   private readonly kind: "CHAIN" | "BUNDLER";
-  constructor(url: string, fetchFn?: FetchFn, kind: "CHAIN" | "BUNDLER" = "CHAIN") {
+  private readonly o: Required<RpcRetryOptions>;
+  constructor(url: string, fetchFn?: FetchFn, kind: "CHAIN" | "BUNDLER" = "CHAIN", retry: RpcRetryOptions = {}) {
     this.url = url;
     this.fetchFn = fetchFn ?? ((i, init) => (globalThis.fetch as unknown as FetchFn)(i, init));
     this.kind = kind;
+    const pos = (v: number | undefined, d: number) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : d);
+    this.o = {
+      batchSize: Math.max(1, Math.floor(pos(retry.batchSize, 128))), deadlineMs: pos(retry.deadlineMs, 90_000), requestTimeoutMs: pos(retry.requestTimeoutMs, 30_000),
+      baseDelayMs: pos(retry.baseDelayMs, 500), sleep: retry.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), now: retry.now ?? (() => Date.now()),
+    };
   }
 
-  async call<T>(method: string, params: unknown[]): Promise<T> {
-    const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }) });
-    const j = (await res.json()) as { result?: T; error?: { message?: string } };
-    if (j?.error) throw new WalletError(this.kind, method + ": " + String(j.error.message ?? "error"));
+  private timedOut(what: string) {
+    return new WalletError(this.kind, what + ": the RPC endpoint did not answer before the timeout; nothing was signed, try again or set your own RPC");
+  }
+
+  private rateLimited(what: string) {
+    return new WalletError(this.kind, what + ": the RPC endpoint is rate limiting requests; nothing was signed, try again in a minute or set your own RPC");
+  }
+
+  /** Sends the request and parses the JSON reply, failing with a clear error if either does not settle within ms. */
+  private async fetchWithin(body: string, ms: number, what: string): Promise<{ ok: boolean; status: number; json: unknown }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        (async () => {
+          const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body });
+          const json = res.status === 429 ? undefined : await res.json();
+          return { ok: res.ok, status: res.status, json };
+        })(),
+        new Promise<never>((_, rej) => { timer = setTimeout(() => rej(this.timedOut(what)), Math.max(1, ms)); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
+  private async once<T>(method: string, params: unknown[], deadline: number): Promise<T> {
+    const left = deadline - this.o.now();
+    if (left <= 0) throw this.timedOut(method);
+    const res = await this.fetchWithin(JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }), Math.min(left, this.o.requestTimeoutMs), method);
+    if (res.status === 429) throw new RateLimited();
+    const j = res.json as { result?: T; error?: { message?: string } };
+    if (j?.error) {
+      const m = String(j.error.message ?? "error");
+      if (RATE_LIMITED.test(m)) throw new RateLimited();
+      throw new WalletError(this.kind, method + ": " + m);
+    }
     if (!res.ok) throw new WalletError(this.kind, method + ": HTTP " + res.status);
     return j.result as T;
   }
 
-  /** JSON-RPC batch, falling back to individual calls (8 at a time) when the endpoint does not batch. */
-  async batch<T>(calls: { method: string; params: unknown[] }[]): Promise<T[]> {
-    const out: T[] = [];
-    for (let i = 0; i < calls.length; i += 50) {
-      const chunk = calls.slice(i, i + 50);
-      let results: T[] | null = null;
-      try {
-        const base = this.id;
-        this.id += chunk.length;
-        const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(chunk.map((c, k) => ({ jsonrpc: "2.0", id: base + k + 1, ...c }))) });
-        const j = (await res.json()) as { id: number; result?: T; error?: unknown }[];
-        if (res.ok && Array.isArray(j) && j.length === chunk.length && j.every((r) => r && r.error === undefined && r.result !== undefined)) {
-          const byId = new Map(j.map((r) => [r.id, r.result as T]));
-          if (chunk.every((_, k) => byId.has(base + k + 1))) results = chunk.map((_, k) => byId.get(base + k + 1)!);
-        }
-      } catch { results = null; }
-      if (!results) {
-        results = [];
-        for (let k = 0; k < chunk.length; k += 8) results.push(...await Promise.all(chunk.slice(k, k + 8).map((c) => this.call<T>(c.method, c.params))));
+  /** Retries rate-limited requests with exponential backoff until the deadline, then fails clearly. */
+  private async withBackoff<R>(deadline: number, what: string, fn: () => Promise<R>): Promise<R> {
+    for (let delay = this.o.baseDelayMs; ; delay = Math.min(delay * 2, MAX_DELAY_MS)) {
+      try { return await fn(); } catch (e) {
+        if (!(e instanceof RateLimited)) throw e;
+        const t = this.o.now();
+        if (t >= deadline) throw this.timedOut(what);
+        if (t + delay >= deadline) throw this.rateLimited(what);
+        await this.o.sleep(delay);
       }
-      out.push(...results);
+    }
+  }
+
+  async call<T>(method: string, params: unknown[]): Promise<T> {
+    const deadline = this.o.now() + Math.max(this.o.deadlineMs, this.o.requestTimeoutMs);
+    try { return await this.withBackoff(deadline, method, () => this.once<T>(method, params, deadline)); }
+    catch (e) { if (e instanceof RateLimited) throw this.rateLimited(method); throw e; }
+  }
+
+  /**
+   * JSON-RPC batch in slices of batchSize (128), falling back to individual calls (4 at a time) when the endpoint
+   * does not batch. Rate-limit replies are retried with exponential backoff; the whole batch shares one deadline,
+   * after which it fails with a clear CHAIN/BUNDLER error instead of hanging.
+   */
+  async batch<T>(calls: { method: string; params: unknown[] }[]): Promise<T[]> {
+    const deadline = this.o.now() + this.o.deadlineMs;
+    const out: T[] = [];
+    for (let i = 0; i < calls.length; i += this.o.batchSize) {
+      const chunk = calls.slice(i, i + this.o.batchSize);
+      out.push(...await this.withBackoff(deadline, "batch", () => this.batchOnce<T>(chunk, deadline)));
     }
     return out;
+  }
+
+  private async batchOnce<T>(chunk: { method: string; params: unknown[] }[], deadline: number): Promise<T[]> {
+    let results: T[] | null = null;
+    const left = deadline - this.o.now();
+    if (left <= 0) throw this.timedOut("batch");
+    try {
+      const base = this.id;
+      this.id += chunk.length;
+      const res = await this.fetchWithin(JSON.stringify(chunk.map((c, k) => ({ jsonrpc: "2.0", id: base + k + 1, ...c }))), Math.min(left, this.o.requestTimeoutMs), "batch");
+      if (res.status === 429) throw new RateLimited();
+      const j = res.json as { id: number; result?: T; error?: { message?: string } }[] | { error?: { message?: string } };
+      const errs = Array.isArray(j) ? j.map((r) => String(r?.error?.message ?? "")) : [String(j?.error?.message ?? "")];
+      if (errs.some((m) => RATE_LIMITED.test(m))) throw new RateLimited();
+      if (res.ok && Array.isArray(j) && j.length === chunk.length && j.every((r) => r && r.error === undefined && r.result !== undefined)) {
+        const byId = new Map(j.map((r) => [r.id, r.result as T]));
+        if (chunk.every((_, k) => byId.has(base + k + 1))) results = chunk.map((_, k) => byId.get(base + k + 1)!);
+      }
+    } catch (e) {
+      if (e instanceof RateLimited || e instanceof WalletError) throw e;
+      results = null;
+    }
+    if (results) return results;
+    const one: T[] = [];
+    for (let k = 0; k < chunk.length; k += 4) one.push(...await Promise.all(chunk.slice(k, k + 4).map((c) => this.once<T>(c.method, c.params, deadline))));
+    return one;
   }
 }
 
@@ -100,8 +191,8 @@ export class RpcChainReader implements ChainReader {
   private readonly rpc: JsonRpc;
   private readonly entryPoint: Address;
   private readonly factory: Address;
-  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY) {
-    this.rpc = new JsonRpc(url, fetchFn, "CHAIN");
+  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}) {
+    this.rpc = new JsonRpc(url, fetchFn, "CHAIN", retry);
     this.entryPoint = entryPoint;
     this.factory = factory;
   }
@@ -123,7 +214,9 @@ export class RpcChainReader implements ChainReader {
       root: (dec("lmsRoot", r) as Hex).toLowerCase() as Hex,
       I: (dec("lmsI", i) as Hex).toLowerCase() as Hex,
       leavesUsed: Number(dec("leavesUsed", u)),
-      pending: Number(pAfter) === 0 ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
+      // V2.2 records a proposal in validation with executeAfter 0 until the execution call starts the delay
+      // (half-pending). Such a rotation is pending: detect it by the pending root, not by executeAfter.
+      pending: /^0x0*$/.test(pRoot) ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
       gasCostCapWei: BigInt(dec("gasCostCapGwei", g)) * 1_000_000_000n,
     };
   }
@@ -179,8 +272,8 @@ export class RpcChainReader implements ChainReader {
 export class RpcBundlerClient implements BundlerClient {
   private readonly rpc: JsonRpc;
   private readonly entryPoint: Address;
-  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07) {
-    this.rpc = new JsonRpc(url, fetchFn, "BUNDLER");
+  constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, retry: RpcRetryOptions = {}) {
+    this.rpc = new JsonRpc(url, fetchFn, "BUNDLER", retry);
     this.entryPoint = entryPoint;
   }
 

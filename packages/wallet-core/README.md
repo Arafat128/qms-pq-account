@@ -1,7 +1,7 @@
 # @qms-pq/wallet-core
 
 Browser-safe core of the QMS post-quantum wallet: an encrypted vault, LMS key management, crash-safe one-time-leaf
-state, rotation planning, encrypted backup and ERC-4337 v0.7 UserOp signing for **PQAccountV2** (factory `0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b`) on **QMS Testnet 2
+state, rotation planning, encrypted backup and ERC-4337 v0.7 UserOp signing for **PQAccountV2.2** (factory `0xc0e3F6e65979466694C74e10A09019a3279ded21`) on **QMS Testnet 2
 (chain 19480) only**.
 
 Runtime code uses only Web Crypto (`crypto.getRandomValues`, `crypto.subtle` AES-GCM), `@noble/hashes` (Argon2id,
@@ -28,14 +28,16 @@ await core.importBackup(blob, backupPass);    // chain-checked leaf skip; create
 await core.planRotation(a.id);                // { used, total, remaining, recommended, summary, phase, executeAfter, newRoot, ... }
 await core.executeRotation(a.id);             // propose -> { phase: "proposed", txHash, executeAfter }; before then { phase: "waiting" };
                                               // after executeAfter the new key finalizes -> { phase: "finalized", txHash, newEpoch }
-await core.executeRotation(a.id, { emergency: true }); // rotateKeyEmergency, only once 896 leaves are used on chain
 await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
+await core.getPendingRotation(a.id);         // read-only pending rotation: { pending, halfPending, isOurs, phase, ... }
 ```
 
 `StorageAdapter` is `{ get(key), set(key, value), remove(key) }` over strings; each `set` must be atomic per key
 (`chrome.storage.local` is). Errors are `CoreError` with a `code`: `BAD_PASSPHRASE` (wrong vault passphrase or modified vault), `BAD_BACKUP`
 (wrong backup passphrase, tampered or not a backup), `LOCKED`, `KEYS_EXHAUSTED` (1008 normal leaves used; rotate),
-plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQUIRED`, `KEY_MISMATCH`, `GAS_CAP`, `DAILY_LIMIT`,
+plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQUIRED`, `KEY_MISMATCH`, `GAS_CAP`, `DAILY_LIMIT`, `ZERO_FEE`
+(the bundler quoted `maxFeePerGas` 0, which PQAccountV2.2 rejects; nothing signed), `CANCEL_GAS_CAPPED`
+(a cancel with tight limits would still exceed the gas cost cap; nothing signed),
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
 `INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes.
 Account labels are stored only inside the encrypted vault and backups.
@@ -74,13 +76,36 @@ signing is deterministic. On chain, PQAccountV2 binds the leaf to the 2D nonce `
 so the EntryPoint accepts each leaf once.
 
 **Rotation (PQAccountV2, delayed).** At 90% (922 leaves) every send plans the next key (generated, persisted in the
-vault, leaf state initialized) and returns a warning. Ordinary sends stop at leaf 1008; leaves 1008-1023 are only used
-for `proposeKeyRotation`, `cancelKeyRotation` and `rotateKeyEmergency` (the contract enforces the same rule).
+vault, leaf state initialized) and returns a warning. Ordinary sends stop at leaf 1008.
+
+PQAccountV2.2 leaf classes (the contract enforces them):
+
+| Leaves | Accepts |
+|---|---|
+| 0-1007 | ordinary ops, and `cancelKeyRotation` while a rotation is pending |
+| 1008-1015 (propose leaves) | `proposeKeyRotation` while nothing is pending, or `cancelKeyRotation` while a rotation is pending |
+| 1016-1023 (cancel-only leaves) | only `cancelKeyRotation`, only while a rotation is pending |
+
+Propose and cancel are whole-callData UserOps and take effect during validation, so one that would do nothing
+fails validation and spends no leaf. A propose uses the next unused propose leaf (1008 or later). A cancel uses the
+next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf, otherwise a
+cancel-only leaf. It never skips ahead to the cancel-only leaves. Because at most 7 cancels can happen while a
+rotation is pending, at least one cancel-only leaf is always left, so a pending rotation can always be cancelled.
+When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf.
+If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
+it cannot be finalized, and cancel + propose again recovers. `getPendingRotation(id)` reads the on-chain pending
+rotation without writing, and flags a proposal to a key this wallet does not hold (`foreign-pending`, `foreign-half-pending`).
 `executeRotation` refuses while the newest backup predates the new key (an older backup cannot control the account
-afterwards). Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
-has passed by chain time: the **new** key signs `finalizeKeyRotation(root)` at nonce epoch + 1, leaf 0. A pending
-rotation the wallet did not propose is reported (`foreign-pending`) and can be cancelled with the current key. The
-emergency path (`rotateKeyEmergency`) is immediate but only offered once 896 leaves are used on chain. The new key is
+afterwards). There is no emergency rotation: PQAccountV2.1 removed `rotateKeyEmergency` (QMS-01), so every key
+change waits the security delay; passing the old `{ emergency }` option fails with `INVALID_INPUT`. Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
+has passed by chain time: the **new** key signs `finalizeKeyRotation(root)` at nonce epoch + 1, leaf 0. The finalize is always sent alone, never bundled with other ops, because a cancel by the
+current key anywhere in the same bundle makes it revert and spends a leaf of the new key. After inclusion the core
+checks `keyEpoch()`, `lmsRoot()` and `pendingKeyRotation()`; if the new key is not active it returns
+`phase: "finalize-failed"` with `newKeyLeafUsed: true` and a `message`.
+A cancel is built with tight gas limits (verification 320k, call 60k, preVerification 60k) so it fits the lowest
+gas cost cap (0.001 QMS) at fees up to about 2.27 gwei; if even that exceeds the cap, `cancelRotation` fails with
+`CANCEL_GAS_CAPPED` and signs nothing. A pending
+rotation the wallet did not propose is reported (`foreign-pending`) and can be cancelled with the current key. The new key is
 promoted only once the chain shows its root and epoch. A rotation that lands while the
 wallet is closed is adopted on the next use. A chain key that matches none of the wallet's keys stops all signing.
 
@@ -95,7 +120,8 @@ on-chain key is not in the backup are skipped.
 **Other checks.** Testnet-only chain id (19480, also checked against `eth_chainId`); the account address is computed
 from embedded PQAccount creation code whose hash is pinned and which reproduces the live account address in tests;
 verification gas is 320k for deployed accounts; the max cost is capped at min(0.01 QMS, the account's on-chain
-`gasCostCapGwei`) with the contract's formula, and native transfers are pre-checked against `remainingToday` so an op
+`gasCostCapGwei`) with the contract's formula; a bundler quote of `maxFeePerGas` 0 is refused (`ZERO_FEE`) because the account
+rejects zero-fee UserOps without a paymaster; and native transfers are pre-checked against `remainingToday` so an op
 that would revert on the daily limit is never signed. `buildAndSend` cannot call into the account itself or the EntryPoint.
 
 ## Residual risks

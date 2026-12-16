@@ -2,7 +2,7 @@ import {
   concat, encodeAbiParameters, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./generated/pqaccount-creation-code.ts";
+import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
 import { WALLET_SIG_LEN } from "./lms.ts";
 
 export const ACCOUNT_ABI = [
@@ -10,7 +10,6 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "proposeKeyRotation", stateMutability: "nonpayable", inputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }], outputs: [] },
   { type: "function", name: "cancelKeyRotation", stateMutability: "nonpayable", inputs: [], outputs: [] },
   { type: "function", name: "finalizeKeyRotation", stateMutability: "nonpayable", inputs: [{ name: "root", type: "bytes32" }], outputs: [] },
-  { type: "function", name: "rotateKeyEmergency", stateMutability: "nonpayable", inputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }], outputs: [] },
   { type: "function", name: "keyEpoch", stateMutability: "view", inputs: [], outputs: [{ type: "uint64" }] },
   { type: "function", name: "lmsRoot", stateMutability: "view", inputs: [], outputs: [{ type: "bytes32" }] },
   { type: "function", name: "lmsI", stateMutability: "view", inputs: [], outputs: [{ type: "bytes16" }] },
@@ -20,6 +19,16 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "remainingToday", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
   { type: "function", name: "dailyLimit", stateMutability: "view", inputs: [], outputs: [{ type: "uint128" }] },
   { type: "function", name: "isAllowlisted", stateMutability: "view", inputs: [{ name: "target", type: "address" }], outputs: [{ type: "bool" }] },
+  // V2.2: a proposal is recorded in validation (KeyRotationRecorded) and its delay starts in execution (KeyRotationProposed).
+  { type: "event", name: "KeyRotationRecorded", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "event", name: "KeyRotationProposed", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }, { name: "executeAfter", type: "uint48", indexed: false }] },
+  { type: "event", name: "KeyRotationCancelled", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "event", name: "KeyRotated", inputs: [{ name: "epoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "error", name: "RotationNotRecorded", inputs: [] },
+  { type: "error", name: "NoPendingRotation", inputs: [] },
+  { type: "error", name: "RotationNotReady", inputs: [{ name: "executeAfter", type: "uint48" }] },
+  { type: "error", name: "RootMismatch", inputs: [] },
+  { type: "error", name: "InvalidKey", inputs: [] },
 ] as const satisfies Abi;
 
 export const FACTORY_ABI = [

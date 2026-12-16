@@ -129,6 +129,18 @@ export class LeafStore {
     return q;
   }
 
+  /**
+   * Reserve a specific leaf q >= next (V2.2 propose leaves start at NORMAL_LEAVES). Leaves next..q-1 are skipped
+   * and never signed by this device. Durably moves the counter past q before returning q.
+   */
+  async reserveAt(root: string, q: number, limit: number): Promise<number> {
+    const s = await this.loadOk(root);
+    if (!Number.isInteger(q) || q < s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is below the leaf counter " + s.next);
+    if (q >= limit || q >= TOTAL_LEAVES) fail("KEYS_EXHAUSTED", "no usable leaf left for this operation on this key");
+    await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+    return q;
+  }
+
   /** Durably bind a freshly reserved leaf to the exact message it will sign, before the signature exists. */
   async bind(root: string, q: number, msgHex: string): Promise<void> {
     if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { getUserOperationHash } from "viem/account-abstraction";
 import fc from "fast-check";
-import { ENTRYPOINT_V07 } from "../src/constants.ts";
+import { keccak256 } from "viem";
+import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "../src/constants.ts";
+import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "../src/generated/pqaccount-creation-code.ts";
 import { dummySignature, nonceForLeaf, predictAccountAddress, userOpHash, type UserOperationV07 } from "../src/userop.ts";
 import { checkPassphrase } from "../src/passphrase.ts";
 
@@ -31,11 +33,17 @@ describe("UserOperation v0.7 hashing", () => {
 });
 
 describe("counterfactual address", () => {
-  it("embedded creation code reproduces the live PQAccountV2 test account on QMS Testnet 2", () => {
-    expect(predictAccountAddress("0xb18ac610968bce5934cc0ae343aa9c12", "0x041a25599f974f0656ca88d263e8ce40d9349ec2373826b68d16cc1579896ead", 50_000_000_000_000_000n, 0n))
-      .toBe("0xe4D006400f51140308AfCa064e7a9cDB621938A7");
-    expect(predictAccountAddress("0xb18ac610968bce5934cc0ae343aa9c12", "0x041a25599f974f0656ca88d263e8ce40d9349ec2373826b68d16cc1579896ead", 50_000_000_000_000_001n, 0n))
-      .not.toBe("0xe4D006400f51140308AfCa064e7a9cDB621938A7");
+  it("pins the PQAccountV2.2 factory and its creation code", () => {
+    expect(PQ_ACCOUNT_FACTORY).toBe("0xc0e3F6e65979466694C74e10A09019a3279ded21");
+    expect(PQ_ACCOUNT_CREATION_CODE_HASH).toBe("0xf9f3511dba164e5359da55ee8dc544c101c19981470e4b448aa5ef597a947a38");
+    expect(keccak256(PQ_ACCOUNT_CREATION_CODE)).toBe(PQ_ACCOUNT_CREATION_CODE_HASH);
+  });
+
+  it("embedded creation code reproduces the live PQAccountV2.2 test account on QMS Testnet 2", () => {
+    expect(predictAccountAddress("0xab7b74b65fc8c0e5b67cb1904996ec14", "0xae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365", 50_000_000_000_000_000n, 0n))
+      .toBe("0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E");
+    expect(predictAccountAddress("0xab7b74b65fc8c0e5b67cb1904996ec14", "0xae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365", 50_000_000_000_000_001n, 0n))
+      .not.toBe("0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E");
   });
 });
 

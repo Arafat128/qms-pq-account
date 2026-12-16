@@ -5,9 +5,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8 } from "./bytes.ts";
 import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
 import {
-  DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN, EMERGENCY_MIN_LEAVES_USED,
-  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
+  DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
+  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
@@ -91,7 +91,18 @@ export interface GasQuote {
   maxFeePerGas: bigint; maxPriorityFeePerGas: bigint; maxCostWei: bigint; deploysAccount: boolean; leaf: number;
 }
 
-export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending";
+export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
+
+/**
+ * On-chain pending rotation, read-only. pending is true whenever pendingKeyRotation() has a non-zero root,
+ * including half-pending proposals (recorded in validation, executeAfter 0). isOurs: the pending key is this
+ * wallet's planned next key. A pending rotation with isOurs false was proposed by someone else holding the key.
+ */
+export interface PendingRotationStatus {
+  accountId: string; address: Address; deployed: boolean;
+  pending: boolean; halfPending: boolean; I: Hex | null; root: Hex | null; executeAfter: number;
+  isOurs: boolean; phase: RotationPhase; chainTime: number;
+}
 
 export interface RotationPlan {
   accountId: string; address: Address; currentEpoch: number; nextEpoch: number; newI: Hex; newRoot: Hex;
@@ -104,14 +115,18 @@ export interface RotationPlan {
   /** Unix seconds after which finalize is valid (proposed / ready / foreign-pending). */
   executeAfter?: number;
   onchainLeavesUsed: number;
-  /** rotateKeyEmergency is possible (on-chain leavesUsed >= 896). */
-  emergencyAvailable: boolean;
 }
 
 export interface RotationResult {
   /** proposed: proposeKeyRotation landed, call again after executeAfter. waiting: delay not over, nothing sent.
-   *  finalized: the new key is active (finalize or emergency). */
-  phase: "proposed" | "waiting" | "finalized";
+   *  finalized: the new key is active (finalizeKeyRotation). half-pending: the proposal was recorded but its
+   *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again.
+   *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used. */
+  phase: "proposed" | "waiting" | "finalized" | "half-pending" | "finalize-failed";
+  /** finalize-failed only: true, because an included finalize spends its leaf of the new key even when it reverts. */
+  newKeyLeafUsed?: boolean;
+  /** finalize-failed only: what happened and what to do next. */
+  message?: string;
   txHash?: Hex; userOpHash?: Hex; executeAfter?: number; newEpoch: number; newRoot: Hex; send?: SendResult;
 }
 
@@ -151,7 +166,7 @@ function randomBelow(n: number): number {
 function randomSkip(span: number, base: number): number {
   return randomBelow(Math.min(span, Math.max(1, NORMAL_LEAVES - base + 1)));
 }
-type SendMode = "normal" | "keymgmt" | "finalize";
+type SendMode = "normal" | "propose" | "cancel" | "finalize";
 
 /**
  * Re-derive key roles once the chain-trusted key is known. Older keys can never sign again, so their seeds are
@@ -345,7 +360,8 @@ export class WalletCore {
     let phase: RotationPhase = "not-proposed";
     if (cs.pending) {
       const ours = a.keys.some((k) => k.status === "pending" && k.seed && eqHex(k.root, cs.pending!.root) && eqHex(k.I, cs.pending!.I));
-      phase = !ours ? "foreign-pending" : chainTime >= cs.pending.executeAfter ? "ready" : "proposed";
+      phase = !ours ? (cs.pending.executeAfter === 0 ? "foreign-half-pending" : "foreign-pending")
+        : cs.pending.executeAfter === 0 ? "half-pending" : chainTime >= cs.pending.executeAfter ? "ready" : "proposed";
     }
     let dailyLimitWei = BigInt(a.dailyLimit), remainingTodayWei = BigInt(a.dailyLimit);
     if (cs.deployed) ({ dailyLimit: dailyLimitWei, remainingToday: remainingTodayWei } = await this.chain.spendInfo(a.address));
@@ -413,11 +429,29 @@ export class WalletCore {
     };
   }
 
-  private async scanMaxUsed(address: Address, epoch: number): Promise<number> {
+  private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
     const all = Array.from({ length: TOTAL_LEAVES }, (_, q) => q);
     const used = await this.chain.leafUsage(address, BigInt(epoch), all);
     if (used.length !== TOTAL_LEAVES) fail("CHAIN", "incomplete leaf usage scan");
-    return used.lastIndexOf(true);
+    return used;
+  }
+
+  private async scanMaxUsed(address: Address, epoch: number): Promise<number> {
+    return (await this.scanUsage(address, epoch)).lastIndexOf(true);
+  }
+
+  /**
+   * V2.2: a forward jump (margin, random skip) must not burn unused cancel-only leaves (1016..1023). While a rotation
+   * is pending the current key may need one to cancel, and the contract guarantees one is left. If target would pass
+   * an unused cancel-only leaf above every used leaf, land on the first such leaf instead. Never moves below
+   * maxUsed + 1, so no used leaf becomes signable again.
+   */
+  private keepCancelLeaves(target: number, used: boolean[]): number {
+    const maxUsed = used.lastIndexOf(true);
+    for (let q = Math.max(CANCEL_ONLY_LEAVES_START, maxUsed + 1); q < TOTAL_LEAVES; q++) {
+      if (!used[q]) return target > q ? q : target;
+    }
+    return target;
   }
 
   /**
@@ -429,11 +463,12 @@ export class WalletCore {
     const root = rootKey(k);
     const l = await s.leaves.load(root);
     if (l.status === "ok" && s.synced.has(root)) return l.state;
-    const maxUsed = await this.scanMaxUsed(a.address, k.epoch);
+    const usage = await this.scanUsage(a.address, k.epoch);
+    const maxUsed = usage.lastIndexOf(true);
     let target: number | null = null;
     if (l.status !== "ok") target = Math.max(l.state?.next ?? 0, maxUsed + 1) + this.margin;
     else if (maxUsed >= l.state.next) target = maxUsed + 1 + this.margin;
-    if (target !== null) target += randomSkip(this.resyncJitterSpan, target);
+    if (target !== null) target = this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage);
     const st = target === null ? l.state! : await s.leaves.fastForward(root, k.epoch, target);
     s.synced.add(root);
     return st;
@@ -504,8 +539,9 @@ export class WalletCore {
 
   /**
    * Everything up to (not including) leaf reservation: key reconciliation, leaf sync, daily-limit pre-check,
-   * gas estimation and caps. mode: normal = execute(...) on leaves < 1008; keymgmt = propose/cancel/emergency as
-   * top-level callData, any leaf of the current key; finalize = finalizeKeyRotation signed by the pending key.
+   * gas estimation and caps. V2.2 leaf classes: normal = execute(...) on leaves < 1008; propose = whole callData
+   * proposeKeyRotation on leaves 1008..1015 (skipping unused normal leaves); cancel = whole callData
+   * cancelKeyRotation on the next leaf of any class; finalize = finalizeKeyRotation signed by the pending key.
    */
   private async prepare(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }) {
     const { key: active, cs } = await this.reconcile(a);
@@ -516,9 +552,10 @@ export class WalletCore {
       key = p!;
     }
     const st = await this.ensureLeafState(a, key, cs);
-    const limit = mode === "normal" ? NORMAL_LEAVES : TOTAL_LEAVES;
-    if (st.next >= limit) {
-      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)" : "no leaves left on this key");
+    const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : TOTAL_LEAVES;
+    if (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) >= limit : st.next >= limit) {
+      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)"
+        : mode === "propose" ? "all 8 proposal leaves (1008-1015) of this key are used; this key cannot propose a rotation any more" : "no leaves left on this key");
     }
     if (mode === "normal" && spend && cs.deployed && spend.value > 0n && spend.to !== a.address) {
       const room = await this.chain.spendRoom(a.address, spend.to);
@@ -528,26 +565,52 @@ export class WalletCore {
     const initial = a.keys.find((k) => k.epoch === 0)!;
     const deploy = !cs.deployed;
     const price = await this.bundler.gasPrice();
-    if (price.maxFeePerGas <= 0n || price.maxPriorityFeePerGas > price.maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
+    // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster, and a later deployment may reject it even with one.
+    // The core never attaches a paymaster, and refuses a zero fee unconditionally, so the guard holds either way.
+    const fee = (v: unknown, what: string): bigint => {
+      if (typeof v === "bigint") return v;
+      try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }
+      return fail("ZERO_FEE", "bundler returned an invalid " + what + "; nothing was signed");
+    };
+    const maxFeePerGas = fee(price?.maxFeePerGas, "maxFeePerGas");
+    const maxPriorityFeePerGas = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
+    if (maxFeePerGas <= 0n) fail("ZERO_FEE", "bundler quoted maxFeePerGas " + maxFeePerGas + "; the account rejects zero-fee UserOps, nothing was signed");
+    if (maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
     const draft: UserOperationV07 = {
       sender: a.address, nonce: nonceForLeaf(epoch, st.next), callData,
       ...(deploy ? { factory: a.factory, factoryData: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [initial.I, initial.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) } : {}),
-      callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
-      maxFeePerGas: price.maxFeePerGas, maxPriorityFeePerGas: price.maxPriorityFeePerGas, signature: dummySignature(st.next),
+      callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : mode === "propose" ? VERIFICATION_GAS_PROPOSE : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
+      maxFeePerGas, maxPriorityFeePerGas, signature: dummySignature(st.next),
     };
+    if (mode === "cancel") {
+      // N-02: tight fixed limits, so a cancel still fits when the account's gas cost cap was lowered to its 0.001 QMS floor.
+      draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
+      draft.callGasLimit = CANCEL_CALL_GAS;
+      draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
+    } else {
     const est = await this.bundler.estimate(draft);
     draft.callGasLimit = (est.callGasLimit * 12n) / 10n + 10_000n;
     draft.preVerificationGas = (est.preVerificationGas * 11n) / 10n;
     if (deploy) {
       const v = (est.verificationGasLimit * 12n) / 10n;
       draft.verificationGasLimit = v > VERIFICATION_GAS_WITH_DEPLOY ? v : VERIFICATION_GAS_WITH_DEPLOY;
+    } else if (mode === "propose") {
+      const v = (est.verificationGasLimit * 12n) / 10n;
+      draft.verificationGasLimit = v > VERIFICATION_GAS_PROPOSE ? v : VERIFICATION_GAS_PROPOSE;
+    }
     }
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
     if (totalGas > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs " + totalGas + " gas, above the " + MAX_GAS_PER_OP + " cap");
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
+    if (mode === "cancel" && totalGas > capWei / draft.maxFeePerGas) {
+      fail("CANCEL_GAS_CAPPED", "a cancel with tight limits (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower.");
+    }
     if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
-    return { key, cs, st, draft, deploy, epoch, limit, totalGas };
+    const leaf = mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next;
+    draft.nonce = nonceForLeaf(epoch, leaf);
+    draft.signature = dummySignature(leaf);
+    return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf };
   }
 
   private validateCall(req: SendRequest): { a: AccountRecord; callData: Hex; to: Address; value: bigint } {
@@ -585,7 +648,7 @@ export class WalletCore {
   private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
-      const { key, st, draft, deploy, epoch, limit } = await this.prepare(a, callData, mode, spend);
+      const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf } = await this.prepare(a, callData, mode, spend);
       const root = rootKey(key);
       let warning: string | undefined;
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
@@ -593,17 +656,19 @@ export class WalletCore {
         warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
       }
       const signed = await withLock("leaf:" + root, async () => {
-        const q = await s.leaves.reserve(root, limit);
+        const q = mode === "propose" ? await s.leaves.reserveAt(root, p0Leaf, limit) : await s.leaves.reserve(root, limit);
         const window = Array.from({ length: Math.min(GUARD_WINDOW, TOTAL_LEAVES - q) }, (_, i) => q + i);
         const used = await this.chain.leafUsage(a.address, epoch, window);
         if (used.length !== window.length) fail("CHAIN", "incomplete leaf usage reply");
         if (used.some(Boolean)) {
-          const maxUsed = await this.scanMaxUsed(a.address, key.epoch);
+          const usage = await this.scanUsage(a.address, key.epoch);
+          const maxUsed = usage.lastIndexOf(true);
           const target = maxUsed + 1 + this.margin;
-          await s.leaves.fastForward(root, key.epoch, target + randomSkip(this.resyncJitterSpan, target));
+          await s.leaves.fastForward(root, key.epoch, this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage));
           fail("ROLLBACK_DETECTED", "local leaf state was behind the chain (restored or rolled back); skipped past used leaves, nothing was signed. Retry.");
         }
         const op: UserOperationV07 = { ...draft, nonce: nonceForLeaf(epoch, q), signature: "0x" };
+        if (op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to sign a UserOp with maxFeePerGas 0");
         const hash = userOpHash(op, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex;
         const remote = await this.chain.entryPointUserOpHash(packUserOp(op));
         if (remote.toLowerCase() !== hash) fail("CHAIN", "EntryPoint hash disagrees with the locally computed UserOp hash; nothing was signed");
@@ -613,6 +678,7 @@ export class WalletCore {
         return { op, q, hash };
       });
 
+      if (signed.op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to send a UserOp with maxFeePerGas 0");
       const sent = await this.bundler.send(signed.op);
       if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash");
       const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning };
@@ -661,34 +727,38 @@ export class WalletCore {
     let executeAfter: number | undefined;
     if (cs.pending) {
       executeAfter = cs.pending.executeAfter;
-      if (!eqHex(cs.pending.root, pending.root) || !eqHex(cs.pending.I, pending.I)) phase = "foreign-pending";
+      const ours = eqHex(cs.pending.root, pending.root) && eqHex(cs.pending.I, pending.I);
+      if (!ours) phase = cs.pending.executeAfter === 0 ? "foreign-half-pending" : "foreign-pending";
+      else if (cs.pending.executeAfter === 0) phase = "half-pending";
       else phase = (await this.chain.latestTimestamp()) >= cs.pending.executeAfter ? "ready" : "proposed";
     }
-    const emergencyAvailable = cs.deployed && cs.leavesUsed >= EMERGENCY_MIN_LEAVES_USED;
     const when = executeAfter ? new Date(executeAfter * 1000).toISOString() : "";
     const summary =
       phase === "foreign-pending" ? "WARNING: a rotation to a key this wallet does not hold is pending on chain (finalizable after " + when + "). Someone else may hold your key: cancel it now with cancelRotation."
       : phase === "ready" ? "The new key's delay is over: run executeRotation to activate it."
       : phase === "proposed" ? "Rotation proposed; the new key can be activated after " + when + "."
+      : phase === "half-pending" ? "Your rotation was recorded but its delay never started, so it can never activate. Cancel it with cancelRotation, then propose again."
+      : phase === "foreign-half-pending" ? "WARNING: a rotation to a key this wallet does not hold is recorded on chain (its delay has not started). Someone else may hold your key: cancel it now with cancelRotation."
       : st.mustRotate ? "All " + NORMAL_LEAVES + " ordinary one-time keys are used: rotate now (only key management is possible)."
       : st.warn ? st.used + " of " + st.total + " one-time keys used. Propose a rotation now; it activates after the security delay."
       : st.used + " of " + st.total + " one-time keys used. No rotation needed yet.";
     return {
       accountId: a.id, address: a.address, currentEpoch: active.epoch, nextEpoch: pending.epoch, newI: pending.I, newRoot: pending.root,
       used: st.used, total: st.total, remaining: st.remaining, warn: st.warn, mustRotate: st.mustRotate, backupStale: st.backupStale,
-      recommended: st.warn || st.mustRotate || phase === "foreign-pending" || phase === "ready",
-      summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed, emergencyAvailable,
+      recommended: st.warn || st.mustRotate || phase === "foreign-pending" || phase === "foreign-half-pending" || phase === "half-pending" || phase === "ready",
+      summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed,
     };
   }
 
   /**
    * Drives the PQAccountV2 delayed rotation one step: propose (current key) -> wait securityDelay -> finalize
-   * (signed by the new key at epoch + 1). With emergency: true it uses rotateKeyEmergency, which is immediate but
-   * only allowed once 896 leaves are used on chain. Refuses while the newest backup predates the new key, because
+   * (signed by the new key at epoch + 1). There is no immediate path: every key change waits the security delay
+   * (PQAccountV2.1 removed rotateKeyEmergency). Refuses while the newest backup predates the new key, because
    * after the rotation an older backup can no longer control the account (allowStaleBackup overrides).
    */
-  async executeRotation(id: string, opts: { allowStaleBackup?: boolean; emergency?: boolean } = {}): Promise<RotationResult> {
+  async executeRotation(id: string, opts: { allowStaleBackup?: boolean } = {}): Promise<RotationResult> {
     const a = this.acct(id);
+    if (opts && typeof opts === "object" && "emergency" in opts) fail("INVALID_INPUT", "emergency rotation no longer exists (removed in PQAccountV2.1); every rotation is delayed: propose, wait, finalize");
     const plan = await this.planRotation(id);
     if (plan.backupStale && !opts.allowStaleBackup) fail("BACKUP_REQUIRED", "export a new backup first: it must contain the new key before the rotation runs");
     const out = (phase: RotationResult["phase"], send?: SendResult, executeAfter?: number): RotationResult =>
@@ -701,29 +771,78 @@ export class WalletCore {
       }
       return send;
     };
-    if (opts.emergency) {
-      if (!plan.emergencyAvailable) fail("INVALID_INPUT", "emergency rotation needs " + EMERGENCY_MIN_LEAVES_USED + " leaves used on chain (now " + plan.onchainLeavesUsed + ")");
-      const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotateKeyEmergency", args: [plan.newI, plan.newRoot] });
-      return out("finalized", await settle(await this.sendCall(a, data, "keymgmt"), "finalized"));
-    }
-    if (plan.phase === "foreign-pending") fail("ROTATION_PENDING_FOREIGN", "a rotation to a key this wallet does not hold is pending; call cancelRotation first");
+    if (plan.phase === "foreign-pending" || plan.phase === "foreign-half-pending") fail("ROTATION_PENDING_FOREIGN", "a rotation to a key this wallet does not hold is pending; call cancelRotation first");
+    if (plan.phase === "half-pending") return out("half-pending", undefined, 0);
     if (plan.phase === "not-proposed") {
       const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });
-      const send = await settle(await this.sendCall(a, data, "keymgmt"), "proposed");
+      const sentRaw = await this.sendCall(a, data, "propose");
+      if (sentRaw.status === "reverted") {
+        // V2.2: validation records the proposal; if execution fails (e.g. out of gas) it stays half-pending.
+        const { cs } = await this.reconcile(a);
+        if (cs.pending && cs.pending.executeAfter === 0 && eqHex(cs.pending.root, plan.newRoot)) return out("half-pending", sentRaw, 0);
+      }
+      const send = await settle(sentRaw, "proposed");
       const { cs } = await this.reconcile(a);
+      if (send.status === "included" && cs.pending && cs.pending.executeAfter === 0 && eqHex(cs.pending.root, plan.newRoot)) return out("half-pending", send, 0);
       return out("proposed", send, cs.pending?.executeAfter);
     }
     if (plan.phase === "proposed") return out("waiting", undefined, plan.executeAfter);
     const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "finalizeKeyRotation", args: [plan.newRoot] });
-    return out("finalized", await settle(await this.sendCall(a, data, "finalize"), "finalized"), plan.executeAfter);
+    // N-01: a finalize is always sent alone, as its own single-op submission; this core never batches UserOps.
+    // A cancel by the current key anywhere in the same bundle clears the proposal before the finalize executes,
+    // so the finalize reverts and its leaf of the new key is spent.
+    const sent = await this.sendCall(a, data, "finalize");
+    if (sent.status === "pending") return out("finalized", sent, plan.executeAfter);
+    // Check the receipt and the chain: keyEpoch(), lmsRoot() and pendingKeyRotation() must show the new key.
+    const cs = await this.chain.accountState(a.address);
+    const active = cs.deployed && cs.epoch === BigInt(plan.nextEpoch) && !!cs.root && eqHex(cs.root, plan.newRoot) && !cs.pending;
+    if (sent.status === "included" && active) {
+      await this.reconcile(a);
+      return out("finalized", sent, plan.executeAfter);
+    }
+    const why = sent.status === "reverted"
+      ? "the finalize was included but reverted" + (sent.reason ? " (" + sent.reason + ")" : "")
+      : "the finalize was included but the chain does not show the new key as active";
+    const state = active ? "the new key is active now"
+      : cs.pending ? (cs.pending.executeAfter === 0 ? "the proposal is still recorded but its delay never started; cancel it and propose again" : "the rotation is still pending")
+      : "nothing is pending any more (it was cancelled, or another key is active); if it was cancelled, propose again";
+    return {
+      ...out("finalize-failed", sent, plan.executeAfter),
+      newKeyLeafUsed: true,
+      message: why + "; a leaf of the new key (epoch " + plan.nextEpoch + ", leaf " + sent.leaf + ") was used. " + state + ".",
+    };
   }
 
-  /** cancelKeyRotation with the current key (allowed on reserved leaves). Keeps this wallet's planned key for a re-proposal. */
+  /**
+   * Read-only view of the on-chain pending rotation for alerts. Never generates keys, writes or signs.
+   * isOurs is false when a rotation to a key other than this wallet's planned next key is pending (foreign proposal).
+   */
+  async getPendingRotation(id: string): Promise<PendingRotationStatus> {
+    const a = this.acct(id);
+    await this.checkChain();
+    const [cs, chainTime] = await Promise.all([this.chain.accountState(a.address), this.chain.latestTimestamp()]);
+    const p = cs.pending;
+    const planned = a.keys.find((k) => k.status === "pending");
+    const isOurs = !!p && !!planned && !!planned.seed && eqHex(planned.root, p.root) && eqHex(planned.I, p.I);
+    let phase: RotationPhase = "not-proposed";
+    if (p) phase = !isOurs ? (p.executeAfter === 0 ? "foreign-half-pending" : "foreign-pending") : p.executeAfter === 0 ? "half-pending" : chainTime >= p.executeAfter ? "ready" : "proposed";
+    return {
+      accountId: a.id, address: a.address, deployed: cs.deployed, pending: !!p, halfPending: !!p && p.executeAfter === 0,
+      I: p?.I ?? null, root: p?.root ?? null, executeAfter: p?.executeAfter ?? 0, isOurs, phase, chainTime,
+    };
+  }
+
+  /**
+   * cancelKeyRotation with the current key. Uses the next leaf wherever the counter is: a normal leaf while normal
+   * leaves remain, otherwise a propose leaf, otherwise a cancel-only leaf. Never skips ahead to the cancel-only
+   * leaves, because the skipped propose leaves would be burned for nothing. Also cancels half-pending proposals.
+   * Keeps this wallet's planned key for a re-proposal.
+   */
   async cancelRotation(id: string): Promise<SendResult> {
     const a = this.acct(id);
     const { cs } = await this.reconcile(a);
     if (!cs.pending) fail("INVALID_INPUT", "no rotation is pending on chain");
-    return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "keymgmt");
+    return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "cancel");
   }
 
   // ---------------------------------------------------------------- backup
@@ -837,7 +956,9 @@ export class WalletCore {
         const chainMax = p.scans.get(k.root) ?? (k.epoch >= p.active.epoch ? await this.scanMaxUsed(rec.address, k.epoch) : -1);
         if (!snap && local.status === "missing" && chainMax < 0) { await s.leaves.init(root, k.epoch); s.synced.add(root); continue; }
         const base = Math.max(snap?.next ?? 0, local.state?.next ?? 0, chainMax + 1) + this.margin;
-        const ff = await s.leaves.fastForward(root, k.epoch, base + randomSkip(this.restoreSkipSpan, base), snap?.signed);
+        let want = base + randomSkip(this.restoreSkipSpan, base);
+        if (want > CANCEL_ONLY_LEAVES_START && k.epoch === p.active.epoch && chainMax >= 0) want = this.keepCancelLeaves(want, await this.scanUsage(rec.address, k.epoch));
+        const ff = await s.leaves.fastForward(root, k.epoch, want, snap?.signed);
         s.synced.add(root);
         if (k.root === p.active.root) st = ff;
       }
