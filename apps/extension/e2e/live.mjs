@@ -15,8 +15,11 @@ import { chromium } from "playwright-core";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
 import { join, resolve, dirname, basename } from "node:path";
 import { execFileSync } from "node:child_process";
-import { userInfo } from "node:os";
-import { assertRunFolderOutsideRepo, resumeDecision, rollbackCheck, nextMarker } from "./liveGuards.mjs";
+import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import {
+  aclIsOwnerOnly, anchorBaseDir, anchorOf, anchorPath, assertRunFolderOutsideRepo, icaclsArgs, nextMarker, parseSid, realPath, resumeDecision, rollbackCheck,
+} from "./liveGuards.mjs";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
@@ -32,21 +35,44 @@ if (!LIVE || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT ?? "") || !AMOUNT) throw new 
 if (DRY && !RESUME) throw new Error("--dry only applies to --resume");
 const REPO = resolve(here, "../../..");
 assertRunFolderOutsideRepo(LIVE, REPO);
-const MARKER = join(dirname(resolve(LIVE)), basename(resolve(LIVE)) + ".run-marker.json");
+// Resolve links/junctions first, so the marker sits next to the real run folder.
+const LIVE_REAL = realPath(LIVE);
+const MARKER = join(dirname(LIVE_REAL), basename(LIVE_REAL) + ".run-marker.json");
+// The anchor lives in a per-user folder, keyed by the run folder's real path: copying the run folder's parent (folder +
+// marker) does not copy it, so a marker restored together with an older run folder no longer matches the anchor.
+const ANCHOR = anchorPath(LIVE, anchorBaseDir(process.env, process.platform, homedir()));
 mkdirSync(SHOTS, { recursive: true });
 mkdirSync(LIVE, { recursive: true, mode: 0o700 });
 
+let cachedSid = null;
+function currentUserSid() {
+  if (!cachedSid) cachedSid = parseSid(execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" }));
+  return cachedSid;
+}
 /** C-01: owner-only access. POSIX mode 0600/0700, plus icacls on Windows (modes are not enforced there). */
 function restrictToCurrentUser(path, dir = false) {
   try { chmodSync(path, dir ? 0o700 : 0o600); } catch { /* not supported */ }
   if (process.platform === "win32") {
-    const user = userInfo().username;
-    execFileSync("icacls", [path, "/inheritance:r", "/grant:r", user + ":" + (dir ? "(OI)(CI)F" : "F")], { stdio: "ignore" });
+    const sid = currentUserSid();
+    execFileSync("icacls", icaclsArgs(path, sid, dir), { stdio: "ignore" });
+    const acl = execFileSync("icacls", [path], { encoding: "utf8" });
+    const user = execFileSync("whoami", [], { encoding: "utf8" }).trim();
+    const res = aclIsOwnerOnly(acl, path, [user, "*" + sid, "NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"]);
+    if (!res.ok) throw new Error("could not restrict " + (dir ? "the run folder" : "a run file") + " to the current user");
   }
 }
 restrictToCurrentUser(LIVE, true);
-const readMarker = () => { try { return JSON.parse(readFileSync(MARKER, "utf8")); } catch { return null; } };
-const updateMarker = (patch) => writeFileSync(MARKER, JSON.stringify(nextMarker(readMarker(), patch), null, 2));
+const readJson = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return null; } };
+const readMarker = () => readJson(MARKER);
+const readAnchor = () => readJson(ANCHOR);
+// The anchor is written first: a crash between the two writes leaves the marker behind the anchor, which fails closed.
+const updateMarker = (patch) => {
+  const prev = readMarker();
+  const next = nextMarker(prev, { ...patch, anchorId: prev?.anchorId ?? readAnchor()?.anchorId ?? randomUUID() });
+  mkdirSync(dirname(ANCHOR), { recursive: true, mode: 0o700 });
+  writeFileSync(ANCHOR, JSON.stringify(anchorOf(next), null, 2), { mode: 0o600 });
+  writeFileSync(MARKER, JSON.stringify(next, null, 2));
+};
 const RPC = "https://rpc.testnet.qms.finance";
 const WORDS = ["amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper", "kelp", "lumen", "maple", "nectar", "onyx", "prism", "quartz", "raven", "sierra", "tundra"];
 const randomPass = () => { const b = randomBytes(8); return [...b.subarray(0, 5)].map((x) => WORDS[x % WORDS.length]).join("-") + "-" + b.readUInt16BE(5) + "-" + randomBytes(6).toString("base64url"); };
@@ -110,7 +136,7 @@ async function resumeFromHome() {
   const state = { deployed: v0.status?.deployed, leafUsed: v0.leaf?.used ?? 0 };
   const chain = await chainView(v0.address);
   // C-03: a profile restored from an older copy must not sign a leaf that an earlier run may already have signed.
-  const rb = rollbackCheck({ address: v0.address, state, chain, marker: readMarker() });
+  const rb = rollbackCheck({ address: v0.address, state, chain, marker: readMarker(), anchor: readAnchor() });
   check("resume: profile matches the chain and the run marker (no rollback)", rb.ok, rb.reasons.join("; "));
   if (!rb.ok) throw new Error("resume refused: " + rb.reasons.join("; "));
   // C-02: failed checks abort; a deployed account or used leaf aborts unless --force.
