@@ -1,8 +1,9 @@
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, canonicalJson, ctEqual, hexToBytes, randomBytes, utf8 } from "./bytes.ts";
-import { CANCEL_ONLY_LEAVES_START, TOTAL_LEAVES } from "./constants.ts";
+import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, TOTAL_LEAVES } from "./constants.ts";
 import { WalletError, fail } from "./errors.ts";
+import { withLock } from "./lock.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 
 /** Marks a leaf whose two stored copies disagree about the signed message: it can never be signed again. */
@@ -11,7 +12,7 @@ export const CONFLICT = "conflict";
 export interface LeafState {
   root: string;
   epoch: number;
-  /** Every leaf below next is consumed (signed, reserved and abandoned, or skipped). */
+  /** Every leaf below next is consumed (signed, reserved and abandoned, or skipped). Propose leaves are tracked by signed only. */
   next: number;
   seq: number;
   /** leaf -> userOpHash (hex, no 0x) it is bound to. */
@@ -23,9 +24,17 @@ export type LeafLoad =
   | { status: "missing"; state: null; detail: string }
   | { status: "unclear"; state: LeafState | null; detail: string };
 
-interface Rec { kind: "qms-pq-leaf"; v: 1; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
+interface Rec { kind: "qms-pq-leaf"; v: 1 | 2; root: string; epoch: number; next: number; seq: number; signed: Record<string, string>; writer: string; mac: string }
 
 const isHex64 = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+
+/**
+ * B-08: propose leaves (NORMAL_LEAVES..CANCEL_ONLY_LEAVES_START-1) are claimed by their binding alone and never move
+ * the counter, so proposing a rotation early does not end ordinary sends on the current key during the delay.
+ */
+export const isProposeLeaf = (q: number): boolean => Number.isInteger(q) && q >= NORMAL_LEAVES && q < CANCEL_ONLY_LEAVES_START;
+/** Propose or cancel-only leaf (1008-1023): picked by its own scan, so it may be bound above the ordinary counter. */
+export const isSpecialLeaf = (q: number): boolean => Number.isInteger(q) && q >= NORMAL_LEAVES && q < TOTAL_LEAVES;
 
 /**
  * Write-ahead one-time-key state. Two MAC-authenticated copies per key (written A then B); a load merges the
@@ -47,6 +56,14 @@ export class LeafStore {
   /** After lock(): every further read or write fails instead of using a wiped MAC key. */
   close(): void { this.closed = true; }
 
+  /**
+   * R5-1: every read-modify-write of one key's record runs under one exclusive lock (Web Locks across the extension's
+   * service worker, popup and pages; in-process otherwise). Without it a fastForward or import in one context could
+   * write back a stale copy and drop a binding another context just made, and a dropped binding is how a skipped
+   * cancel-only leaf becomes claimable for a second message.
+   */
+  private locked<T>(root: string, fn: () => Promise<T>): Promise<T> { return withLock("leafrec:" + root, fn); }
+
   private open(): void { if (this.closed) throw new WalletError("LOCKED", "wallet is locked"); }
 
   private mac(r: Omit<Rec, "mac">): string {
@@ -57,7 +74,7 @@ export class LeafStore {
     if (raw === null || raw === undefined) return null;
     let r: Rec;
     try { r = JSON.parse(raw); } catch { return "invalid"; }
-    if (!r || r.kind !== "qms-pq-leaf" || r.v !== 1 || r.root !== root || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return "invalid";
+    if (!r || r.kind !== "qms-pq-leaf" || (r.v !== 1 && r.v !== 2) || r.root !== root || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return "invalid";
     const { mac, ...body } = r;
     if (!ctEqual(hexToBytes(mac), hexToBytes(this.mac(body)))) return "invalid";
     if (!Number.isInteger(r.next) || r.next < 0 || r.next > TOTAL_LEAVES) return "invalid";
@@ -65,7 +82,7 @@ export class LeafStore {
     if (!r.signed || typeof r.signed !== "object") return "invalid";
     for (const [k, v] of Object.entries(r.signed)) {
       const q = Number(k);
-      if (!Number.isInteger(q) || q < 0 || q >= r.next || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
+      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isSpecialLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
     }
     return r;
   }
@@ -102,7 +119,9 @@ export class LeafStore {
     if (!Number.isInteger(s.next) || s.next < 0 || s.next > TOTAL_LEAVES) fail("LEAF_STATE", "invalid leaf counter");
     const signed: Record<string, string> = {};
     for (const [k, v] of Object.entries(s.signed)) signed[k] = v;
-    const body: Omit<Rec, "mac"> = { kind: "qms-pq-leaf", v: 1, root: s.root, epoch: s.epoch, next: s.next, seq: s.seq, signed, writer: bytesToHex(randomBytes(8)) };
+    // v2 (R5): records may bind propose leaves above the counter. Pre-R5 builds cannot open an R5 vault at all (vault
+    // payload v2), so they never see these records and cannot rebuild them from scratch.
+    const body: Omit<Rec, "mac"> = { kind: "qms-pq-leaf", v: 2, root: s.root, epoch: s.epoch, next: s.next, seq: s.seq, signed, writer: bytesToHex(randomBytes(8)) };
     const raw = JSON.stringify({ ...body, mac: this.mac(body) });
     await this.storage.set(STORAGE_KEYS.leafA(s.root), raw);
     await this.storage.set(STORAGE_KEYS.leafB(s.root), raw);
@@ -112,21 +131,25 @@ export class LeafStore {
 
   /** First state of a brand-new key. Refuses if anything is stored already. */
   async init(root: string, epoch: number): Promise<void> {
-    const l = await this.load(root);
-    if (l.status !== "missing") fail("LEAF_STATE", "leaf state already exists for this key");
-    await this.write({ root, epoch, next: 0, seq: 1, signed: {} });
+    return this.locked(root, async () => {
+      const l = await this.load(root);
+      if (l.status !== "missing") fail("LEAF_STATE", "leaf state already exists for this key");
+      await this.write({ root, epoch, next: 0, seq: 1, signed: {} });
+    });
   }
 
   /** Write-ahead reservation: the counter is durably past q before q is returned. */
   async reserve(root: string, limit: number): Promise<number> {
-    const s = await this.loadOk(root);
-    const q = s.next;
-    if (q >= limit) {
-      fail("KEYS_EXHAUSTED",
-        limit >= TOTAL_LEAVES ? "all one-time leaves of this key are used" : "only the leaves kept for key rotation remain; rotate the key");
-    }
-    await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
-    return q;
+    return this.locked(root, async () => {
+      const s = await this.loadOk(root);
+      const q = s.next;
+      if (q >= limit) {
+        fail("KEYS_EXHAUSTED",
+          limit >= TOTAL_LEAVES ? "all one-time leaves of this key are used" : "only the leaves kept for key rotation remain; rotate the key");
+      }
+      await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+      return q;
+    });
   }
 
   /**
@@ -134,11 +157,13 @@ export class LeafStore {
    * and never signed by this device. Durably moves the counter past q before returning q.
    */
   async reserveAt(root: string, q: number, limit: number): Promise<number> {
-    const s = await this.loadOk(root);
-    if (!Number.isInteger(q) || q < s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is below the leaf counter " + s.next);
-    if (q >= limit || q >= TOTAL_LEAVES) fail("KEYS_EXHAUSTED", "no usable leaf left for this operation on this key");
-    await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
-    return q;
+    return this.locked(root, async () => {
+      const s = await this.loadOk(root);
+      if (!Number.isInteger(q) || q < s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is below the leaf counter " + s.next);
+      if (q >= limit || q >= TOTAL_LEAVES) fail("KEYS_EXHAUSTED", "no usable leaf left for this operation on this key");
+      await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+      return q;
+    });
   }
 
   /**
@@ -147,28 +172,53 @@ export class LeafStore {
    * needs a binding first), so nothing is written here: bind() makes the claim durable before the signature exists.
    */
   async claimCancelLeaf(root: string, q: number): Promise<number> {
-    const s = await this.loadOk(root);
     if (!Number.isInteger(q) || q < CANCEL_ONLY_LEAVES_START || q >= TOTAL_LEAVES) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a cancel-only leaf");
-    if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
-    if (q >= s.next) await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
-    return q;
+    return this.claimUnbound(root, q);
+  }
+
+  /**
+   * B-08: claim propose leaf q (NORMAL_LEAVES..CANCEL_ONLY_LEAVES_START-1) that this store never bound, like
+   * claimCancelLeaf. PQAccountV2.2 accepts only proposeKeyRotation or cancelKeyRotation on these leaves, so even a
+   * leaf signed elsewhere under a lost binding can never carry a transfer: the worst case is a proposal or cancel that
+   * the owner cancels or repeats. Refusing these leaves instead could leave the key unable to rotate at all.
+   * Nothing is written: bind() (under the leaf-record lock) makes the claim durable before the signature exists, and
+   * the ordinary counter stays put.
+   */
+  async claimProposeLeaf(root: string, q: number): Promise<number> {
+    if (!isProposeLeaf(q)) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a propose leaf");
+    return this.locked(root, async () => {
+      const s = await this.loadOk(root);
+      if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
+      return q;
+    });
+  }
+
+  private claimUnbound(root: string, q: number): Promise<number> {
+    return this.locked(root, async () => {
+      const s = await this.loadOk(root);
+      if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
+      if (q >= s.next) await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+      return q;
+    });
   }
 
   /** Durably bind a freshly reserved leaf to the exact message it will sign, before the signature exists. */
   async bind(root: string, q: number, msgHex: string): Promise<void> {
     if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");
-    const s = await this.loadOk(root);
-    if (!Number.isInteger(q) || q < 0 || q >= s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
-    const prev = s.signed[q];
-    if (prev === msgHex) return;
-    if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
-    await this.write({ ...s, signed: { ...s.signed, [q]: msgHex }, seq: s.seq + 1 });
+    return this.locked(root, async () => {
+      const s = await this.loadOk(root);
+      if (!Number.isInteger(q) || q < 0 || (q >= s.next && !isSpecialLeaf(q))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
+      const prev = s.signed[q];
+      if (prev === msgHex) return;
+      if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
+      await this.write({ ...s, signed: { ...s.signed, [q]: msgHex }, seq: s.seq + 1 });
+    });
   }
 
   /** Re-read persisted state and require that q is bound to exactly this message. Called right before signing. */
   async assertBound(root: string, q: number, msgHex: string): Promise<void> {
     const s = await this.loadOk(root);
-    if (!(q < s.next) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
+    if (!(q < s.next || isSpecialLeaf(q)) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
   }
 
   /**
@@ -176,20 +226,24 @@ export class LeafStore {
    * bindings from another copy (a backup); a leaf bound to two different messages becomes CONFLICT (never signable).
    */
   async fastForward(root: string, epoch: number, minNext: number, mergeSigned?: Record<string, string>): Promise<LeafState> {
-    const l = await this.load(root);
-    const cur = l.state;
-    const signed: Record<number, string> = { ...(cur?.signed ?? {}) };
-    let floor = 0;
-    for (const [k, v] of Object.entries(mergeSigned ?? {})) {
-      const q = Number(k);
-      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
-      signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
-      floor = Math.max(floor, q + 1);
-    }
-    const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
-    const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };
-    await this.write(s);
-    return s;
+    return this.locked(root, async () => {
+      const l = await this.load(root);
+      const cur = l.state;
+      const signed: Record<number, string> = { ...(cur?.signed ?? {}) };
+      let floor = 0;
+      for (const [k, v] of Object.entries(mergeSigned ?? {})) {
+        const q = Number(k);
+        if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
+        signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
+        // Propose leaves may stay bound above the counter (B-08); every other bound leaf must sit below it, or the
+        // record would not parse back.
+        if (!isSpecialLeaf(q)) floor = Math.max(floor, q + 1);
+      }
+      const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
+      const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };
+      await this.write(s);
+      return s;
+    });
   }
 
 }

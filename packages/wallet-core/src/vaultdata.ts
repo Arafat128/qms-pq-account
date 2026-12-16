@@ -37,7 +37,29 @@ export interface VaultData {
   lastBackupAt: string | null;
   /** Only present inside backups. */
   leaves?: Record<string, LeafSnapshot>;
+  /**
+   * R5-2: backup format version. Absent means 1 (leaf journal only); 2 adds rotops. Only present inside backups.
+   * A backup from a newer format is refused rather than restored with parts silently missing.
+   */
+  bv?: number;
+  /** R5-2: stored signed rotation ops per key root (0x-prefixed), in the rotops.ts JSON encoding. Only inside backups. */
+  rotops?: Record<string, unknown[]>;
+  /** R5 integration: unsettled signed ordinary ops per key root (pendingops.ts JSON encoding). Only inside backups (format 2). */
+  pendops?: Record<string, unknown[]>;
+  /** R5 integration: held pending-send charges per account address (ledger items). Only inside backups (format 2). */
+  pending?: Record<string, unknown[]>;
+  /**
+   * R5 review: install ids of other devices that held this vault's keys (the device a backup came from, and its own
+   * peers). Their first choice of a free propose or cancel-only leaf is avoided, so a restored device never picks the
+   * leaf the old device most likely signed for a rotation op that has not landed yet.
+   */
+  peers?: string[];
+  /** R5-1: random id of this install (vault only, never copied into a backup, so every restore gets a fresh one). */
+  installId?: string;
 }
+
+/** R5-2: the backup format this build writes; it reads every version up to it. */
+export const BACKUP_FORMAT = 2;
 
 const MAGIC = utf8("QPW1");
 const hexRe = (bytes: number) => new RegExp("^0x[0-9a-f]{" + bytes * 2 + "}$");
@@ -55,7 +77,8 @@ export function validLabel(label: unknown): string {
 export function encodeVault(d: VaultData): Uint8Array {
   const secrets: Uint8Array[] = [];
   const json = {
-    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves,
+    // v2 (R5): pre-R5 builds refuse this payload instead of unlocking and rebuilding one-time-key state they cannot read.
+    v: 2, keysChangedAt: d.keysChangedAt, peers: d.peers, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -79,7 +102,7 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
   if (sec.length % 32 !== 0) fail("CORRUPTED", "bad secret section");
   const nSecrets = sec.length / 32;
   const used = new Set<number>();
-  if (!j || j.v !== 1 || !Array.isArray(j.accounts)) fail("CORRUPTED", "bad vault structure");
+  if (!j || (j.v !== 1 && j.v !== 2) || !Array.isArray(j.accounts)) fail("CORRUPTED", "bad vault structure");
   if (j.keysChangedAt !== null && !isIso(j.keysChangedAt)) fail("CORRUPTED", "bad keysChangedAt");
   if (j.lastBackupAt !== null && !isIso(j.lastBackupAt)) fail("CORRUPTED", "bad lastBackupAt");
   const ids = new Set<string>(), addrs = new Set<string>(), roots = new Set<string>();
@@ -125,7 +148,32 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
       leaves[root] = { next: s.next, signed: { ...s.signed } };
     }
   }
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves };
+  if (j.bv !== undefined && (!opts.allowLeaves || !Number.isInteger(j.bv) || j.bv < 1)) fail("CORRUPTED", "bad backup format version");
+  if (j.bv !== undefined && j.bv > BACKUP_FORMAT) fail("CORRUPTED", "backup was made by a newer wallet version (format " + j.bv + "); update the wallet to restore it");
+  let rotops: Record<string, unknown[]> | undefined;
+  if (j.rotops !== undefined) {
+    if (!opts.allowLeaves || (j.bv ?? 1) < 2 || typeof j.rotops !== "object" || j.rotops === null) fail("CORRUPTED", "unexpected rotation op section");
+    rotops = {};
+    for (const [root, list] of Object.entries<any>(j.rotops)) {
+      if (!ROOT_RE.test(root) || !Array.isArray(list) || list.length > TOTAL_LEAVES) fail("CORRUPTED", "bad rotation op section");
+      rotops[root] = list;
+    }
+  }
+  const section = (name: string, x: unknown, keyOk: (k: string) => boolean): Record<string, unknown[]> | undefined => {
+    if (x === undefined) return undefined;
+    if (!opts.allowLeaves || (j.bv ?? 1) < 2 || typeof x !== "object" || x === null) fail("CORRUPTED", "unexpected " + name + " section");
+    const out: Record<string, unknown[]> = {};
+    for (const [k, list] of Object.entries<any>(x as Record<string, unknown>)) {
+      if (!keyOk(k) || !Array.isArray(list) || list.length > TOTAL_LEAVES) fail("CORRUPTED", "bad " + name + " section");
+      out[k] = list;
+    }
+    return out;
+  };
+  const pendops = section("pending op", j.pendops, (k) => ROOT_RE.test(k));
+  const pending = section("pending send", j.pending, (k) => isAddress(k, { strict: false }));
+  if (j.peers !== undefined && (!Array.isArray(j.peers) || j.peers.length > 64 || !j.peers.every((p: unknown) => typeof p === "string" && /^[0-9a-f]{32}$/.test(p)))) fail("CORRUPTED", "bad peer list");
+  if (j.installId !== undefined && (opts.allowLeaves || typeof j.installId !== "string" || !/^[0-9a-f]{32}$/.test(j.installId))) fail("CORRUPTED", "bad install id");
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {

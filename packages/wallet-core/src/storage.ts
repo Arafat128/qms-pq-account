@@ -33,4 +33,5 @@ export const STORAGE_KEYS = {
   leafB: (root: string) => "qms-pq/leaf/" + root + "/b",
   app: (name: string) => "qms-pq/app/" + name,
   rotationOps: (root: string) => "qms-pq/rotop/" + root,
+  pendingOps: (root: string) => "qms-pq/pendop/" + root,
 } as const;

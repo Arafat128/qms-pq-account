@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NORMAL_LEAVES, RESTORE_SKIP_SPAN } from "../src/constants.ts";
+import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, RESTORE_SKIP_SPAN } from "../src/constants.ts";
 import { MemoryStorage } from "../src/storage.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
@@ -42,7 +42,12 @@ describe("restores from one backup get separate random leaf ranges", () => {
       const d = devices[i % 2];
       if (i % 5 === 3) net.dropNext = 1;
       try { await d.w.buildAndSend({ accountId: d.id, to: RECIPIENT, valueWei: v() }); }
-      catch (e) { if ((e as { code?: string }).code !== "ROLLBACK_DETECTED") throw e; }
+      catch (e) {
+        const c = (e as { code?: string }).code;
+        // R5-1: each device pauses on the other's leaves; this test plays an owner who acknowledges every time.
+        if (c === "FOREIGN_SIGNER") { await d.w.acknowledgeForeignLeaves(d.id); }
+        else if (c !== "ROLLBACK_DETECTED") throw e;
+      }
       net.dropNext = 0;
       expect(net.reuse).toEqual([]);
     }
@@ -56,6 +61,7 @@ describe("restores from one backup get separate random leaf ranges", () => {
     const imp = (await d.importBackup(blob, PASS2)).imported[0];
     const base = NORMAL_LEAVES - 21 + 1 + 16;
     expect(imp.nextLeaf).toBeGreaterThanOrEqual(base);
-    expect(imp.nextLeaf).toBeLessThanOrEqual(NORMAL_LEAVES);
+    // Unmined-signature gap: 32 past the highest used leaf lands past the ordinary leaves here; ordinary sends stop.
+    expect(imp.nextLeaf).toBeLessThanOrEqual(CANCEL_ONLY_LEAVES_START + 8);
   }, 60_000);
 });
