@@ -1,6 +1,6 @@
 // The single place the extension builds its wallet core: packages/wallet-core over chrome.storage and the RPC/bundler from settings.
 import {
-  RpcBundlerClient, RpcChainReader, WalletCore,
+  CoreError, RpcBundlerClient, RpcChainReader, WalletCore,
   type BundlerClient, type ChainReader as CoreChainReader, type StorageAdapter as CoreStorageAdapter,
 } from "@qms-pq/wallet-core";
 import { RpcChain } from "./chain";
@@ -9,6 +9,8 @@ import type { ChainReader, CoreDeps, StorageAdapter } from "./types";
 export type CoreKind = "real";
 export const CORE_KIND: CoreKind = "real";
 export const RPC_TIMEOUT_MS = 30_000;
+const SCAN_DEADLINE_MS = 120_000;
+const RATE_LIMITED = /rate limit|too many requests|HTTP 429/i;
 
 /** The core stores strings; anything else under its keys reads as missing (the core then fails closed). */
 export function coreStorage(s: StorageAdapter): CoreStorageAdapter {
@@ -33,7 +35,28 @@ class SettingsChainReader implements CoreChainReader {
   constructor(private readonly c: () => CoreChainReader) {}
   chainId() { return this.c().chainId(); }
   accountState(...a: Parameters<CoreChainReader["accountState"]>) { return this.c().accountState(...a); }
-  leafUsage(...a: Parameters<CoreChainReader["leafUsage"]>) { return this.c().leafUsage(...a); }
+  /**
+   * Leaf scans ask the EntryPoint for up to 1,024 nonces, which public RPCs rate-limit. An undeployed account has never
+   * run a UserOp, so all its nonces are zero and no scan is needed. Otherwise scan in slices with backoff on rate
+   * limits, and fail with a clear error at the deadline instead of hanging.
+   */
+  async leafUsage(...[account, epoch, leaves]: Parameters<CoreChainReader["leafUsage"]>) {
+    const c = this.c();
+    if (!(await c.accountState(account)).deployed) return leaves.map(() => false);
+    const deadline = Date.now() + SCAN_DEADLINE_MS;
+    const out: boolean[] = [];
+    for (let i = 0; i < leaves.length; i += 128) {
+      const slice = leaves.slice(i, i + 128);
+      for (let delay = 500; ; delay = Math.min(delay * 2, 8000)) {
+        try { out.push(...await c.leafUsage(account, epoch, slice)); break; } catch (e) {
+          if (!RATE_LIMITED.test(String((e as Error)?.message))) throw e;
+          if (Date.now() + delay > deadline) throw new CoreError("CHAIN", "the RPC endpoint is rate limiting the key-usage check; try again in a minute or set your own RPC in Settings");
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
+    }
+    return out;
+  }
   entryPointUserOpHash(...a: Parameters<CoreChainReader["entryPointUserOpHash"]>) { return this.c().entryPointUserOpHash(...a); }
   factoryAddress(...a: Parameters<CoreChainReader["factoryAddress"]>) { return this.c().factoryAddress(...a); }
   latestTimestamp() { return this.c().latestTimestamp(); }
