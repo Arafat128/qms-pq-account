@@ -82,7 +82,7 @@ contract V2Handler is Test {
         o.sender = address(account);
         o.nonce = nonce;
         o.callData = callData;
-        o.accountGasLimits = bytes32((uint256(450_000) << 128) | uint256(300_000));
+        o.accountGasLimits = bytes32((uint256(450_000) << 128) | uint256(150_000));
         o.preVerificationGas = 100_000;
         o.gasFees = bytes32((uint256(1 gwei) << 128) | uint256(2 gwei));
         o.signature = sig;

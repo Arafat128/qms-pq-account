@@ -57,7 +57,7 @@ abstract contract V2TestBase is LmsTestBase {
         op.sender = sender;
         op.nonce = nonce;
         op.callData = callData;
-        op.accountGasLimits = bytes32((uint256(450_000) << 128) | uint256(300_000));
+        op.accountGasLimits = bytes32((uint256(450_000) << 128) | uint256(150_000));
         op.preVerificationGas = 100_000;
         op.gasFees = bytes32((uint256(1 gwei) << 128) | uint256(2 gwei));
     }

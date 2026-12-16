@@ -428,7 +428,11 @@ contract PQAccountV2Test is V2TestBase {
         PackedUserOperation memory fin = signedOpDir(KEY_B, 1, 0, abi.encodeCall(PQAccountV2.finalizeKeyRotation, (B_ROOT)));
         bytes32 finHash = ep.getUserOpHash(fin);
         // the pending key's op carries validAfter = executeAfter
+        // direct validateUserOp is not an eth_call here, so undo its state writes: on chain a simulation is an
+        // eth_call and a not-yet-due finalize reverts the bundle (AA22), so neither marks the finalize as tried
+        uint256 snap = vm.snapshotState();
         uint256 vd = validate(fin, finHash);
+        vm.revertToState(snap);
         assertEq(uint160(vd), 0);
         assertEq(uint48(vd >> 208), executeAfter);
 
