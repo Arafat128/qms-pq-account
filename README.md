@@ -26,7 +26,7 @@ All contracts are verified on the explorer. Full record: `deployments/qms-testne
   runs, `paris`); the compiler input is in `deployments/canonical/`.
 * **PQAccount** uses a dedicated LMS key generated for testnet (public key in the deployment record). Its keystore is
   kept outside version control.
-* **V1 is deprecated.** New accounts must use PQAccountV2 (see `docs/pqaccount-v2.md` and the `v2_1` record in
+* **V1 is deprecated.** New accounts must use PQAccountV2 (see `docs/pqaccount-v2.md` and the `v2_2` record in
   `deployments/qms-testnet.json`). V1's `rotateKey` has no zero check, no retired-root check and no proof of
   possession (QMS-06), so a typo can brick the account and a used key can be re-armed. Do not deploy new V1 accounts
   and do not rotate a live V1 key; migrate funds to a V2 account instead. The V1 contracts on this branch are left
@@ -158,6 +158,27 @@ Chrome, sends a no-op from the UI, waits for inclusion and saves screenshots to 
   the new key active. The live key has **not** been rotated; the plan was simulated successfully on QMS Testnet 2
   (6/1,024 leaves used at the time), and the full rotation, including a first operation signed by the new key, was exercised on a
   local node.
+
+## If the key is stolen (V2)
+
+LMS gives the account one key. Anyone who copies it signs exactly like the owner, so V2 limits the damage and lets
+the owner block a takeover, but cannot hand control back to the owner alone.
+
+* **What a thief can do right away:** send native QMS up to the daily limit per 24 h window (to any address, or only
+  to the allowlist if it is on), move ERC-20 tokens and NFTs without a limit, spend gas up to the per-op cap, burn
+  one-time leaves, and propose a rotation to its own key.
+* **What a thief cannot do:** raise the limit, turn the allowlist off, add addresses or swap the key without waiting
+  `securityDelay` (48 h by default), and it cannot stop the owner from cancelling any of those. Leaves 1016 to 1023
+  can only cancel, and the contract proves at least one of them is always free while a rotation is pending
+  (`docs/pqaccount-v2.md`, Key rotation). Operations that would do nothing are rejected before they spend a leaf.
+* **What the owner must do:** watch for `KeyRotationRecorded` and pending-change events it did not send, cancel
+  each one within the delay, move tokens and NFTs out first, and propose a rotation to a fresh key. If the
+  thief cancels it, try again (8 attempts per key). Fund the account or its EntryPoint deposit if the thief drained
+  gas, or use a paymaster if the thief lowered the gas cap.
+* **The honest limit:** a determined thief can also cancel every owner rotation and use up the 8 proposal leaves,
+  leaving the account frozen on the shared key with QMS leaking at the daily limit. Treat a stolen key as "get the
+  assets out", not "recover the account". Use `v2_2`; `v2_1` and `v2` are deprecated (QMS-01). The full list of
+  residual risks is in `docs/pqaccount-v2.md`.
 
 ## Contents
 
