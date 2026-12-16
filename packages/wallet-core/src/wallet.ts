@@ -139,8 +139,9 @@ export interface RotationResult {
   /** proposed: proposeKeyRotation landed, call again after executeAfter. waiting: delay not over, nothing sent.
    *  finalized: the new key is active (finalizeKeyRotation). half-pending: the proposal was recorded but its
    *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again.
-   *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used. */
-  phase: "proposed" | "waiting" | "finalized" | "half-pending" | "finalize-failed";
+   *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used.
+   *  finalize-pending: the finalize was sent but no receipt arrived yet; the new key is not confirmed active. */
+  phase: "proposed" | "waiting" | "finalized" | "finalize-pending" | "half-pending" | "finalize-failed";
   /** finalize-failed only: true, because an included finalize spends its leaf of the new key even when it reverts. */
   newKeyLeafUsed?: boolean;
   /** finalize-failed only: what happened and what to do next. */
@@ -976,7 +977,9 @@ export class WalletCore {
     // A cancel by the current key anywhere in the same bundle clears the proposal before the finalize executes,
     // so the finalize reverts and its leaf of the new key is spent.
     const sent = await this.sendCall(a, data, "finalize");
-    if (sent.status === "pending") return out("finalized", sent, plan.executeAfter);
+    if (sent.status === "pending") {
+      return { ...out("finalize-pending", sent, plan.executeAfter), message: "the finalize was submitted but no receipt arrived yet; the new key is not confirmed active. Check again later." };
+    }
     // Check the receipt and the chain: keyEpoch(), lmsRoot() and pendingKeyRotation() must show the new key.
     const cs = await this.chain.accountState(a.address);
     const active = cs.deployed && cs.epoch === BigInt(plan.nextEpoch) && !!cs.root && eqHex(cs.root, plan.newRoot) && !cs.pending;

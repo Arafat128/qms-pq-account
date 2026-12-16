@@ -28,6 +28,7 @@ await core.importBackup(blob, backupPass);    // chain-checked leaf skip; create
 await core.planRotation(a.id);                // { used, total, remaining, recommended, summary, phase, executeAfter, newRoot, ... }
 await core.executeRotation(a.id);             // propose -> { phase: "proposed", txHash, executeAfter }; before then { phase: "waiting" };
                                               // after executeAfter the new key finalizes -> { phase: "finalized", txHash, newEpoch }
+                                              // a finalize sent but not yet included -> { phase: "finalize-pending" }
 await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
 await core.getPendingRotation(a.id);         // read-only pending rotation: { pending, halfPending, isOurs, phase, ... }
 ```

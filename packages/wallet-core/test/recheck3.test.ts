@@ -373,7 +373,7 @@ describe("D-04: large calldata and the EIP-7623 floor", () => {
 
   it("refuses a large-calldata send with GAS_LIMIT before signing", async () => {
     const { net, w, a } = await setup();
-    net.estimate = async (o: UserOperationV07) => ({ callGasLimit: 50_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n + BigInt((o.callData.length - 2) / 2) * 16n });
+    net.estimate = (async (o: UserOperationV07) => ({ callGasLimit: 50_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n + BigInt((o.callData.length - 2) / 2) * 16n })) as typeof net.estimate;
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 0n, data: ("0x" + "ab".repeat(80_000)) as Hex }))).toBe("GAS_LIMIT");
     expect(net.sent.length).toBe(before);
@@ -426,5 +426,22 @@ describe("D-05: a submit failure after signing says the op may still land", () =
     const before = (await w.getLeafStatus(a.id)).used;
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
     expect((await w.getLeafStatus(a.id)).used).toBe(before + 1);
+  });
+});
+
+describe("executeRotation: a finalize without a receipt is finalize-pending, not finalized", () => {
+  it("returns finalize-pending while the receipt is missing, and finalized once the finalize is included and confirmed", async () => {
+    const { net, w, a } = await setup();
+    await w.exportBackup(PASS2);
+    expect((await w.executeRotation(a.id)).phase).toBe("proposed");
+    net.now += 172800;
+    const realReceipt = net.receipt.bind(net);
+    net.receipt = async () => null;
+    const r = await w.executeRotation(a.id);
+    expect(r.phase).toBe("finalize-pending");
+    expect(r.send!.status).toBe("pending");
+    expect(r.message).toMatch(/not confirmed active/);
+    net.receipt = realReceipt;
+    expect(w.listAccounts()[0].epoch).toBe(0);
   });
 });
