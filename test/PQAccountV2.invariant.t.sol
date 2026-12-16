@@ -12,7 +12,6 @@ import {PQAccountV2} from "../src/PQAccountV2.sol";
 contract V2Handler is Test {
     uint256 internal constant DELAY = 48 hours;
     uint256 internal constant NORMAL_LEAF = 5;
-    uint256 internal constant RESERVED_LEAF = 1012;
 
     PQAccountV2 public account;
     bytes16[3] internal keyI;
@@ -157,97 +156,166 @@ contract V2Handler is Test {
         if (account.isAllowlisted(r) != allowedNow(r)) violate("allowlist view differs from model");
     }
 
-    function propose(uint256 ks) external {
+    // ------------------------------------------------ key management, with leaf budgets
+    // The handler is the EntryPoint, so it models the EntryPoint's nonce map per leaf class instead: an op is only
+    // submitted while its class still has an unused leaf, and a validated op spends one. Signatures exist for a
+    // representative leaf at each class boundary.
+
+    uint256 internal constant PROPOSE_CAP = 8;
+    uint256 internal constant CANCEL_CAP = 8;
+    uint256 internal constant NORMAL_CAP = 1008;
+    uint256[5] internal LEAF = [uint256(5), 1008, 1015, 1016, 1023];
+
+    uint256 public usedNormal;
+    uint256 public usedPropose;
+    uint256 public usedCancelOnly;
+
+    function leafClass(uint256 li) internal pure returns (uint8) {
+        return li == 0 ? 0 : (li <= 2 ? 1 : 2);
+    }
+
+    function hasLeaf(uint8 cls) internal view returns (bool) {
+        return cls == 0 ? usedNormal < NORMAL_CAP : (cls == 1 ? usedPropose < PROPOSE_CAP : usedCancelOnly < CANCEL_CAP);
+    }
+
+    function spendLeaf(uint8 cls) internal {
+        if (cls == 0) usedNormal++;
+        else if (cls == 1) usedPropose++;
+        else usedCancelOnly++;
+        mUsed++;
+    }
+
+    function activeOp(uint256 li, uint256 hi, bytes memory callData) internal view returns (PackedUserOperation memory) {
+        return op(account.nonceFor(mEpoch, LEAF[li]), callData, sigs[keccak256(abi.encode(uint256(mActive), li, hi))]);
+    }
+
+    function propose(uint256 ks, uint256 li, uint256 hi, bool exec) external {
         uint8 k = uint8(ks % 3);
-        bool expectOk = mPending == 0 && !mRetired[k] && k != mActive;
-        try account.proposeKeyRotation(keyI[k], keyRoot[k]) {
-            if (!expectOk) violate("bad proposal accepted");
-            (mPending, mPendingAfter) = (k + 1, uint48(block.timestamp + DELAY));
-        } catch {
+        li %= 5;
+        hi %= 2;
+        uint8 cls = leafClass(li);
+        if (!hasLeaf(cls)) return;
+        bool expectOk = cls == 1 && mPending == 0 && k != mActive && !mRetired[k];
+        uint256 vd = account.validateUserOp(activeOp(li, hi, abi.encodeCall(PQAccountV2.proposeKeyRotation, (keyI[k], keyRoot[k]))), hashes[hi], 0);
+        if (vd != 0) {
             if (expectOk) violate("valid proposal rejected");
+            return;
+        }
+        if (!expectOk) violate("bad proposal validated");
+        spendLeaf(cls);
+        (mPending, mPendingAfter) = (k + 1, 0);
+        // exec = false models an execution phase that never ran (for example out of gas)
+        if (exec) {
+            account.proposeKeyRotation(keyI[k], keyRoot[k]);
+            mPendingAfter = uint48(block.timestamp + DELAY);
         }
     }
 
-    function cancel() external {
+    function cancel(uint256 li, uint256 hi, bool exec) external {
+        li %= 5;
+        hi %= 2;
+        uint8 cls = leafClass(li);
+        if (!hasLeaf(cls)) return;
         bool expectOk = mPending != 0;
-        try account.cancelKeyRotation() {
-            if (!expectOk) violate("cancel without pending succeeded");
-            (mPending, mPendingAfter) = (0, 0);
-        } catch {
-            if (expectOk) violate("cancel of a pending rotation failed");
+        uint256 vd = account.validateUserOp(activeOp(li, hi, abi.encodeCall(PQAccountV2.cancelKeyRotation, ())), hashes[hi], 0);
+        if (vd != 0) {
+            if (expectOk) violate("cancel of a pending rotation rejected");
+            return;
         }
+        if (!expectOk) violate("cancel without pending validated");
+        spendLeaf(cls);
+        (mPending, mPendingAfter) = (0, 0);
+        if (exec) account.cancelKeyRotation();
+    }
+
+    /// @dev The thief's best move against the reserve: cancel on a cancel-only leaf, then propose again.
+    function thiefCycle(uint256 ks, uint256 hi) external {
+        if (mPending != 0) this.cancel(3, hi, true);
+        this.propose(ks, 1, hi, true);
+        if (usedCancelOnly > maxCancelOnlyUsed) maxCancelOnlyUsed = usedCancelOnly;
+    }
+
+    uint256 public maxCancelOnlyUsed;
+
+    /// @dev Any other call, as a thief would use to burn leaves.
+    function burn(uint256 li, uint256 hi) external {
+        li %= 5;
+        hi %= 2;
+        uint8 cls = leafClass(li);
+        if (!hasLeaf(cls)) return;
+        uint256 vd = account.validateUserOp(activeOp(li, hi, abi.encodeCall(PQAccountV2.execute, (recipients[0], 0, ""))), hashes[hi], 0);
+        if (vd == 0) {
+            if (cls != 0) violate("non-management op validated on a reserved leaf");
+            spendLeaf(cls);
+        } else if (cls == 0) {
+            violate("normal op rejected");
+        }
+    }
+
+    /// @dev Jumps to every normal leaf spent (a long burn, modelled; only the counter moves on chain).
+    function exhaustNormal() external {
+        if (usedNormal >= NORMAL_CAP) return;
+        mUsed += uint16(NORMAL_CAP - usedNormal);
+        usedNormal = NORMAL_CAP;
+        uint256 v = uint256(vm.load(address(account), bytes32(0)));
+        v = (v & ~(uint256(0xffff) << 192)) | (uint256(mUsed) << 192);
+        vm.store(address(account), bytes32(0), bytes32(v));
     }
 
     function finalize(uint256 ks) external {
         uint8 k = uint8(ks % 3);
-        bool expectOk = mPending == k + 1 && block.timestamp >= mPendingAfter;
+        bool expectOk = mPending == k + 1 && mPendingAfter != 0 && block.timestamp >= mPendingAfter;
         try account.finalizeKeyRotation(keyRoot[k]) {
             if (!expectOk) violate("finalize accepted when it must not be");
             if (block.timestamp < mPendingAfter) violate("rotation took effect early");
             mRetired[mActive] = true;
             (mActive, mEpoch, mUsed, mPending, mPendingAfter) = (k, mEpoch + 1, 1, 0, 0);
+            (usedNormal, usedPropose, usedCancelOnly) = (1, 0, 0);
             successfulRotations++;
         } catch {
             if (expectOk) violate("finalize rejected after the delay");
         }
     }
 
-    /// @dev QMS-01: there is no immediate rotation, however many leaves are used. Optionally jumps the counter close to
-    ///      exhaustion first (the model follows), then tries the removed selector.
-    function immediateRotation(uint256 ks, uint16 used) external {
+    /// @dev QMS-01: there is no immediate rotation, however many leaves are used.
+    function immediateRotation(uint256 ks) external {
         uint8 k = uint8(ks % 3);
-        if (mUsed < 1023) used = uint16(bound(used, mUsed, 1023));
-        else used = mUsed;
-        uint256 v = uint256(vm.load(address(account), bytes32(0)));
-        v = (v & ~(uint256(0xffff) << 192)) | (uint256(used) << 192);
-        vm.store(address(account), bytes32(0), bytes32(v));
-        mUsed = used;
         (bool ok,) = address(account).call(abi.encodeWithSignature("rotateKeyEmergency(bytes16,bytes32)", keyI[k], keyRoot[k]));
         if (ok) violate("immediate rotation accepted");
     }
 
-    /// @dev QMS-01: without a paymaster a zero maxFeePerGas never validates, so no leaf is spent for free.
-    function zeroFeeOp(uint256 li, uint256 hi, uint256 sel) external {
-        li %= 2;
+    /// @dev QMS-01: without a paymaster a zero maxFeePerGas never validates.
+    function zeroFeeOp(uint256 li, uint256 hi) external {
+        li %= 5;
         hi %= 2;
-        uint256 q = li == 0 ? NORMAL_LEAF : RESERVED_LEAF;
-        bytes memory callData = sel % 2 == 0 && li == 0
+        bytes memory callData = li == 0
             ? abi.encodeCall(PQAccountV2.execute, (recipients[0], 1, ""))
             : abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
-        PackedUserOperation memory o = op(account.nonceFor(mEpoch, q), callData, sigs[keccak256(abi.encode(uint256(mActive), li, hi))]);
+        PackedUserOperation memory o = activeOp(li, hi, callData);
         o.gasFees = bytes32(uint256(1 gwei) << 128);
         if (account.validateUserOp(o, hashes[hi], 0) != 1) violate("zero-fee op validated");
     }
 
-    /// @dev Signature from key k at a normal or reserved leaf over hash hi, presented with hash hUsed, at an epoch
-    ///      offset from the model, for one of three call types, optionally tampered.
+    /// @dev Signature from key k at leaf class li over hash hi, presented with hash hUsed, at an epoch offset, for a
+    ///      transfer or a finalize, optionally tampered. Key management has its own actions above.
     function validateOp(uint256 ks, uint256 li, uint256 hi, uint256 hUsed, uint256 epochOff, uint256 sel, uint256 m)
         external
     {
-        // biased towards valid combinations so acceptance paths are exercised as often as rejection paths
         uint8 k = ks % 4 == 0 ? uint8((ks / 4) % 3) : (ks % 4 == 1 && mPending != 0 ? mPending - 1 : mActive);
-        li %= 2;
+        li %= 5;
         hi %= 2;
         hUsed = hUsed % 4 == 0 ? 1 - hi : hi;
-        bool mutate = m % 4 == 0;
         epochOff = k == mActive ? (epochOff % 4 == 3 ? 1 + (epochOff / 4) % 2 : 0) : (epochOff % 4 == 3 ? 0 : 1);
-        sel %= 3;
-        uint256 q = li == 0 ? NORMAL_LEAF : RESERVED_LEAF;
-        bytes memory sig = bytes.concat(sigs[keccak256(abi.encode(uint256(k), li, hi))]);
-        if (mutate) sig[100] ^= 0x01;
-        bytes memory callData;
-        if (sel == 0) callData = abi.encodeCall(PQAccountV2.execute, (recipients[0], 1, ""));
-        else if (sel == 1) callData = abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
-        else callData = abi.encodeCall(PQAccountV2.finalizeKeyRotation, (keyRoot[k]));
-
-        uint256 vd = account.validateUserOp(op(account.nonceFor(mEpoch + uint64(epochOff), q), callData, sig), hashes[hUsed], 0);
-
-        bool sigOk = !mutate && hi == hUsed;
-        if (epochOff == 0 && k == mActive && sigOk && (li == 0 ? sel != 2 : sel == 1)) {
+        bool fin = sel % 2 == 1;
+        bool sigOk = m % 4 != 0 && hi == hUsed;
+        bool currentOk = epochOff == 0 && k == mActive && sigOk && !fin && leafClass(li) == 0;
+        if (currentOk && !hasLeaf(0)) return;
+        uint256 vd = _validateTampered(k, li, hi, hUsed, epochOff, fin, m % 4 == 0);
+        if (currentOk) {
             if (vd != 0) violate("valid op from the active key rejected");
-            mUsed++;
+            spendLeaf(0);
             acceptedSignatures++;
-        } else if (epochOff == 1 && mPending == k + 1 && sigOk && sel == 2) {
+        } else if (epochOff == 1 && mPending == k + 1 && mPendingAfter != 0 && sigOk && fin) {
             if (uint160(vd) != 0) violate("pending key activation rejected");
             if (uint48(vd >> 208) < mPendingAfter) violate("pending key valid before executeAfter");
             if (uint48(vd >> 160) != 0) violate("unexpected validUntil");
@@ -257,11 +325,34 @@ contract V2Handler is Test {
         }
     }
 
-    /// @dev Never strands: the active key can always authorize key management from a reserved leaf.
-    function probeReservedLeaf() external returns (uint256) {
-        bytes memory sig = sigs[keccak256(abi.encode(uint256(mActive), uint256(1), uint256(0)))];
-        bytes memory callData = abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
-        return account.validateUserOp(op(account.nonceFor(mEpoch, RESERVED_LEAF), callData, sig), hashes[0], 0);
+    function _validateTampered(uint8 k, uint256 li, uint256 hi, uint256 hUsed, uint256 epochOff, bool fin, bool mutate)
+        internal
+        returns (uint256)
+    {
+        bytes memory sig = bytes.concat(sigs[keccak256(abi.encode(uint256(k), li, hi))]);
+        if (mutate) sig[100] ^= 0x01;
+        bytes memory callData = fin
+            ? abi.encodeCall(PQAccountV2.finalizeKeyRotation, (keyRoot[k]))
+            : abi.encodeCall(PQAccountV2.execute, (recipients[0], 1, ""));
+        return account.validateUserOp(op(account.nonceFor(mEpoch + uint64(epochOff), LEAF[li]), callData, sig), hashes[hUsed], 0);
+    }
+
+    /// @dev R-01: while a rotation is pending, an unused cancel-only leaf remains and it validates a cancel.
+    function probeCancel() external returns (bool pending, uint256 cancelUsed, uint256 vd) {
+        pending = mPending != 0;
+        cancelUsed = usedCancelOnly;
+        if (pending) vd = account.validateUserOp(activeOp(3, 0, abi.encodeCall(PQAccountV2.cancelKeyRotation, ())), hashes[0], 0);
+    }
+
+    /// @dev With nothing pending, a propose leaf left and a usable key, the active key can propose it.
+    function probePropose() external returns (bool applicable, uint256 vd) {
+        if (mPending != 0 || usedPropose >= PROPOSE_CAP) return (false, 0);
+        for (uint8 k = 0; k < 3; k++) {
+            if (k == mActive || mRetired[k]) continue;
+            applicable = true;
+            vd = account.validateUserOp(activeOp(1, 0, abi.encodeCall(PQAccountV2.proposeKeyRotation, (keyI[k], keyRoot[k]))), hashes[0], 0);
+            return (applicable, vd);
+        }
     }
 }
 
@@ -275,27 +366,34 @@ contract PQAccountV2InvariantTest is V2TestBase {
         bytes32[2] memory h = [keccak256("inv hash 0"), keccak256("inv hash 1")];
         handler = new V2Handler(I, root, h);
         string[3] memory dirs = [KEY_DIR, KEY_B, KEY_C];
-        uint256[2] memory leaves = [uint256(5), 1012];
+        uint256[5] memory leaves = [uint256(5), 1008, 1015, 1016, 1023];
         for (uint256 k = 0; k < 3; k++) {
-            for (uint256 li = 0; li < 2; li++) {
+            for (uint256 li = 0; li < 5; li++) {
                 for (uint256 hi = 0; hi < 2; hi++) handler.setSig(k, li, hi, lmsSignDir(dirs[k], leaves[li], h[hi]));
             }
         }
-        bytes4[] memory selectors = new bytes4[](14);
+        bytes4[] memory selectors = new bytes4[](21);
         selectors[0] = V2Handler.warp.selector;
         selectors[1] = V2Handler.spend.selector;
         selectors[2] = V2Handler.setLimit.selector;
         selectors[3] = V2Handler.cancelLimit.selector;
         selectors[4] = V2Handler.allow.selector;
         selectors[5] = V2Handler.propose.selector;
-        selectors[6] = V2Handler.cancel.selector;
-        selectors[7] = V2Handler.finalize.selector;
-        selectors[8] = V2Handler.immediateRotation.selector;
-        selectors[9] = V2Handler.validateOp.selector;
-        selectors[10] = V2Handler.validateOp.selector;
+        selectors[6] = V2Handler.propose.selector;
+        selectors[7] = V2Handler.cancel.selector;
+        selectors[8] = V2Handler.cancel.selector;
+        selectors[9] = V2Handler.finalize.selector;
+        selectors[10] = V2Handler.immediateRotation.selector;
         selectors[11] = V2Handler.validateOp.selector;
         selectors[12] = V2Handler.validateOp.selector;
         selectors[13] = V2Handler.zeroFeeOp.selector;
+        selectors[14] = V2Handler.burn.selector;
+        selectors[15] = V2Handler.burn.selector;
+        selectors[16] = V2Handler.exhaustNormal.selector;
+        selectors[17] = V2Handler.warp.selector;
+        selectors[18] = V2Handler.thiefCycle.selector;
+        selectors[19] = V2Handler.thiefCycle.selector;
+        selectors[20] = V2Handler.thiefCycle.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -334,9 +432,23 @@ contract PQAccountV2InvariantTest is V2TestBase {
     /// forge-config: default.invariant.fail-on-revert = true
     function invariant_activeKeyCanAlwaysManageItself() public {
         uint256 snap = vm.snapshotState();
-        uint256 vd = handler.probeReservedLeaf();
+        (bool applicable, uint256 vd) = handler.probePropose();
         vm.revertToState(snap);
-        assertEq(vd, 0, "active key cannot authorize key management");
+        if (applicable) assertEq(vd, 0, "active key cannot propose with a propose leaf left");
+    }
+
+    /// forge-config: default.invariant.runs = 256
+    /// forge-config: default.invariant.depth = 64
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_pendingRotationAlwaysCancellable() public {
+        uint256 snap = vm.snapshotState();
+        (bool pending, uint256 cancelUsed, uint256 vd) = handler.probeCancel();
+        vm.revertToState(snap);
+        if (handler.maxCancelOnlyUsed() >= 7) emit log("reached 7 cancel-only leaves spent");
+        if (pending) {
+            assertLt(cancelUsed, 8, "pending rotation with every cancel-only leaf spent");
+            assertEq(vd, 0, "pending rotation cannot be cancelled");
+        }
     }
 
 }
