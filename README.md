@@ -384,3 +384,15 @@ names. Use fresh testnet-only keys.
 1. Run a tracing bundler (safe mode) once a QMS RPC with `debug_traceCall` is available.
 2. A two-level HSS key, to raise the operation limit beyond 1,024 without a rotation transaction.
 3. A paymaster, so a fresh account does not need to hold QMS for gas.
+
+## PQAccountV2.3: rotation fee cap
+
+V2.3 keeps everything from V2.2 and changes one rule: key-rotation operations get their own, higher fee cap.
+
+- **Why.** The per-account gas-cost cap can be lowered instantly (raising it takes 48 h). Someone holding a stolen key could drop it to the 0.001 QMS floor, and in a fee spike the owner's cancel would then fail validation. In V2.3 that cancel still goes through.
+- **Rule.** Propose, cancel and finalize ops (signed on the reserved leaves, or by the pending key) pass the cost check up to max(stored cap, ROTATION_GAS_COST_CAP_GWEI). The constant is 50,000,000 gwei (0.05 QMS). Everything else, including an execute() call that wraps key management, keeps the normal stored cap.
+- **View.** rotationGasCostCapGwei() returns the effective rotation cap. VERSION and the factory's ACCOUNT_VERSION are "2.3".
+- **Fee exposure bound.** Each epoch has 8 propose-only leaves and 8 cancel-only leaves, so at most 16 rotation-cap ops can be paid for before a rotation finalizes. That caps fee exposure at 16 × 0.05 = 0.8 QMS per epoch. Finalize only becomes valid after the 48 h delay, and only for the pending key, which takes over the account at that point anyway.
+- **8-proposal limit, kept on purpose.** Letting proposals spill onto cancel-only leaves would only add a few more tries. A thief with the key can burn through any finite budget, and an unguarded spill could use up the last cancel-only leaf the owner needs to cancel. A safe version would need new storage counters and extra checks in the most security-critical path, all for a small gain. The wallet handles the honest-owner case instead: it scans for free propose leaves and warns early, at leaf 900 and again at leaf 960.
+- **Tests.** test/R5RotationGasCap.t.sol has unit tests, a fuzz test and invariants: a lowered cap never blocks a spike cancel; both caps are hard upper bounds; normal ops stay under the normal cap; leaf reservation and fee exposure stay bounded.
+- **Migration.** Deployed V2.2 accounts are immutable and keep the old behavior. Getting V2.3 means deploying the V2.3 factory and moving funds to a new account. The wallet supports both versions and falls back to the normal cap on V2.2.

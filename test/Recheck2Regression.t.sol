@@ -282,14 +282,17 @@ contract Recheck2RegressionTest is V2TestBase {
 
     // ------------------------------------------------------------ Q5: gas cap, daily limit, paymaster
 
-    function test_Q5a_minGasCapBlocksCancelAtDefaultLimits_butTightLimitsOrPaymasterWork() public {
+    function test_Q5a_minGasCapNoLongerBlocksCancel_V23() public {
         one(mk(KEY_DIR, 0, 1008, proposeC()));
         // thief lowers the gas cap to the floor with its own op
         one(mk(KEY_DIR, 0, 0, abi.encodeCall(PQAccountV2.execute, (address(account), 0, abi.encodeCall(PQAccountV2.setGasCostCap, (1_000_000))))));
         assertEq(account.gasCostCapGwei(), 1_000_000);
-        // owner cancel with the test defaults: 450k + 300k + 100k = 850k gas * 2 gwei = 0.0017 QMS > 0.001
-        fails(mk(KEY_DIR, 0, 1016, cancelCall()), "AA24 signature error");
-        assertFalse(used(1016));
+        // V2.3: a cancel with the test defaults (850k gas * 2 gwei = 0.0017 QMS > 0.001) is still valid under the
+        // 0.05 QMS rotation cap. Before V2.3 this failed (N-02).
+        PackedUserOperation memory d = mk(KEY_DIR, 0, 1017, cancelCall());
+        one(d);
+        assertEq(pendingRoot(), bytes32(0), "default-limit cancel passes the rotation cap");
+        one(mk(KEY_DIR, 0, 1009, proposeC()));
         // owner cancel with tight limits at the current testnet gas price (~0.1 gwei)
         PackedUserOperation memory c = setGas(buildOp(account.nonceFor(0, 1016), cancelCall()), 320_000, 60_000, 60_000, 0.2 gwei);
         resign(c, KEY_DIR, 1016);
@@ -302,8 +305,8 @@ contract Recheck2RegressionTest is V2TestBase {
     function test_Q5b_minGasCapAndHighFee_paymasterCancelWorks() public {
         one(mk(KEY_DIR, 0, 1008, proposeC()));
         one(mk(KEY_DIR, 0, 0, abi.encodeCall(PQAccountV2.execute, (address(account), 0, abi.encodeCall(PQAccountV2.setGasCostCap, (1_000_000))))));
-        // fee level where even tight limits exceed the floor cap: 440k * 3 gwei = 0.00132 QMS
-        PackedUserOperation memory c = setGas(buildOp(account.nonceFor(0, 1016), cancelCall()), 320_000, 60_000, 60_000, 3 gwei);
+        // V2.3: fee level where even tight limits exceed the 0.05 QMS rotation cap: 440k * 120 gwei = 0.0528 QMS
+        PackedUserOperation memory c = setGas(buildOp(account.nonceFor(0, 1016), cancelCall()), 320_000, 60_000, 60_000, 120 gwei);
         resign(c, KEY_DIR, 1016);
         fails(c, "AA24 signature error");
         TestPaymasterAcceptAll pm = new TestPaymasterAcceptAll(ep);

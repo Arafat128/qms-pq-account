@@ -31,6 +31,11 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      pending at most PROPOSE_LEAVES - 1 cancels have happened and, because CANCEL_ONLY_LEAVES >= PROPOSE_LEAVES,
 ///      at least one cancel-only leaf is unused. Whoever holds the current key can always cancel a pending rotation.
 ///
+///      Rotation-safety ops (propose, cancel and the pending key's finalize) may cost up to rotationGasCostCapGwei() =
+///      max(gasCostCap, ROTATION_GAS_COST_CAP_GWEI), so lowering the normal cap (immediate, so a thief holding the key
+///      can do it) never blocks the owner's cancel in a fee spike (V2.3). Their number is bounded by the leaf classes:
+///      per key epoch at most PROPOSE_LEAVES proposals and as many cancels before the delay can end.
+///
 ///      Loosening changes (raise the daily limit, raise the gas cost cap, add to the allowlist, shorten the delay)
 ///      take effect securityDelay after they are proposed. Tightening changes take effect at once and drop any
 ///      pending loosening of the same setting. Pending changes are applied lazily: views and checks read the
@@ -46,6 +51,9 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     uint32 public constant MAX_SECURITY_DELAY = 30 days;
     uint48 public constant DEFAULT_GAS_COST_CAP_GWEI = 10_000_000; // 0.01 QMS per UserOp
     uint48 public constant MIN_GAS_COST_CAP_GWEI = 1_000_000; // 0.001 QMS per UserOp
+    /// @notice Floor of the cap for propose, cancel and finalize, whatever the normal cap: 0.05 QMS per UserOp.
+    uint48 public constant ROTATION_GAS_COST_CAP_GWEI = 50_000_000;
+    string public constant VERSION = "2.3";
     uint256 public constant SPEND_PERIOD = 1 days;
 
     IEntryPoint private immutable _entryPoint;
@@ -317,6 +325,12 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         return after_ != 0 && block.timestamp >= after_ ? _pendingGasCapGwei : _gasCostCapGwei;
     }
 
+    /// @notice The cap that applies to propose, cancel and finalize UserOps: max(gasCostCapGwei(), 0.05 QMS).
+    function rotationGasCostCapGwei() public view returns (uint48) {
+        uint48 cap = gasCostCapGwei();
+        return cap > ROTATION_GAS_COST_CAP_GWEI ? cap : ROTATION_GAS_COST_CAP_GWEI;
+    }
+
     function pendingGasCostCap() external view returns (uint48 capGwei, uint48 executeAfter) {
         return (_pendingGasCapGwei, _pendingGasCapAfter);
     }
@@ -420,7 +434,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         } else if (q >= NORMAL_LEAVES || selector == this.finalizeKeyRotation.selector) {
             return SIG_VALIDATION_FAILED;
         }
-        (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp);
+        (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp, isPropose || isCancel);
         if (!gasOk) return SIG_VALIDATION_FAILED;
         if (!LMSVerifier.verify(lmsI, lmsRoot, userOpHash, userOp.signature)) return SIG_VALIDATION_FAILED;
         leavesUsed += 1;
@@ -446,7 +460,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
             callData.length != 36 || bytes4(callData[0:4]) != this.finalizeKeyRotation.selector
                 || bytes32(callData[4:36]) != root
         ) return SIG_VALIDATION_FAILED;
-        (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp);
+        (bool gasOk, uint48 gasAfter) = _checkGasCost(userOp, true);
         if (!gasOk) return SIG_VALIDATION_FAILED;
         if (!LMSVerifier.verify(_pendingI, root, userOpHash, userOp.signature)) return SIG_VALIDATION_FAILED;
         return _packValidationData(false, 0, gasAfter > executeAfter ? gasAfter : executeAfter);
@@ -459,8 +473,9 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     /// @dev maxFeePerGas must be non-zero, with or without a paymaster, so no operation is free; any real bundler
     ///      prices above zero. Without a paymaster the cost is also bounded, so a stolen key plus a hostile bundler
     ///      cannot drain the account through fees. A cost above the stored cap but within a pending raise is valid
-    ///      only from that raise's executeAfter on (returned as validAfter, enforced by the EntryPoint).
-    function _checkGasCost(PackedUserOperation calldata userOp) internal view returns (bool ok, uint48 validAfter) {
+    ///      only from that raise's executeAfter on (returned as validAfter, enforced by the EntryPoint). A rotation-safety
+    ///      op (propose, cancel, finalize) is also valid at once up to ROTATION_GAS_COST_CAP_GWEI.
+    function _checkGasCost(PackedUserOperation calldata userOp, bool rotationOp) internal view returns (bool ok, uint48 validAfter) {
         uint256 maxFee = uint128(uint256(userOp.gasFees));
         if (maxFee == 0) return (false, 0);
         if (userOp.paymasterAndData.length != 0) return (true, 0);
@@ -469,6 +484,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         if (pvg > type(uint128).max) return (false, 0);
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
         if (gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
+        if (rotationOp && gasLimit <= (uint256(ROTATION_GAS_COST_CAP_GWEI) * 1 gwei) / maxFee) return (true, 0);
         uint48 pendingAfter = _pendingGasCapAfter;
         if (pendingAfter != 0 && gasLimit <= (uint256(_pendingGasCapGwei) * 1 gwei) / maxFee) return (true, pendingAfter);
         return (false, 0);
