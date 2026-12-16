@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { PQ_ACCOUNT_FACTORY, predictAccountAddress } from "@qms-pq/wallet-core";
-import { CORE_KIND, WalletCore, coreStorage, createWalletCore } from "./index";
+import { CORE_KIND, SettingsChainReader, WalletCore, coreStorage, createWalletCore } from "./index";
 import type { StorageAdapter } from "./types";
 
 const memory = (): StorageAdapter & { map: Map<string, unknown> } => {
@@ -45,6 +45,15 @@ describe("QMS-03: the extension runs the real wallet core", () => {
     expect(await s.get("k")).toBe("v");
     m.map.set("x", { not: "a string" });
     expect(await s.get("x")).toBeNull();
+  });
+
+  it("forwards accountFunds to the core chain reader so the prefund check runs", async () => {
+    const seen: string[] = [];
+    const fake = { accountFunds: async (a: string) => { seen.push(a); return 7n; } };
+    const r = new SettingsChainReader(() => fake as never);
+    expect(typeof r.accountFunds).toBe("function");
+    expect(await r.accountFunds("0xabc" as never)).toBe(7n);
+    expect(seen).toEqual(["0xabc"]);
   });
 
   it("no source file references a mock core", () => {

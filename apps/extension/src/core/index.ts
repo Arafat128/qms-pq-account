@@ -29,7 +29,7 @@ function current<T>(url: () => string, make: (u: string) => T): () => T {
   return () => { const u = url(); if (!inst || u !== last) { inst = make(u); last = u; } return inst; };
 }
 
-class SettingsChainReader implements CoreChainReader {
+export class SettingsChainReader implements CoreChainReader {
   constructor(private readonly c: () => CoreChainReader) {}
   chainId() { return this.c().chainId(); }
   accountState(...a: Parameters<CoreChainReader["accountState"]>) { return this.c().accountState(...a); }
@@ -45,6 +45,11 @@ class SettingsChainReader implements CoreChainReader {
   latestTimestamp() { return this.c().latestTimestamp(); }
   spendRoom(...a: Parameters<CoreChainReader["spendRoom"]>) { return this.c().spendRoom(...a); }
   spendInfo(...a: Parameters<CoreChainReader["spendInfo"]>) { return this.c().spendInfo(...a); }
+  /** Balance plus EntryPoint deposit, so the core's prefund check runs before signing. */
+  accountFunds(account: Parameters<NonNullable<CoreChainReader["accountFunds"]>>[0]) {
+    const c = this.c();
+    return c.accountFunds ? c.accountFunds(account) : Promise.reject(new Error("chain reader has no accountFunds"));
+  }
 }
 
 class SettingsBundler implements BundlerClient {
