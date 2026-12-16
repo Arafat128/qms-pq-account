@@ -487,6 +487,14 @@ const handlers: Handlers = {
    * LEAF_STATE: this key's one-time-key records are damaged or missing. Rebuild them from this device's stored signed
    * operations and the chain. Never signs.
    */
+  async recoverPendingLedger() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const r = await exclusive(() => core.recoverPendingLedger(id));
+    touch();
+    return { rebuilt: r.rebuilt, held: r.held, cleared: r.cleared };
+  },
+
   async recoverLeafState() {
     requireUnlocked();
     const id = await activeAccountId();

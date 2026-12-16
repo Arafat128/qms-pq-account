@@ -45,6 +45,9 @@ export function describeCoreError(code: string, detail: string): { code: string;
   if (code === "INVALID_INPUT" && /not deployed yet/.test(detail)) {
     return { code: "NOT_DEPLOYED", message: "This account isn't deployed yet, so it can't propose a key rotation. Make your first send to deploy it, then rotate its key. Nothing was signed." };
   }
+  if (code === "CORRUPTED" && /pending-send record/.test(detail)) {
+    return { code: "PENDING_RECORD_DAMAGED", message: "This account's record of sends still waiting is damaged, so sends are paused. Nothing was signed. Use Recover from chain to rebuild it from this wallet's stored transactions and the chain." };
+  }
   if (code === "LEAF_UNVERIFIED" && /RPCs disagree/.test(detail)) {
     return { code: "LEAF_UNVERIFIED", message: "Your network sources disagree, so sends are paused until they match. Nothing was signed. Try again later." };
   }

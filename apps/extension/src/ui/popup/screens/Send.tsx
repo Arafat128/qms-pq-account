@@ -25,6 +25,16 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const recoverPending = async () => {
+    setRecovering(true);
+    try {
+      const r = await api({ type: "recoverPendingLedger" });
+      setError(r.held ? "Rebuilt from chain. " + r.held + (r.held === 1 ? " earlier send is" : " earlier sends are") + " still waiting and stay reserved. Review your transaction again." : "Rebuilt from chain. Review your transaction again.");
+      setErrorCode("");
+    } catch (e) { setError(errorText(e)); setErrorCode(e instanceof ApiError ? e.code : ""); }
+    finally { setRecovering(false); }
+  };
   const addr = useMemo(() => (to.trim() ? validateAddress(to) : null), [to]);
   const wei = useMemo(() => (amount.trim() ? parseAmount(amount) : null), [amount]);
   const amountError = amount.trim() && (wei === null || wei === 0n) ? "Enter a positive amount with up to 18 decimals" : null;
@@ -80,7 +90,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
-      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="grow" />
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
@@ -90,6 +100,16 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
 export function Review({ review, nav, to, amount }: { review: ReviewView; nav: Nav; to: string; amount: string }) {
   const [ack, setAck] = useState(!review.warnings.newRecipient && !review.warnings.lookalike);
   const funds = fundsNotice(review);
+  const [recovering, setRecovering] = useState(false);
+  const recoverPending = async () => {
+    setRecovering(true);
+    try {
+      const r = await api({ type: "recoverPendingLedger" });
+      setError(r.held ? "Rebuilt from chain. " + r.held + (r.held === 1 ? " earlier send is" : " earlier sends are") + " still waiting and stay reserved. Review your transaction again." : "Rebuilt from chain. Review your transaction again.");
+      setErrorCode("");
+    } catch (e) { setError(errorText(e)); setErrorCode(e instanceof ApiError ? e.code : ""); }
+    finally { setRecovering(false); }
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState("");
@@ -153,7 +173,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
         <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">

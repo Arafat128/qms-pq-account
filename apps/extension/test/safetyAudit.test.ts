@@ -168,3 +168,32 @@ describe("Step B: releasing pending sends only when the chain proves they can no
     expect(before).toBeGreaterThan(0);
   }, T);
 });
+
+describe("Damaged pending-send record: Recover from chain", () => {
+  const ledgerKey = (h: H) => [...h.local.m.keys()].find((k) => String(k).includes("_pending:")) as string | undefined;
+  it("sends pause with a recover hint, and recoverPendingLedger rebuilds the hold without releasing it", async () => {
+    const h = await boot(); await h.setup();
+    h.net.dropNext = 1;
+    const p = await h.send();
+    expect(p.data.status).toBe("pending");
+    const key = ledgerKey(h)!;
+    expect(key).toBeTruthy();
+    const raw = h.local.m.get(key) as string;
+    h.local.m.set(key, raw.replace(/"ct":"(.)/, (_m, c) => '"ct":"' + (c === "A" ? "B" : "A")));
+    const s = await review(h);
+    expect(s.code).toBe("PENDING_RECORD_DAMAGED");
+    expect(s.error).toMatch(/Recover from chain/);
+    expect((await h.call({ type: "releasePendingSends", confirm: true })).code).toBe("PENDING_RECORD_DAMAGED");
+    const rec = await h.ok<any>({ type: "recoverPendingLedger" });
+    expect(rec).toMatchObject({ rebuilt: true, held: 1 });
+    expect((await h.ok<any>({ type: "getPendingSends" })).items.map((x: any) => x.userOpHash)).toEqual([p.data.userOpHash]);
+    expect((await h.call({ type: "releasePendingSends", confirm: true })).code).toBe("PENDING_MAY_LAND");
+    expect((await review(h)).ok).toBe(true);
+  }, T);
+
+  it("recoverPendingLedger needs an unlocked wallet", async () => {
+    const h = await boot(); await h.setup();
+    await h.ok({ type: "lock" });
+    expect((await h.call({ type: "recoverPendingLedger" })).code).toBe("LOCKED");
+  }, T);
+});

@@ -21,6 +21,7 @@ export type Request =
   | { type: "executeRotation"; allowNewLeaf?: true }
   | { type: "cancelRotation"; allowNewLeaf?: true }
   | { type: "recoverLeafState" }
+  | { type: "recoverPendingLedger" }
   | { type: "getSettings" }
   | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string; watchAfterRestart?: boolean; rpcFallbackUrls?: string[]; bundlerUrls?: string[] }
   | { type: "getSecurityAlerts" }
@@ -139,7 +140,7 @@ export interface ResponseMap {
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; confirmBackup: StateView; importBackup: StateView;
-  getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView;
+  getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView; recoverPendingLedger: { rebuilt: boolean; held: number; cleared: number };
   getSettings: SettingsView; updateSettings: SettingsView;
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
   getPendingSends: PendingSendsView; releasePendingSends: { released: number };
@@ -169,7 +170,7 @@ const minutes: Check = (v) => typeof v === "number" && (AUTO_LOCK_OPTIONS as rea
 type Field = { check: Check; optional?: true };
 const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getState: {}, lock: {}, activity: {}, listAccounts: {}, getAccountView: {}, getActivity: {}, confirmBackup: {},
-  getRotation: {}, executeRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, cancelRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, recoverLeafState: {}, getSettings: {},
+  getRotation: {}, executeRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, cancelRotation: { allowNewLeaf: { check: (v) => v === true, optional: true } }, recoverLeafState: {}, recoverPendingLedger: {}, getSettings: {},
   getSecurityAlerts: {}, checkSecurity: {},
   dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" || v === "watch-degraded" } },
   cancelRotationFor: { accountId: { check: id } },
