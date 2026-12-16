@@ -39,11 +39,14 @@ async function aesGcm(mode: "encrypt" | "decrypt", key: Uint8Array, iv: Uint8Arr
   return new Uint8Array(out);
 }
 
-async function deriveKek(pass: string, salt: Uint8Array, k: KdfParams): Promise<Uint8Array> {
+/** Progress of one Argon2id run, from 0 to 1. */
+export type KdfProgress = (fraction: number) => void;
+
+async function deriveKek(pass: string, salt: Uint8Array, k: KdfParams, onProgress?: KdfProgress): Promise<Uint8Array> {
   validateKdf(k);
   const pw = utf8(normalizePassphrase(pass));
   try {
-    return await argon2idAsync(pw, salt, { t: k.t, m: k.m, p: k.p, dkLen: 32, version: 0x13, maxmem: (k.m + 1024) * 1024, asyncTick: 25 });
+    return await argon2idAsync(pw, salt, { t: k.t, m: k.m, p: k.p, dkLen: 32, version: 0x13, maxmem: (k.m + 1024) * 1024, asyncTick: 25, ...(onProgress ? { onProgress } : {}) });
   } finally { zeroize(pw); }
 }
 
@@ -55,12 +58,12 @@ const dataAad = (e: Omit<Envelope, "data">, d: Omit<Envelope["data"], "ct">) =>
   utf8(canonicalJson({ format: e.format, v: e.v, kdf: e.kdf, wrap: e.wrap, meta: e.meta, data: d }));
 
 /** New envelope: fresh random DEK, Argon2id salt and wrap nonce. Returns the DEK for later re-encryption. */
-export async function sealNew(format: EnvelopeFormat, pass: string, plaintext: Uint8Array, meta: EnvelopeMeta, kdf: KdfParams = KDF_DEFAULT)
+export async function sealNew(format: EnvelopeFormat, pass: string, plaintext: Uint8Array, meta: EnvelopeMeta, kdf: KdfParams = KDF_DEFAULT, onProgress?: KdfProgress)
   : Promise<{ envelope: Envelope; dek: Uint8Array }> {
   const dek = randomBytes(32);
   const salt = randomBytes(32), iv = randomBytes(12);
   const head = { format, v: 1 as const, kdf: { alg: "argon2id" as const, version: 19 as const, m: kdf.m, t: kdf.t, p: kdf.p, salt: toB64(salt) } };
-  const kek = await deriveKek(pass, salt, kdf);
+  const kek = await deriveKek(pass, salt, kdf, onProgress);
   let wrapped: Uint8Array;
   try { wrapped = await aesGcm("encrypt", kek, iv, dek, wrapAad(head)); } finally { zeroize(kek); }
   const envelope = await sealData({ ...head, wrap: { alg: "A256GCM", iv: toB64(iv), ct: toB64(wrapped) }, meta }, dek, plaintext);
@@ -105,8 +108,8 @@ export function parseEnvelope(raw: string, format: EnvelopeFormat): Envelope {
   return e as Envelope;
 }
 
-export async function unwrapDek(e: Envelope, pass: string): Promise<Uint8Array> {
-  const kek = await deriveKek(pass, fromB64(e.kdf.salt), e.kdf);
+export async function unwrapDek(e: Envelope, pass: string, onProgress?: KdfProgress): Promise<Uint8Array> {
+  const kek = await deriveKek(pass, fromB64(e.kdf.salt), e.kdf, onProgress);
   try {
     return await aesGcm("decrypt", kek, fromB64(e.wrap.iv), fromB64(e.wrap.ct), wrapAad(e));
   } catch {
@@ -124,9 +127,9 @@ export async function openData(e: Envelope, dek: Uint8Array): Promise<Uint8Array
   } finally { zeroize(key); }
 }
 
-export async function openWithPass(raw: string, format: EnvelopeFormat, pass: string): Promise<{ envelope: Envelope; dek: Uint8Array; plaintext: Uint8Array }> {
+export async function openWithPass(raw: string, format: EnvelopeFormat, pass: string, onProgress?: KdfProgress): Promise<{ envelope: Envelope; dek: Uint8Array; plaintext: Uint8Array }> {
   const envelope = parseEnvelope(raw, format);
-  const dek = await unwrapDek(envelope, pass);
+  const dek = await unwrapDek(envelope, pass, onProgress);
   try {
     return { envelope, dek, plaintext: await openData(envelope, dek) };
   } catch (err) { zeroize(dek); throw err; }

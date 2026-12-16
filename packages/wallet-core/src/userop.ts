@@ -18,6 +18,7 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "pendingKeyRotation", stateMutability: "view", inputs: [], outputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }, { name: "executeAfter", type: "uint48" }] },
   { type: "function", name: "gasCostCapGwei", stateMutability: "view", inputs: [], outputs: [{ type: "uint48" }] },
   { type: "function", name: "remainingToday", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
+  { type: "function", name: "dailyLimit", stateMutability: "view", inputs: [], outputs: [{ type: "uint128" }] },
   { type: "function", name: "isAllowlisted", stateMutability: "view", inputs: [{ name: "target", type: "address" }], outputs: [{ type: "bool" }] },
 ] as const satisfies Abi;
 

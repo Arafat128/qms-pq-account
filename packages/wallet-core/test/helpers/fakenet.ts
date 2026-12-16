@@ -68,6 +68,11 @@ export class FakeNet implements ChainReader, BundlerClient {
     const x = this.accounts.get(getAddress(a))!;
     return { remainingToday: x.dailyLimit > x.spent ? x.dailyLimit - x.spent : 0n, allowlisted: false };
   }
+  async spendInfo(a: Address) {
+    this.up();
+    const x = this.accounts.get(getAddress(a))!;
+    return { dailyLimit: x.dailyLimit, remainingToday: x.dailyLimit > x.spent ? x.dailyLimit - x.spent : 0n };
+  }
   async supportedEntryPoints() { return [] as Address[]; }
   async gasPrice(): Promise<GasPrice> { this.up(); return { maxFeePerGas: this.maxFee, maxPriorityFeePerGas: this.maxFee }; }
   async estimate(): Promise<GasEstimate> { this.up(); return { callGasLimit: 50_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n }; }
