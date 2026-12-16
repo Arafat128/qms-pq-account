@@ -1,15 +1,16 @@
 # QMS Quantum Wallet: browser extension
 
 A Manifest V3 extension (Chrome and Edge) for the post-quantum PQAccount on **QMS Testnet 2** (chain 19480).
-Built with Vite, React and TypeScript. It currently runs on a **typed mock** of `packages/wallet-core`, behind a single
-import, so the real core can be swapped in without touching the UI.
+Built with Vite, React and TypeScript on top of the real `packages/wallet-core`: LMS signing, Argon2id-encrypted vault,
+crash-safe one-time-key state, and ERC-4337 UserOperations sent through a bundler. Production builds fail if any mock
+core is reachable.
 
 ```bash
 cd apps/extension
 npm install
 npm run build        # type-checks, then builds dist/ (load this folder unpacked)
-npm test             # unit tests (validation, message schema, passphrase meter, mock core)
-npm run e2e          # headless browser end-to-end run, writes screenshots to docs/extension/
+npm test             # unit tests (validation, message schema, error mapping, real-core address check)
+npm run e2e          # headless end-to-end run against the real core, writes screenshots to docs/extension/
 ```
 
 `npm run e2e` uses Playwright's Chromium by default. Set `EXT_BROWSER` to `msedge`, `chrome` or a browser executable path to
@@ -27,18 +28,18 @@ background.js  (MV3 service worker, the only place secrets live)
   ├─ review tokens: reviewSend() → single-use reviewId (2 min) → send(reviewId)
   ├─ exclusive(): serialises every state-changing core call (no two sends race for a leaf)
   ├─ unlock throttle: exponential back-off after 3 wrong passphrases, persisted
-  └─ core/index.ts  ← the one swap point
-        ├─ WalletCore  (MockWalletCore today, packages/wallet-core later)
-        ├─ ChainReader (MockChain today, RpcChain is implemented and used with the real core)
+  └─ core/index.ts  builds the wallet core
+        ├─ WalletCore  (packages/wallet-core: LMS signer, Argon2id vault, leaf store, UserOp builder)
+        ├─ ChainReader (RPC from settings; hardened fetch: no credentials, no redirects, 30 s timeout)
         └─ StorageAdapter = ChromeStorageAdapter(chrome.storage.local, "core:")
 ```
 
 | Path | What it is |
 | --- | --- |
 | `src/core/types.ts` | `WalletCore`, `StorageAdapter`, `ChainReader` and result types: the contract with wallet-core |
-| `src/core/index.ts` | `createWalletCore()` / `createChainReader()`: the only place that picks mock or real |
-| `src/core/mockCore.ts` | Mock core: PBKDF2 + AES-GCM vault, persisted leaf counter, random hashes. Not a signer. |
-| `src/core/chain.ts` | `RpcChain` (eth_getBalance / gasPrice / getCode / chainId with timeouts) and `MockChain` |
+| `src/core/index.ts` | `createWalletCore()` / `createChainReader()` over the settings' RPC and bundler; leaf scans back off on rate limits |
+| `src/core/chain.ts` | `RpcChain` (eth_getBalance / gasPrice / getCode / chainId with timeouts) |
+| `src/shared/coreErrors.ts` | User-facing text for every core error code |
 | `src/background/` | Service worker and the `chrome.storage` `StorageAdapter` |
 | `src/shared/` | Message schema + validator, EIP-55 address checks, exact decimal→wei parsing, passphrase meter |
 | `src/ui/popup/` | Popup: unlock, home, send → review → sent, receive, activity, accounts, backup, settings, rotation |
@@ -73,14 +74,16 @@ No remote code, no `eval`/`new Function`, no inline script or style tags, no `wa
 JetBrains Mono) are bundled. The QR code is drawn as inline SVG. The build output was checked for `eval` and `new Function`.
 `connect-src` allows https so a user-chosen RPC works; actual network access is limited to the URLs in settings.
 
-If the real core needs WebAssembly (for example an Argon2id WASM build), add `'wasm-unsafe-eval'` to `script-src`.
-It allows compiling WASM only, not JavaScript `eval`.
+Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 ms slices, so no WebAssembly and no
+`wasm-unsafe-eval` are needed. Progress is streamed to the open page over a runtime port.
 
 ## Security model
 
 * **Secrets only in the service worker.** The vault key and decrypted keys exist only in the worker's memory. The UI
   receives addresses, balances, leaf counts and the *encrypted* backup blob, nothing more. Only the encrypted vault is
-  written to `chrome.storage.local` (prefix `core:`). Extension metadata (labels, settings, activity) uses `ext:`.
+  written to `chrome.storage.local` (prefix `core:`). Account labels live inside the encrypted vault; activity and
+  known recipients live in an encrypted sidecar keyed from the vault. Plaintext `ext:` metadata holds only flags,
+  settings and the active account id.
 * **Fail-closed locking.** Locking clears the core, pending reviews and the timer. If the browser suspends the service
   worker, in-memory secrets are gone and the wallet is locked. That's deliberate. While the popup or setup tab is open,
   its status polling keeps the worker alive, but polling never resets the idle timer. Only clicks and key presses do.
@@ -94,7 +97,8 @@ It allows compiling WASM only, not JavaScript `eval`.
   tick. Self-sends and contract recipients are flagged too.
 * **Backup is the only recovery, so it's mandatory.** Onboarding goes straight from creating the passphrase to the backup
   step. The worker refuses `send` and `executeRotation` until a backup is confirmed. Adding an account or rotating a
-  key marks the backup out of date. Restoring over an existing wallet requires it to be unlocked and backed up first.
+  key marks the backup out of date. Adding a backup to an existing wallet merges it (nothing is removed) and requires the
+  wallet to be unlocked with a current backup. Every restore asks you to keep using only one device.
 * **Passphrases.** At least 12 characters and a strength score of 3/4 or better, enforced in the worker, not just the UI.
   Unlock attempts back off exponentially after 3 failures.
 * **Clipboard.** Copies are wiped after 30 s while the page is open, and sensitive copies are also wiped when the page
@@ -106,24 +110,34 @@ It allows compiling WASM only, not JavaScript `eval`.
   per-origin permission model and signing review.
 * **Testnet only.** This is unaudited testnet software. Get an external audit before it holds real value.
 
-## Wiring in the real wallet-core
+## Load the extension
 
-1. Add `packages/wallet-core` as a dependency of `apps/extension` (workspace link).
-2. In `src/core/index.ts`, return the real core from `createWalletCore(deps)`, passing `deps.storage` (the
-   `chrome.storage` adapter) and `deps.network()` (chain id, RPC and bundler URL from settings), and set `CORE_KIND = "real"`
-   so balances, gas price and contract checks come from `RpcChain`.
-3. Match or adapt these shapes (the mock defines what the UI expects):
-   * `getLeafStatus(id)` → `{ used, total, warn }`
-   * `buildAndSend(...)` → `{ userOpHash, txHash, leaf }`. If the core returns only a userOp hash, wait for the receipt
-     (`eth_getUserOperationReceipt`) before recording activity, so explorer links point at a real transaction.
-   * `planRotation(id)` → `{ used, total, remaining, recommended, summary }`; `executeRotation(id)` → `{ txHash }`
-   * Throw `CoreError` codes (`BAD_PASSPHRASE`, `BAD_BACKUP`, `LOCKED`, `KEYS_EXHAUSTED` …) so the worker can map them to messages.
-4. Recommended additions to the core: `estimate(params)` for exact UserOp gas (the worker otherwise uses a 330k gas limit
-   from measured 252k–282k `actualGasUsed` × 1.2 gas price), account labels inside the vault (labels are extension
-   metadata today and aren't in backups), and persisting the leaf reservation **before** signing (the mock already
-   persists the counter first).
-5. Use the core's KDF (Argon2id) for the vault and backup. If it's WASM, adjust the CSP as noted above.
-6. Re-run `npm test` and `npm run e2e`, then do one real send through the bundler on Testnet 2.
+1. Build it: `npm install && npm run build` in `apps/extension`, or unzip the release archive.
+2. Open `edge://extensions` (or `chrome://extensions`), turn on **Developer mode**, choose **Load unpacked** and select the
+   `dist` folder (or the unzipped release folder).
+3. The setup tab opens: create a passphrase, then download the encrypted backup. Sending stays disabled until the backup
+   is confirmed.
+4. Your account address is shown under **Receive**. The account deploys with your first send, so fund it first.
+5. The default network is QMS Testnet 2 over the public RPC, with a bundler at `http://127.0.0.1:4337`. Point the bundler
+   URL in Settings at any ERC-4337 v0.7 bundler that serves chain 19480.
+
+## Post-quantum scope
+
+* **Post-quantum:** control of the account. Every UserOperation, including deployment, key rotation and limit changes, is
+  authorized by an LMS (SHA-256) one-time signature verified on chain. There is no ECDSA owner to steal.
+* **Not post-quantum:** the QMS chain itself (validator and consensus keys), the bundler's own ECDSA account that pays
+  for `handleOps`, TLS to the RPC and bundler, and the browser and OS around the extension. A quantum attacker who
+  breaks those can censor, delay or reorder your operations, but cannot sign for your account.
+* LMS keys are stateful: each one-time key may sign once. The wallet records a key as used before signing, cross-checks
+  the EntryPoint, and keeps the last 16 keys of every 1,024 for key changes.
+
+## Residual risks
+
+* **Two devices or storage rollback (QMS-07).** Two copies of one backup that both sign can reuse a one-time key. Restores
+  start on a fresh random range and resyncs add jitter, which makes this unlikely but not impossible. Use one device.
+* **Spending policy scope (QMS-08).** The daily limit covers native QMS only (not tokens), and the UTC-day window allows up
+  to twice the limit across midnight.
+* **No external audit.** This is testnet software; get an audit before it holds real value.
 
 ## Screenshots
 

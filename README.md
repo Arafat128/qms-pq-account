@@ -56,6 +56,17 @@ Reproduce (needs a funded testnet deployer key in the local environment file):
 forge build && cd signer && node scripts/qms-live.ts
 ```
 
+## Browser wallet (apps/extension)
+
+QMS Quantum Wallet is a Manifest V3 extension for Edge and Chrome that creates and controls PQAccountV2.1 accounts:
+encrypted Argon2id vault, mandatory encrypted backup, LMS-signed UserOperations through a bundler, delayed key
+rotation, and a per-account daily limit enforced on chain. See `apps/extension/README.md` for how to load it, the
+security model, the post-quantum scope and residual risks.
+
+* **Use the PQAccountV2.1 factory `0xE20D32B19767642988a5994EC2c72aC6C98d5D8a`.** The earlier V2 factory
+  `0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b` is **deprecated and vulnerable** (QMS-01: a key thief could burn leaves and
+  take over through emergency rotation). Do not create accounts with it; move funds from any account it created.
+
 ## Bundler (Pimlico Alto)
 
 [Pimlico Alto](https://github.com/pimlico/alto) 0.0.21 (open source, GPL-3.0) runs locally against the public QMS RPC
