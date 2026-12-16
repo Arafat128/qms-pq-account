@@ -1,0 +1,94 @@
+{
+ "chainId": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": "0x4c18"
+ },
+ "client": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": "Geth/v10.0.0/drpc"
+ },
+ "blockKeys": [
+  "baseFeePerGas",
+  "blobGasUsed",
+  "difficulty",
+  "excessBlobGas",
+  "extraData",
+  "gasLimit",
+  "gasUsed",
+  "hash",
+  "logsBloom",
+  "miner",
+  "mixHash",
+  "nonce",
+  "number",
+  "parentBeaconBlockRoot",
+  "parentHash",
+  "receiptsRoot",
+  "requestsHash",
+  "sha3Uncles",
+  "size",
+  "stateRoot",
+  "timestamp",
+  "transactions",
+  "transactionsRoot",
+  "uncles",
+  "withdrawals",
+  "withdrawalsRoot"
+ ],
+ "blockNumber": "0x22ea1",
+ "ts": "0x6b22e65d",
+ "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "baseFee": "0x7",
+ "eth_config": {
+  "err": "HTTP Error 400: Bad Request"
+ },
+ "estimates": {
+  "nonzero_1000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0xf181"
+  },
+  "zero_1000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0x7a78"
+  },
+  "nonzero_10000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0x67e25"
+  },
+  "zero_10000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0x1dccf"
+  },
+  "nonzero_40000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0x18f2d8"
+  },
+  "zero_40000": {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": "0x67e25"
+  }
+ },
+ "call_gas_300k_10k_nonzero": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "error": {
+   "code": -32000,
+   "message": "intrinsic gas too low"
+  }
+ },
+ "call_gas_450k_10k_nonzero": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": "0x"
+ },
+ "eip2935_code_len": 168,
+ "eip7002_code_len": 1010
+}

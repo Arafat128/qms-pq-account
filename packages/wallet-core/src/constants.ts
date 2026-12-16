@@ -10,8 +10,13 @@ import { NORMAL_LEAVES } from "./deployment.ts";
 
 export const TOTAL_LEAVES = 1024;
 export const RESERVED_LEAVES = TOTAL_LEAVES - NORMAL_LEAVES;
-/** Warn (and plan a rotation) once 90% of the one-time leaves are consumed. */
-export const WARN_AT = Math.ceil(TOTAL_LEAVES * 0.9);
+/**
+ * B-08: warn, prepare the next key and recommend a rotation from leaf 900, so the rotation (48 h delay) is proposed and
+ * finalized long before the 1008 boundary where ordinary sends stop.
+ */
+export const WARN_AT = 900;
+/** From here the wallet says "rotate now" on every send and in the rotation status (48 leaves before ordinary sends stop). */
+export const ROTATE_URGENT_AT = 960;
 /** Leaves skipped beyond the highest known use whenever local state is lost, unclear, rolled back or restored. */
 export const DEFAULT_SAFETY_MARGIN = 16;
 export const MIN_SAFETY_MARGIN = 8;
@@ -53,4 +58,18 @@ export const MAX_GAS_PER_OP = 7_000_000n;
 export const BUNDLER_EXECUTOR_GAS_MULTIPLIER = 105n;
 /** PQAccountV2.DEFAULT_GAS_COST_CAP_GWEI (0.01 QMS); the on-chain cap applies too when it is lower. */
 export const DEFAULT_MAX_GAS_COST_WEI = 10_000_000_000_000_000n;
+/**
+ * R5 gas: the wallet's cap for rotation-safety UserOps (propose, cancel, finalize), separate from the cap for ordinary
+ * sends, so a gas spike never blocks an emergency cancel. Mirrors PQAccountV2.3 ROTATION_GAS_COST_CAP_GWEI (0.05 QMS):
+ * a cancel (440k gas) fits up to about 113 gwei and a propose (570k) up to about 87 gwei. On accounts without that
+ * on-chain cap (V2.2) the account's own gas cost cap still applies to these ops.
+ */
+export const DEFAULT_MAX_ROTATION_GAS_COST_WEI = 50_000_000_000_000_000n;
+/**
+ * EIP-7623 (calldata floor) is ACTIVE on QMS Testnet 2: verified read-only on 2026-12-17 (eth_estimateGas returns
+ * 21000 + 40 per non-zero / 10 per zero calldata byte, and eth_call below that floor fails "intrinsic gas too low";
+ * see docs/eip7623-testnet2.md). The core always fits ops to the floor (fitEip7623Floor), which is also safe on a chain
+ * without it (only a higher verificationGasLimit, never charged in EntryPoint v0.7 unless used).
+ */
+export const CHAIN_HAS_EIP7623 = true;
 export const DEFAULT_DAILY_LIMIT_WEI = 100_000_000_000_000_000n;

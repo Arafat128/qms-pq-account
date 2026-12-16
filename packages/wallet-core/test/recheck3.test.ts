@@ -50,7 +50,7 @@ async function d01Thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any)
 
 describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023", () => {
   for (const variant of ["relaunch", "restore"] as const) {
-    it(`${variant}: the cancel lands on a free cancel-only leaf below the counter, not KEYS_EXHAUSTED`, async () => {
+    it(`${variant}: the cancel lands on a free leaf (B-08: an ordinary one after a relaunch, else a free cancel-only one), not KEYS_EXHAUSTED`, async () => {
       const { net, storage, a, backup, key, acct } = await setup();
       await d01Thief(net, key, a);
       expect(acct.pending).toMatchObject({ root: FOREIGN2.root });
@@ -61,8 +61,14 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
       expect((await w2.getPendingRotation(id)).phase).toBe("foreign-pending");
       const r = await w2.cancelRotation(id);
       expect(r.status).toBe("included");
-      expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
-      expect(r.leaf).toBeLessThan(1023);
+      if (variant === "relaunch") {
+        // B-08: thief leaves 1008, 1009 and 1023 say nothing about ordinary leaves, so the counter (1) is not pushed
+        // past the ordinary leaves and the cancel uses the next ordinary leaf.
+        expect(r.leaf).toBe(1);
+      } else {
+        expect(r.leaf).toBeGreaterThanOrEqual(CANCEL_ONLY_LEAVES_START);
+        expect(r.leaf).toBeLessThan(1023);
+      }
       expect(acct.pending).toBeNull();
       expect(net.reuse).toEqual([]);
     });
@@ -75,6 +81,8 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     await thief(net, key, a, NORMAL_LEAVES + 2, proposeData());
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    // No ordinary leaves left, so the cancel must come from 1016..1023.
+    await (w2 as any).s.leaves.fastForward(activeKey(w2, a.id).root.slice(2), 0, NORMAL_LEAVES);
     const r = await w2.cancelRotation(a.id);
     expect(r.status).toBe("included");
     expect(r.leaf).toBeGreaterThan(1016);
@@ -89,6 +97,7 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     const w2 = newWallet(storage, net);
     await w2.unlock(PASS);
+    await (w2 as any).s.leaves.fastForward(activeKey(w2, a.id).root.slice(2), 0, NORMAL_LEAVES);
     const before = net.sent.length;
     expect(await code(w2.cancelRotation(a.id))).toBe("KEYS_EXHAUSTED");
     expect(net.sent.length).toBe(before);
