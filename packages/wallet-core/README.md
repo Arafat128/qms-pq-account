@@ -34,7 +34,8 @@ await core.cancelRotation(a.id);              // cancel a pending rotation (e.g.
 `StorageAdapter` is `{ get(key), set(key, value), remove(key) }` over strings; each `set` must be atomic per key
 (`chrome.storage.local` is). Errors are `CoreError` with a `code`: `BAD_PASSPHRASE` (wrong vault passphrase or modified vault), `BAD_BACKUP`
 (wrong backup passphrase, tampered or not a backup), `LOCKED`, `KEYS_EXHAUSTED` (1008 normal leaves used; rotate),
-plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQUIRED`, `KEY_MISMATCH`, `GAS_CAP`, `DAILY_LIMIT`,
+plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQUIRED`, `KEY_MISMATCH`, `GAS_CAP`, `DAILY_LIMIT`, `ZERO_FEE`
+(the bundler quoted `maxFeePerGas` 0, which PQAccountV2.1 rejects; nothing signed),
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
 `INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes.
 Account labels are stored only inside the encrypted vault and backups.
@@ -94,7 +95,8 @@ on-chain key is not in the backup are skipped.
 **Other checks.** Testnet-only chain id (19480, also checked against `eth_chainId`); the account address is computed
 from embedded PQAccount creation code whose hash is pinned and which reproduces the live account address in tests;
 verification gas is 320k for deployed accounts; the max cost is capped at min(0.01 QMS, the account's on-chain
-`gasCostCapGwei`) with the contract's formula, and native transfers are pre-checked against `remainingToday` so an op
+`gasCostCapGwei`) with the contract's formula; a bundler quote of `maxFeePerGas` 0 is refused (`ZERO_FEE`) because the account
+rejects zero-fee UserOps without a paymaster; and native transfers are pre-checked against `remainingToday` so an op
 that would revert on the daily limit is never signed. `buildAndSend` cannot call into the account itself or the EntryPoint.
 
 ## Residual risks

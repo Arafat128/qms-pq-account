@@ -526,12 +526,21 @@ export class WalletCore {
     const initial = a.keys.find((k) => k.epoch === 0)!;
     const deploy = !cs.deployed;
     const price = await this.bundler.gasPrice();
-    if (price.maxFeePerGas <= 0n || price.maxPriorityFeePerGas > price.maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
+    // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster (the core never uses one), so never build such an op.
+    const fee = (v: unknown, what: string): bigint => {
+      if (typeof v === "bigint") return v;
+      try { if (typeof v === "string" || typeof v === "number") return BigInt(v); } catch { /* fall through */ }
+      return fail("ZERO_FEE", "bundler returned an invalid " + what + "; nothing was signed");
+    };
+    const maxFeePerGas = fee(price?.maxFeePerGas, "maxFeePerGas");
+    const maxPriorityFeePerGas = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
+    if (maxFeePerGas <= 0n) fail("ZERO_FEE", "bundler quoted maxFeePerGas " + maxFeePerGas + "; the account rejects zero-fee UserOps, nothing was signed");
+    if (maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
     const draft: UserOperationV07 = {
       sender: a.address, nonce: nonceForLeaf(epoch, st.next), callData,
       ...(deploy ? { factory: a.factory, factoryData: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [initial.I, initial.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) } : {}),
       callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
-      maxFeePerGas: price.maxFeePerGas, maxPriorityFeePerGas: price.maxPriorityFeePerGas, signature: dummySignature(st.next),
+      maxFeePerGas, maxPriorityFeePerGas, signature: dummySignature(st.next),
     };
     const est = await this.bundler.estimate(draft);
     draft.callGasLimit = (est.callGasLimit * 12n) / 10n + 10_000n;
@@ -602,6 +611,7 @@ export class WalletCore {
           fail("ROLLBACK_DETECTED", "local leaf state was behind the chain (restored or rolled back); skipped past used leaves, nothing was signed. Retry.");
         }
         const op: UserOperationV07 = { ...draft, nonce: nonceForLeaf(epoch, q), signature: "0x" };
+        if (op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to sign a UserOp with maxFeePerGas 0");
         const hash = userOpHash(op, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex;
         const remote = await this.chain.entryPointUserOpHash(packUserOp(op));
         if (remote.toLowerCase() !== hash) fail("CHAIN", "EntryPoint hash disagrees with the locally computed UserOp hash; nothing was signed");
@@ -611,6 +621,7 @@ export class WalletCore {
         return { op, q, hash };
       });
 
+      if (signed.op.maxFeePerGas <= 0n) fail("ZERO_FEE", "refusing to send a UserOp with maxFeePerGas 0");
       const sent = await this.bundler.send(signed.op);
       if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash");
       const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning };
