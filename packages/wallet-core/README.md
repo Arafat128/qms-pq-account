@@ -1,0 +1,123 @@
+# @qms-pq/wallet-core
+
+Browser-safe core of the QMS post-quantum wallet: an encrypted vault, LMS key management, crash-safe one-time-leaf
+state, rotation planning, encrypted backup and ERC-4337 v0.7 UserOp signing for **PQAccountV2** (factory `0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b`) on **QMS Testnet 2
+(chain 19480) only**.
+
+Runtime code uses only Web Crypto (`crypto.getRandomValues`, `crypto.subtle` AES-GCM), `@noble/hashes` (Argon2id,
+HKDF, HMAC, SHA-256) and `viem` (ABI encoding, keccak). `tsconfig.json` type-checks `src/` with DOM types and no Node types,
+so a Node-only API in the library fails the build.
+
+## API
+
+```ts
+import { WalletCore, chromeStorageAdapter } from "@qms-pq/wallet-core";
+
+const core = new WalletCore({ storage: chromeStorageAdapter(chrome.storage.local), rpcUrl, bundlerUrl });
+await core.createVault(pass);                 // refuses weak passphrases and never overwrites an existing vault
+await core.unlock(pass); core.lock(); core.isLocked();
+core.listAccounts();                          // [{ id, label, address, epoch, dailyLimitWei, pendingRotation, backupStale, createdAt }]
+const a = await core.createAccount("Main", { dailyLimitWei }); // fresh LMS key; address = CREATE2(factory, key, limit), computed locally
+core.deploymentCall(a.id);                    // { to: factory, data, address } for deploying from any EOA
+core.getAddress(a.id);
+await core.getLeafStatus(a.id);               // { used, total: 1024, warn, remaining, mustRotate, backupStale, state, ... }
+await core.estimate({ accountId: a.id, to, valueWei, data });      // exact limits + fees the next send would use, maxCostWei
+await core.buildAndSend({ accountId: a.id, to, valueWei, data });  // waits for the receipt -> { userOpHash, txHash, leaf, status, ... }
+const blob = await core.exportBackup(backupPass);
+await core.importBackup(blob, backupPass);    // chain-checked leaf skip; creates a vault if none exists
+await core.planRotation(a.id);                // { used, total, remaining, recommended, summary, phase, executeAfter, newRoot, ... }
+await core.executeRotation(a.id);             // propose -> { phase: "proposed", txHash, executeAfter }; before then { phase: "waiting" };
+                                              // after executeAfter the new key finalizes -> { phase: "finalized", txHash, newEpoch }
+await core.executeRotation(a.id, { emergency: true }); // rotateKeyEmergency, only once 896 leaves are used on chain
+await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
+```
+
+`StorageAdapter` is `{ get(key), set(key, value), remove(key) }` over strings; each `set` must be atomic per key
+(`chrome.storage.local` is). Errors are `CoreError` with a `code`: `BAD_PASSPHRASE` (wrong vault passphrase or modified vault), `BAD_BACKUP`
+(wrong backup passphrase, tampered or not a backup), `LOCKED`, `KEYS_EXHAUSTED` (1008 normal leaves used; rotate),
+plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQUIRED`, `KEY_MISMATCH`, `GAS_CAP`, `DAILY_LIMIT`,
+`ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
+`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes.
+Account labels are stored only inside the encrypted vault and backups.
+
+Argon2id is the pure-JS `@noble/hashes` implementation (no WASM), so the extension CSP needs no `'wasm-unsafe-eval'`.
+
+## Security design
+
+**Vault.** A random 256-bit data key (DEK) is wrapped with AES-256-GCM under a key from Argon2id (64 MiB, t=3, p=1,
+32-byte random salt; parameters below that are refused on create *and* on read, so a file cannot downgrade them).
+Every write derives a fresh AES key with HKDF-SHA256 from the DEK and a new random 32-byte salt, and uses a new random
+96-bit nonce. Format, version, KDF parameters, wrapped key, metadata (chain id, write counter, time) and the salts and
+nonces are all authenticated as AES-GCM associated data, and the JSON shape is checked strictly before decrypting.
+Seeds live in a binary section of the plaintext, so they never become JS strings. `lock()` zero-fills the DEK, the
+leaf-MAC key, every seed and every cached Merkle tree in place. Passphrases are JS strings and cannot be wiped; the
+caller should drop references quickly.
+
+**Passphrase policy.** NFKC-normalized; at least 12 characters and an estimated 64 bits, with repeats, sequences and
+common words discounted.
+
+**One-time leaves (the critical part).** Per key, a LeafStore keeps two HMAC-SHA256-authenticated copies (MAC key
+derived from the DEK) of `{ next, signed: leaf -> userOpHash }`. Sending runs under an exclusive lock (in-process,
+plus Web Locks across extension contexts):
+
+1. On the first use of a key in each unlock session, and whenever the state is missing, fails its MAC, or the copies
+   disagree, all 1024 leaves are read from `EntryPoint.getNonce` and the counter jumps to
+   `max(local, highest used + 1) + 16` when it was lost/unclear, or `highest used + 1 + 16` when the chain is ahead.
+2. **Reserve**: `next = q + 1` is written to both copies and read back before q is used.
+3. **Guard**: leaves q..q+31 must be unused on chain, otherwise the state was rolled back: skip ahead, sign nothing.
+4. The UserOp hash is computed **locally** (v0.7 formula) and must equal `EntryPoint.getUserOpHash` from the RPC.
+5. **Bind**: `signed[q] = userOpHash` is written durably; a different message for q is refused forever.
+6. **Sign**: storage is re-read and must show q bound to exactly this hash; the signature is self-verified.
+
+A crash at any point burns at most the reserved leaf. Re-signing the same (leaf, message) is harmless because
+signing is deterministic. On chain, PQAccountV2 binds the leaf to the 2D nonce `((epoch << 32) | q) << 64` with sequence 0,
+so the EntryPoint accepts each leaf once.
+
+**Rotation (PQAccountV2, delayed).** At 90% (922 leaves) every send plans the next key (generated, persisted in the
+vault, leaf state initialized) and returns a warning. Ordinary sends stop at leaf 1008; leaves 1008-1023 are only used
+for `proposeKeyRotation`, `cancelKeyRotation` and `rotateKeyEmergency` (the contract enforces the same rule).
+`executeRotation` refuses while the newest backup predates the new key (an older backup cannot control the account
+afterwards). Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
+has passed by chain time: the **new** key signs `finalizeKeyRotation(root)` at nonce epoch + 1, leaf 0. A pending
+rotation the wallet did not propose is reported (`foreign-pending`) and can be cancelled with the current key. The
+emergency path (`rotateKeyEmergency`) is immediate but only offered once 896 leaves are used on chain. The new key is
+promoted only once the chain shows its root and epoch. A rotation that lands while the
+wallet is closed is adopted on the next use. A chain key that matches none of the wallet's keys stops all signing.
+
+**Backup** (the only recovery method; no guardians). Same envelope with its own format tag, fresh DEK, salt and nonce,
+containing every live key plus leaf counters. Import reads the chain first and fails closed if it cannot; each
+account's counter becomes `max(backup, local, highest used on chain + 1) + 16`. Accounts whose on-chain key is not
+in the backup are skipped.
+
+**Other checks.** Testnet-only chain id (19480, also checked against `eth_chainId`); the account address is computed
+from embedded PQAccount creation code whose hash is pinned and which reproduces the live account address in tests;
+verification gas is 320k for deployed accounts; the max cost is capped at min(0.01 QMS, the account's on-chain
+`gasCostCapGwei`) with the contract's formula, and native transfers are pre-checked against `remainingToday` so an op
+that would revert on the daily limit is never signed. `buildAndSend` cannot call into the account itself or the EntryPoint.
+
+## Residual risks
+
+- **Storage rollback while a signed UserOp is still unconfirmed.** If storage is restored to a snapshot taken before a
+  UserOp that the bundler accepted but has not included (or dropped), neither local state nor the chain knows that
+  leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
+  account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
+- **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
+- **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
+- **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
+  until it is garbage collected.
+- **The RPC is trusted** for chain reads. It cannot choose what gets signed (the hash is computed locally), and its answers
+  only move the leaf counter forward. A lying RPC could still hide used leaves during a restore.
+- **Deployment** costs about 3.7M gas, above the local Alto bundler's 3M per-UserOp limit, so a first UserOp
+  with initCode is likely rejected there. Deploy with `deploymentCall` from any EOA (the address commits to the key
+  and daily limit, so this cannot be front-run into a different account).
+- `executeRotation` in the `waiting` phase sends nothing and has no `txHash`.
+- The bundler runs in unsafe mode (see the repo README). The code has not been externally audited. Testnet only.
+
+## Develop
+
+```bash
+npm install
+npm run typecheck && npx tsc -p tsconfig.test.json
+npm test                     # vitest: vault, leaf state, crash/rollback, backup, rotation, UserOp, LMS vectors
+QMS_ENV_FILE=../../.env node scripts/live-check.ts   # live check on QMS Testnet 2 through the local bundler
+```
