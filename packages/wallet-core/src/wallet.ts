@@ -143,8 +143,11 @@ export interface RotationResult {
    *  finalized: the new key is active (finalizeKeyRotation). half-pending: the proposal was recorded but its
    *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again.
    *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used.
-   *  finalize-pending: the finalize was sent but no receipt arrived yet; the new key is not confirmed active. */
-  phase: "proposed" | "waiting" | "finalized" | "finalize-pending" | "half-pending" | "finalize-failed";
+   *  finalize-pending: the finalize was sent but no receipt arrived yet; the new key is not confirmed active.
+   *  propose-pending: the proposal was sent but no receipt arrived yet; it is not confirmed on chain (C6).
+   *  Calling executeRotation again in either pending phase resends the same signed op; it never signs a second one
+   *  while the first can still land (C7). */
+  phase: "proposed" | "propose-pending" | "waiting" | "finalized" | "finalize-pending" | "half-pending" | "finalize-failed";
   /** finalize-failed only: true, because an included finalize spends its leaf of the new key even when it reverts. */
   newKeyLeafUsed?: boolean;
   /** finalize-failed only: what happened and what to do next. */
@@ -1049,6 +1052,9 @@ export class WalletCore {
     if (plan.phase === "not-proposed") {
       const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });
       const sentRaw = await this.sendCall(a, data, "propose");
+      if (sentRaw.status === "pending") {
+        return { ...out("propose-pending", sentRaw), message: "the proposal was submitted but no receipt arrived yet; it is not confirmed on chain. Call executeRotation again later: it resends the same signed proposal while it can still land, instead of using another proposal leaf." };
+      }
       if (sentRaw.status === "reverted") {
         // V2.2: validation records the proposal; if execution fails (e.g. out of gas) it stays half-pending.
         const { cs } = await this.reconcile(a);
