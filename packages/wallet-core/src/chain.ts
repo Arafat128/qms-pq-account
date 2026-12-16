@@ -30,11 +30,14 @@ export interface ChainReader {
   /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
   spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
   /**
-   * Optional. QMS the account can pay gas and value from: its native balance plus its EntryPoint deposit.
+   * Optional. The account's native balance and its EntryPoint deposit, separately.
    * When absent, the core skips its prefund check.
    */
-  accountFunds?(account: Address): Promise<bigint>;
+  accountFunds?(account: Address): Promise<AccountFunds>;
 }
+
+/** A-02: kept apart because the EntryPoint takes the prefund from the deposit first, but value only ever comes from the balance. */
+export interface AccountFunds { balance: bigint; deposit: bigint }
 
 export interface GasPrice { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
 export interface GasEstimate { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }
@@ -262,12 +265,12 @@ export class RpcChainReader implements ChainReader {
     };
   }
 
-  async accountFunds(account: Address): Promise<bigint> {
+  async accountFunds(account: Address): Promise<AccountFunds> {
     const [bal, dep] = await Promise.all([
       this.rpc.call<Hex>("eth_getBalance", [account, "latest"]),
       this.rpc.call<Hex>("eth_call", [{ to: this.entryPoint, data: encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", args: [account] }) }, "latest"]),
     ]);
-    return BigInt(bal) + (decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint);
+    return { balance: BigInt(bal), deposit: decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint };
   }
 
   async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {

@@ -697,18 +697,23 @@ export class WalletCore {
   }
 
   /**
-   * Prefund check: the account pays the EntryPoint up to totalGas x maxFeePerGas (plus any value it sends) from its
-   * balance and EntryPoint deposit. Refuses before signing when that is not covered, so no leaf is spent on an op the
-   * EntryPoint would reject with AA21. Skipped when the chain reader cannot report funds.
+   * Prefund check: the EntryPoint takes up to totalGas x maxFeePerGas from the account's deposit first and asks the
+   * account's balance only for the rest, while any value the call sends can only come from the balance (A-02). So the
+   * balance must cover max(0, prefund - deposit) + value. Refuses before signing when it does not, so no leaf is spent
+   * on an op the EntryPoint would reject (AA21) or whose transfer would revert. Skipped when the chain reader cannot
+   * report funds.
    */
   private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<void> {
     if (typeof this.chain.accountFunds !== "function") return;
     const prefund = totalGas * maxFeePerGas;
-    const needed = prefund + value;
-    const funds = await this.chain.accountFunds(account);
-    if (funds < needed) {
-      fail("CHAIN", "insufficient funds: the account holds " + funds + " wei, but this UserOp needs up to " + needed + " wei ("
-        + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei" + (value > 0n ? " plus " + value + " wei value" : "") + "); nothing was signed");
+    const f = await this.chain.accountFunds(account);
+    if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");
+    const fromBalance = prefund > f.deposit ? prefund - f.deposit : 0n;
+    const needed = fromBalance + value;
+    if (f.balance < needed) {
+      fail("CHAIN", "insufficient funds: the account's balance is " + f.balance + " wei (EntryPoint deposit " + f.deposit + " wei), but this UserOp needs "
+        + needed + " wei from the balance (" + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei, " + (prefund - fromBalance) + " of it from the deposit"
+        + (value > 0n ? ", plus " + value + " wei value, which the deposit cannot pay" : "") + "); nothing was signed");
     }
   }
 

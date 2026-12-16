@@ -144,3 +144,64 @@ describe("B-02: leaves a thief used stay foreign after a resync", () => {
     expect(await code(w.getLeafUsage(a.id))).toBe("KEY_MISMATCH");
   });
 });
+
+describe("A-02: the EntryPoint deposit pays gas, never value", () => {
+  const GWEI = 1_000_000_000n;
+  async function deployed() {
+    const s = await setup();
+    const q = await s.w.estimate({ accountId: s.a.id, to: RECIPIENT, valueWei: 1n });
+    return { ...s, prefund: q.maxCostWei };
+  }
+
+  it("refuses a send whose value only the deposit could cover, before signing", async () => {
+    const { net, w, a } = await deployed();
+    (net as any).accountFunds = async () => ({ balance: 0n, deposit: 10n ** 18n });
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 5n * 10n ** 16n }).catch((x) => x);
+    expect(e.code).toBe("CHAIN");
+    expect(e.message).toMatch(/deposit cannot pay/);
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+  });
+
+  it("requires balance >= max(0, prefund - deposit) + value", async () => {
+    const { net, w, a, prefund } = await deployed();
+    const value = 7n * GWEI;
+    const deposit = prefund / 3n;
+    let balance = prefund - deposit + value - 1n;
+    (net as any).accountFunds = async () => ({ balance, deposit });
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value }))).toBe("CHAIN");
+    balance += 1n;
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: value })).status).toBe("included");
+  });
+
+  it("a deposit larger than the prefund still leaves the value to the balance", async () => {
+    const { net, w, a, prefund } = await deployed();
+    let balance = 99n;
+    (net as any).accountFunds = async () => ({ balance, deposit: prefund * 2n });
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n }))).toBe("CHAIN");
+    balance = 100n;
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 100n })).status).toBe("included");
+  });
+
+  it("fails closed on a reader that still returns one combined number", async () => {
+    const { net, w, a } = await deployed();
+    (net as any).accountFunds = async () => 10n ** 18n;
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+  });
+});
+
+describe("A-02: RpcChainReader.accountFunds keeps balance and deposit apart", () => {
+  it("returns eth_getBalance and EntryPoint.balanceOf separately", async () => {
+    const { RpcChainReader } = await import("../src/chain.ts");
+    const { encodeFunctionResult } = await import("viem");
+    const { ENTRYPOINT_ABI } = await import("../src/userop.ts");
+    const fetchFn = async (_u: string, init: { body: string }) => {
+      const r = JSON.parse(init.body);
+      const result = r.method === "eth_getBalance" ? "0x64" : encodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", result: 7n });
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: "2.0", id: r.id, result }) };
+    };
+    const c = new RpcChainReader("http://rpc.invalid", fetchFn as any);
+    expect(await c.accountFunds("0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a")).toEqual({ balance: 100n, deposit: 7n });
+  });
+});
