@@ -56,7 +56,8 @@ function answer(req) {
       case "eth_getBalance": return "0x" + (10n ** 18n).toString(16);
       case "eth_gasPrice": return "0x5f5e100";
       case "eth_blockNumber": return "0x10";
-      case "eth_getBlockByNumber": return { number: "0x10", timestamp: "0x" + fake.time.toString(16) };
+      case "eth_getBlockByNumber": return { number: "0x10", hash: "0x" + "1".repeat(64), timestamp: "0x" + fake.time.toString(16) };
+      case "eth_getLogs": return [];
       case "eth_getStorageAt": calls.push("storage"); return "0x" + "0".repeat(64);
       case "eth_call": return ethCall(r.params[0].to, r.params[0].data ?? r.params[0].input ?? "0x");
       default: return "0x";
