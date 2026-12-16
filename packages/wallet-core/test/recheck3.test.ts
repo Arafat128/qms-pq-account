@@ -89,3 +89,29 @@ describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023
     expect(net.sent.length).toBe(before);
   });
 });
+
+describe("B-07: bundler rejections of cancels do not exhaust cancel-only leaves", () => {
+  it("each rejected cancel burns only the leaf it signed; after a resync the next cancel still finds a free cancel-only leaf", async () => {
+    const { net, storage, a, key, acct } = await setup();
+    await d01Thief(net, key, a);
+    const w2 = newWallet(storage, net);
+    await w2.unlock(PASS);
+    const signedLeaves: number[] = [];
+    const realSend = net.send.bind(net);
+    let reject = 3;
+    net.send = async (op) => {
+      if (op.callData === cancelData()) signedLeaves.push(Number((op.nonce >> 64n) & 0xffffffffn));
+      if (op.callData === cancelData() && reject > 0) { reject--; throw new Error("bundler rejected the UserOp"); }
+      return realSend(op);
+    };
+    for (let i = 0; i < 3; i++) expect(await code(w2.cancelRotation(a.id))).not.toBe("ok");
+    expect(signedLeaves).toEqual([1016, 1017, 1018]);
+    for (const q of [1016, 1017, 1018]) expect(await used(net, a, q)).toBe(false);
+    const w3 = newWallet(storage, net);
+    await w3.unlock(PASS);
+    expect(await w3.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1019 });
+    expect(signedLeaves).toEqual([1016, 1017, 1018, 1019]);
+    expect(acct.pending).toBeNull();
+    expect(net.reuse).toEqual([]);
+  });
+});
