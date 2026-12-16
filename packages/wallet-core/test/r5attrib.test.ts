@@ -3,8 +3,9 @@ import { encodeFunctionData, getAddress, hexToBytes, toHex, type Address, type H
 import { MemoryStorage } from "../src/storage.ts";
 import { ACCOUNT_ABI, nonceForLeaf, userOpHash, type UserOperationV07 } from "../src/userop.ts";
 import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
-import { LogScanError, RpcChainReader, USER_OPERATION_EVENT_TOPIC , type BundlerClient } from "../src/chain.ts";
+import { LogScanError, RpcChainReader, USER_OPERATION_EVENT_TOPIC, type BundlerClient } from "../src/chain.ts";
 import { attributeLeaves, attributionWarnings } from "../src/attrib.ts";
+import { FailoverBundler, type SelfBundler } from "../src/bundlers.ts";
 import { BundlerRejection, CoreError } from "../src/errors.ts";
 import { ENTRYPOINT_V07, NORMAL_LEAVES } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
@@ -215,3 +216,144 @@ class CensorBundler implements BundlerClient {
   receipt(h: Hex) { return this.net.receipt(h); }
 }
 
+describe("R5: bundler failover and censorship never cost a new leaf", () => {
+  it("FailoverBundler: a refusing first bundler hands the same op to the next; only all-refuse is a rejection", async () => {
+    const net = new FakeNet();
+    const bad = new CensorBundler(net, "reject");
+    const fb = new FailoverBundler([bad, new CensorBundler(net, "swallow")]);
+    const op = { sender: "0x00000000000000000000000000000000000000aa", nonce: 1n, callData: "0x", signature: "0x", callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as UserOperationV07;
+    expect(await fb.sendFrom(0, op)).toMatchObject({ index: 1, hash: hashOf(op) });
+    await expect(new FailoverBundler([bad, bad]).send(op)).rejects.toBeInstanceOf(BundlerRejection);
+  });
+
+  it("censored ordinary send: escalation to bundler 2, same userOpHash, no new leaf", async () => {
+    const s = await setup();
+    const censor = new CensorBundler(s.net);
+    const w = newWallet(s.storage, s.net, { bundlers: [censor, s.net], censorshipBlocks: 3, receiptTimeoutMs: 5_000 });
+    await w.unlock(PASS);
+    const r = await w.buildAndSend({ accountId: s.a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("included");
+    expect(censor.got).toEqual([r.userOpHash]);
+    expect(s.net.landed.filter((l) => l.userOpHash === r.userOpHash).length).toBe(1);
+    expect(r.warning).toMatch(/handed to bundler 2; no new key slot was used/);
+    expect(s.net.reuse).toEqual([]);
+    expect(await w.pendingSends(s.a.id)).toEqual([]);
+  });
+
+  it("a send that stays pending is resent byte for byte by resendPending (no new signature)", async () => {
+    const { net, w, a } = await setup();
+    net.dropNext = 1;
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("pending");
+    const sent: Hex[] = [];
+    const orig = net.send.bind(net);
+    net.send = async (op) => { sent.push(hashOf(op)); return orig(op); };
+    const again = await w.resendPending(a.id);
+    expect(again).toHaveLength(1);
+    expect(again[0]).toMatchObject({ status: "included", userOpHash: r.userOpHash, leaf: r.leaf, rebroadcast: true });
+    expect(sent).toEqual([r.userOpHash]);
+    expect(await w.resendPending(a.id)).toEqual([]);
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("resendPending drops an op whose leaf a thief used (it can never land) and signs nothing", async () => {
+    const { net, w, a, key } = await setup();
+    net.dropNext = 1;
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    await thief(net, key, a, r.leaf, "0x");
+    const n = net.sent.length;
+    expect(await w.resendPending(a.id)).toEqual([]);
+    expect(net.sent.length).toBe(n);
+  });
+
+  it("self-bundle: when every bundler swallows the op, it is self-bundled unchanged", async () => {
+    const s = await setup();
+    const c1 = new CensorBundler(s.net), c2 = new CensorBundler(s.net);
+    const self: SelfBundler & { n: number } = { address: "0x000000000000000000000000000000000000beef", n: 0,
+      async submit(op) { self.n++; const h = await s.net.send(op); return { txHash: h, blockNumber: s.net.block, success: true }; } };
+    const w = newWallet(s.storage, s.net, { bundlers: [c1, c2], selfBundler: self, censorshipBlocks: 2, receiptTimeoutMs: 5_000 });
+    await w.unlock(PASS);
+    const r = await w.buildAndSend({ accountId: s.a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("included");
+    expect(self.n).toBe(1);
+    expect(c1.got).toEqual([r.userOpHash]);
+    expect(c2.got).toEqual([r.userOpHash]);
+    expect(r.warning).toMatch(/self-bundled unchanged/);
+    expect(await w.pendingSends(s.a.id)).toEqual([]);
+    expect(s.net.reuse).toEqual([]);
+  });
+});
+
+const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
+const proposeData = (k: { I: Hex; root: Hex }) => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [k.I, k.root] });
+const cancelData = () => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" });
+
+async function pendingTakeover(extra: Parameters<typeof newWallet>[2] = {}) {
+  const s = await setup();
+  await s.w.planRotation(s.a.id);
+  await thief(s.net, s.key, s.a, NORMAL_LEAVES, proposeData(FOREIGN));
+  await thief(s.net, s.key, s.a, 1023, cancelData());
+  await thief(s.net, s.key, s.a, NORMAL_LEAVES + 1, proposeData(FOREIGN));
+  const w = newWallet(s.storage, s.net, extra);
+  await w.unlock(PASS);
+  return { ...s, w };
+}
+
+describe("R5: a stored rotation op every bundler refuses is checked against the chain before any new leaf", () => {
+  async function refusedResend(withSelf: boolean, chainSays: { ok: true } | { ok: false; reason: string }) {
+    let self: (SelfBundler & { n: number }) | undefined;
+    const s0 = await pendingTakeover();
+    const { net, a } = s0;
+    const realSend = net.send.bind(net);
+    net.send = async () => { throw new TypeError("fetch failed"); };
+    const first = await s0.w.cancelRotation(a.id);
+    expect(first.status).toBe("pending");
+    const leaves: number[] = [];
+    net.send = async (op) => {
+      leaves.push(leafOf(op));
+      if (hashOf(op) !== first.userOpHash) return realSend(op);
+      throw new BundlerRejection("eth_sendUserOperation: AA23 reverted", -32500);
+    };
+    (net as any).simulateHandleOps = async () => chainSays;
+    if (withSelf) self = { address: "0x000000000000000000000000000000000000beef", n: 0, async submit(op) { self!.n++; const h = await realSend(op); return { txHash: h, blockNumber: net.block, success: true }; } };
+    const w = newWallet(s0.storage, net, withSelf ? { selfBundler: self } : {});
+    await w.unlock(PASS);
+    const out = await w.cancelRotation(a.id).catch((e) => e);
+    return { out, first, leaves, self, net, realSend, w, a };
+  }
+
+  it("chain would accept it: no new op is signed; the owner is told it is likely censorship", async () => {
+    const { out, first, leaves } = await refusedResend(false, { ok: true });
+    expect(out).toBeInstanceOf(CoreError);
+    expect(out.message).toMatch(/likely censoring it\. No new key slot was used/);
+    expect(new Set(leaves)).toEqual(new Set([first.leaf]));
+  }, 120_000);
+
+  it("chain would accept it and a self-bundle account is set: the same op is self-bundled and lands", async () => {
+    const { out, first, leaves, self, net } = await refusedResend(true, { ok: true });
+    expect(out).toMatchObject({ status: "included", userOpHash: first.userOpHash, leaf: first.leaf, rebroadcast: true });
+    expect(out.warning).toMatch(/self-bundled unchanged/);
+    expect(self!.n).toBe(1);
+    expect(new Set(leaves)).toEqual(new Set([first.leaf]));
+    expect(net.reuse).toEqual([]);
+  }, 120_000);
+
+  it("chain refuses it too: a genuine refusal, so a new cancel is signed as before", async () => {
+    const { out, first, leaves } = await refusedResend(false, { ok: false, reason: "AA23 reverted" });
+    expect(out.leaf).not.toBe(first.leaf);
+    expect(out.warning).toMatch(/the chain refuses it too: AA23 reverted/);
+    expect(leaves).toContain(first.leaf);
+  }, 120_000);
+
+  it("chain cannot be asked: fail closed, nothing new signed", async () => {
+    const s2 = await pendingTakeover();
+    s2.net.send = async () => { throw new TypeError("fetch failed"); };
+    const first = await s2.w.cancelRotation(s2.a.id);
+    const leaves: number[] = [];
+    s2.net.send = async (op) => { leaves.push(leafOf(op)); throw new BundlerRejection("AA23 reverted", -32500); };
+    (s2.net as any).simulateHandleOps = async () => { throw new CoreError("CHAIN", "rpc down"); };
+    const out = await s2.w.cancelRotation(s2.a.id).catch((e) => e);
+    expect(out.message).toMatch(/could not be asked.*No new key slot was used/);
+    expect(new Set(leaves)).toEqual(new Set([first.leaf]));
+  }, 120_000);
+});

@@ -5,6 +5,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8 } from "./bytes.ts";
 import { AA_REASON, LogScanError, RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader, type LandedUserOp } from "./chain.ts";
 import { attributeLeaves, attributionWarnings, landedByLeaf, type Attribution } from "./attrib.ts";
+import { FailoverBundler, type SelfBundler } from "./bundlers.ts";
+import { deletePendingOp, loadPendingOps, putPendingOp, type StoredPendingOp } from "./pendingops.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
@@ -48,6 +50,14 @@ export interface WalletCoreOptions {
   bundlerGasLimits?: Partial<BundlerGasLimits>;
   /** R5: other RPC endpoints of chain 19480, used for the attribution log scan when the main RPC fails or rate limits. */
   rpcFallbackUrls?: string[];
+  /** R5: more bundler URLs after bundlerUrl. A signed op is handed unchanged to the next one when a bundler fails, refuses or censors it. */
+  bundlerUrls?: string[];
+  /** R5: bundler clients to fail over between (instead of bundler / bundlerUrl / bundlerUrls). */
+  bundlers?: BundlerClient[];
+  /** R5: last-resort self-bundling (EntryPoint.handleOps from a funded EOA the owner chose) for a censored signed op. */
+  selfBundler?: SelfBundler;
+  /** R5: blocks an op may stay out while the chain moves on before it is resent elsewhere. Default 10. */
+  censorshipBlocks?: number;
 }
 
 /** Read-only chain view of one account: never generates keys, never writes, never signs. */
@@ -268,6 +278,8 @@ function randomSkip(span: number, base: number): number {
   return randomBelow(Math.min(span, Math.max(1, NORMAL_LEAVES - base + 1)));
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
+/** R5: per-send censorship escalation state (submitAndWait). */
+interface CensorState { since: bigint | null; polls: number; sincePoll: number; tried: Set<number>; selfTried: boolean; done: boolean; notes: string[] }
 
 /**
  * D-05 / R4-06: a submit error proves the bundler refused the op only when it is a BundlerRejection (RpcBundlerClient:
@@ -319,6 +331,8 @@ export class WalletCore {
   private readonly resyncJitterSpan: number;
   private readonly onKdfProgress?: KdfProgress;
   private readonly gasLimits: BundlerGasLimits;
+  private readonly selfBundler?: SelfBundler;
+  private readonly censorshipBlocks: number;
   readonly chainId = QMS_TESTNET_CHAIN_ID;
   private s: Session | null = null;
   private chainChecked = false;
@@ -328,7 +342,15 @@ export class WalletCore {
     if (opts.chainId !== undefined && opts.chainId !== QMS_TESTNET_CHAIN_ID) throw new WalletError("INVALID_INPUT", "testnet only: chain id must be 19480");
     this.storage = opts.storage;
     this.chain = opts.chain ?? new RpcChainReader(opts.rpcUrl ?? DEFAULT_RPC_URL, opts.fetch, undefined, undefined, {}, { fallbackUrls: opts.rpcFallbackUrls, expectedChainId: QMS_TESTNET_CHAIN_ID });
-    this.bundler = opts.bundler ?? new RpcBundlerClient(opts.bundlerUrl ?? DEFAULT_BUNDLER_URL, opts.fetch);
+    if (opts.bundlers?.length) this.bundler = opts.bundlers.length > 1 ? new FailoverBundler(opts.bundlers) : opts.bundlers[0];
+    else if (opts.bundler) this.bundler = opts.bundler;
+    else {
+      const urls = [...new Set([opts.bundlerUrl ?? DEFAULT_BUNDLER_URL, ...(opts.bundlerUrls ?? []).filter((u) => typeof u === "string" && /^https?:\/\//i.test(u))])];
+      const clients = urls.map((u) => new RpcBundlerClient(u, opts.fetch));
+      this.bundler = clients.length > 1 ? new FailoverBundler(clients) : clients[0];
+    }
+    this.selfBundler = opts.selfBundler;
+    this.censorshipBlocks = Math.max(1, Math.floor(opts.censorshipBlocks ?? 10));
     this.kdf = opts.kdf ?? KDF_DEFAULT;
     validateKdf(this.kdf);
     this.margin = Math.max(MIN_SAFETY_MARGIN, Math.floor(opts.safetyMargin ?? DEFAULT_SAFETY_MARGIN));
@@ -1065,6 +1087,8 @@ export class WalletCore {
 
       // R4-01 / C7: keep every signed rotation op so a later call resends it instead of signing on another leaf.
       if (mode !== "normal") await putRotationOp(this.storage, root, { mode, leaf: signed.q, epoch: key.epoch, hash: signed.hash, op: signed.op, at: Date.now() });
+      // R5: keep the signed ordinary op until it settles, so resendPending can hand it on unchanged (no new leaf).
+      else await putPendingOp(this.storage, root, { leaf: signed.q, epoch: key.epoch, hash: signed.hash, op: signed.op, at: Date.now() });
       return this.submitAndWait(a, key, signed, deploy, warning, charge);
     });
   }
@@ -1084,8 +1108,10 @@ export class WalletCore {
     if (added) await this.writePending(a.address, [...held, { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
     const settled = async () => { const l = await this.readPending(a.address); await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
     let submitError: unknown;
+    const cens: CensorState = { since: null, polls: 0, sincePoll: 0, tried: new Set<number>(), selfTried: false, done: false, notes: [] };
+    const fb = this.bundler instanceof FailoverBundler ? this.bundler : null;
     try {
-      const sent = await this.bundler.send(signed.op);
+      const sent = fb ? await fb.sendFrom(0, signed.op).then((x) => { cens.tried.add(x.index); return x.hash; }) : await this.bundler.send(signed.op);
       // C3: a mismatching hash in the reply proves nothing about our op; poll for our own hash's receipt instead.
       if (typeof sent !== "string" || sent.toLowerCase() !== signed.hash) submitError = new CoreError("BUNDLER", "bundler returned a different userOpHash (" + String(sent) + ")");
     } catch (e) {
@@ -1094,20 +1120,32 @@ export class WalletCore {
       // could pay twice. A definite rejection is rethrown. A resent op the bundler already holds is fine. A rejected
       // resend keeps a ledger entry it did not create: an earlier submission of the same op may still be held.
       if (!(rebroadcast && alreadyKnown(e))) {
-        if (submitRejected(e)) { if (added) await settled(); throw e; }
+        if (submitRejected(e)) { if (added) await settled(); if (!rebroadcast) await deletePendingOp(this.storage, rootKey(key), [signed.hash]); throw e; }
         submitError = e;
       }
     }
     const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning, ...(rebroadcast ? { rebroadcast: true } : {}) };
     const deadline = Date.now() + this.receiptTimeoutMs;
+    const noted = () => [warning, ...cens.notes].filter(Boolean).join(" ") || undefined;
     while (Date.now() < deadline) {
       const r = await this.bundler.receipt(signed.hash).catch(() => null);
       if (r) {
         await settled();
-        return { ...base, status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+        await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
+        const w = noted();
+        return { ...base, ...(w !== undefined ? { warning: w } : {}), status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+      }
+      // R5: censorship / stuck-op escalation, always with this same signed op (never a new leaf).
+      const esc = await this.censorshipStep(a, key, signed, cens).catch((e) => { cens.notes.push("censorship check failed (" + (e instanceof Error ? e.message : String(e)) + ")"); return null; });
+      if (esc) {
+        await settled();
+        await deletePendingOp(this.storage, rootKey(key), [signed.hash]);
+        const w = noted();
+        return { ...base, ...esc, ...(w !== undefined ? { warning: w } : {}) } satisfies SendResult;
       }
       await sleep(this.receiptPollMs);
     }
+    warning = noted();
     if (submitError !== undefined) {
       const why = submitError instanceof Error ? submitError.message : String(submitError);
       warning = [warning, "the bundler did not confirm receiving this UserOp (" + why + "); it was signed and may still land. Check its status (userOpHash " + signed.hash + ") before sending again."].filter(Boolean).join(" ");
@@ -1166,7 +1204,8 @@ export class WalletCore {
     if (!usable.length) return withNote({ result: null });
     usable.sort((x, y) => x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1);
     const o = usable[0];
-    const price = await this.bundler.gasPrice();
+    // R5: with several bundlers the lowest quote counts, so one bundler quoting high cannot force a new signature.
+    const price = this.bundler.lowestGasPrice ? await this.bundler.lowestGasPrice() : await this.bundler.gasPrice();
     const nowFee = fee(price?.maxFeePerGas, "maxFeePerGas"), nowTip = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
     if (nowFee > o.op.maxFeePerGas || nowTip > o.op.maxPriorityFeePerGas) {
       return withNote({ result: null, note: "an earlier signed " + mode + " on leaf " + o.leaf + " pays less than the bundler's current price, so a new one was signed; the earlier one may still land." });
@@ -1183,11 +1222,136 @@ export class WalletCore {
         const why = e instanceof Error ? e.message : String(e);
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
-        if (!retry) return withNote({ result: null, note: "the bundler refused to resend the earlier signed " + mode + " on leaf " + o.leaf + " (" + why + "), so a new one was signed." });
+        if (!retry) {
+          // R5: a refusal is accepted as genuine only if the chain refuses the op too; otherwise no new leaf is signed.
+          const c = await this.censorCheck(a, key, { op: o.op, q: o.leaf, hash: o.hash }, e, mode);
+          if (c.result) return withNote({ result: c.result });
+          if (c.refuse) fail("BUNDLER", [foreignNote, c.refuse].filter(Boolean).join(" "));
+          return withNote({ result: null, note: "the bundler refused to resend the earlier signed " + mode + " on leaf " + o.leaf + " (" + why + ")" + (c.note ? "; " + c.note : "") + ", so a new one was signed." });
+        }
       }
     }
   }
 
+
+  /**
+   * R5: one escalation step for a signed op that has not landed. After censorshipBlocks blocks (or polls, when the
+   * reader has no blockNumber) with the op's leaf still unused, the SAME signed op goes to the next untried bundler; when
+   * every bundler has had it, it is self-bundled once (if configured). Returns the final outcome only when self-bundling
+   * settled it. Never signs.
+   */
+  private async censorshipStep(a: AccountRecord, key: KeyRecord, signed: { op: UserOperationV07; q: number; hash: Hex }, c: CensorState): Promise<Pick<SendResult, "status" | "txHash" | "blockNumber"> | null> {
+    if (c.done) return null;
+    const fb = this.bundler instanceof FailoverBundler && this.bundler.size > 1 ? this.bundler : null;
+    if (!fb && !this.selfBundler) { c.done = true; return null; }
+    c.polls += 1;
+    const block = this.chain.blockNumber ? await this.chain.blockNumber() : null;
+    if (c.since === null) { c.since = block ?? 0n; c.sincePoll = c.polls; return null; }
+    const waited = block !== null ? block - c.since : BigInt(c.polls - c.sincePoll);
+    if (waited < BigInt(this.censorshipBlocks)) return null;
+    if ((await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]))[0]) { c.done = true; return null; }
+    const others = block !== null && this.chain.userOpsLandedSince ? await this.chain.userOpsLandedSince(c.since).catch(() => undefined) : undefined;
+    const why = "not included after " + waited + (block !== null ? " blocks" : " checks") + (others ? " while " + others + " other UserOp(s) landed (likely censorship)" : "");
+    c.since = block ?? 0n;
+    c.sincePoll = c.polls;
+    const next = fb ? [...Array(fb.size).keys()].find((i) => !c.tried.has(i)) : undefined;
+    if (fb && next !== undefined) {
+      c.tried.add(next);
+      let took = true;
+      await fb.sendTo(next, signed.op).catch((e) => { if (!alreadyKnown(e)) { took = false; c.notes.push("bundler " + (next + 1) + " did not take it either (" + (e instanceof Error ? e.message : String(e)) + ")."); } });
+      if (took) c.notes.push("This UserOp was " + why + ", so the same signed UserOp was handed to bundler " + (next + 1) + "; no new key slot was used.");
+      return null;
+    }
+    if (this.selfBundler && !c.selfTried) {
+      c.selfTried = true;
+      try {
+        const r = await this.selfBundleOp(a, key, signed);
+        c.notes.push("This UserOp was " + why + ", so it was self-bundled unchanged from " + this.selfBundler.address + "; no new key slot was used.");
+        return r;
+      } catch (e) {
+        c.notes.push("Self-bundling the stuck UserOp failed (" + (e instanceof Error ? e.message : String(e)) + ").");
+      }
+    }
+    return null;
+  }
+
+  /** R5: self-bundles this exact signed op and reads its own outcome (UserOperationEvent) from the chain. */
+  private async selfBundleOp(a: AccountRecord, key: KeyRecord, signed: { op: UserOperationV07; q: number; hash: Hex }): Promise<Pick<SendResult, "status" | "txHash" | "blockNumber">> {
+    if (!this.selfBundler) return fail("BUNDLER", "no self-bundle account is set");
+    if ((await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]))[0]) fail("BUNDLER", "leaf " + signed.q + " is already used on chain; nothing was self-bundled");
+    const tx = await this.selfBundler.submit(signed.op);
+    const landed = this.chain.landedUserOps ? await this.chain.landedUserOps(a.address).catch(() => null) : null;
+    const ev = landed?.find((l) => l.userOpHash.toLowerCase() === signed.hash);
+    if (ev) return { status: ev.success ? "included" : "reverted", txHash: tx.txHash, blockNumber: ev.blockNumber };
+    if ((await this.chain.leafUsage(a.address, BigInt(key.epoch), [signed.q]))[0]) return { status: "included", txHash: tx.txHash, blockNumber: tx.blockNumber };
+    return fail("BUNDLER", "self-bundle transaction " + tx.txHash + " " + (tx.success ? "landed" : "reverted") + " but the UserOp's leaf is still unused");
+  }
+
+  /**
+   * R5: after every bundler refused a stored rotation op, ask the chain whether it would accept that op now. If it would,
+   * the refusal is censorship (or bundler policy) and a new op would be refused too: self-bundle it if configured,
+   * otherwise refuse to sign (refuse). If the chain refuses it as well, or the refusal is about fees, a new op is fine.
+   */
+  private async censorCheck(a: AccountRecord, key: KeyRecord, signed: { op: UserOperationV07; q: number; hash: Hex }, e: unknown, mode: string): Promise<{ result?: SendResult; refuse?: string; note?: string }> {
+    if (!(e instanceof BundlerRejection) && !(e instanceof Error && AA_REASON.test(e.message))) return {};
+    if (/fee|gas ?price|underpriced/i.test(e.message) && !AA_REASON.test(e.message)) return {};
+    if (!this.chain.simulateHandleOps) return {};
+    let sim: { ok: true } | { ok: false; reason: string };
+    try { sim = await this.chain.simulateHandleOps(signed.op); } catch (x) {
+      return { refuse: "every bundler refused the earlier signed " + mode + " on leaf " + signed.q + ", and the chain could not be asked whether it would accept it (" + (x instanceof Error ? x.message : String(x)) + "). No new key slot was used; retry." };
+    }
+    if (!sim.ok) return { note: "the chain refuses it too: " + sim.reason };
+    const base = "every bundler refused the earlier signed " + mode + " on leaf " + signed.q + ", but the chain would accept it right now: the bundlers are likely censoring it.";
+    if (this.selfBundler) {
+      try {
+        const r = await this.selfBundleOp(a, key, signed);
+        return { result: { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: false, rebroadcast: true, ...r, warning: base + " It was self-bundled unchanged from " + this.selfBundler.address + "; no new key slot was used." } };
+      } catch (x) {
+        return { refuse: base + " Self-bundling failed (" + (x instanceof Error ? x.message : String(x)) + "). No new key slot was used." };
+      }
+    }
+    return { refuse: base + " No new key slot was used. Add another bundler URL or a self-bundle account, then retry." };
+  }
+
+  /**
+   * R5: resend this wallet's signed ordinary UserOps that have not landed, byte for byte, through every configured
+   * bundler (then self-bundling when set), instead of signing new ones on fresh leaves. Ops whose leaf is used on chain,
+   * that belong to an older key, or whose charge the owner released are dropped. Never signs.
+   */
+  async resendPending(accountId: string, userOpHash?: Hex): Promise<SendResult[]> {
+    const a = this.acct(accountId);
+    return withLock("account:" + a.address, async () => {
+      const { key } = await this.reconcile(a);
+      const root = rootKey(key);
+      const all = await loadPendingOps(this.storage, root);
+      const want = userOpHash?.toLowerCase();
+      const mine = all.filter((o) => o.epoch === key.epoch && (!want || o.hash === want));
+      const drop: Hex[] = all.filter((o) => o.epoch !== key.epoch).map((o) => o.hash);
+      const out: SendResult[] = [];
+      if (mine.length) {
+        const used = await this.chain.leafUsage(a.address, BigInt(key.epoch), mine.map((o) => o.leaf));
+        if (used.length !== mine.length) fail("CHAIN", "incomplete leaf usage reply");
+        const held = await this.readPending(a.address);
+        const l = await this.session().leaves.load(root);
+        for (const [i, o] of mine.entries()) {
+          if (used[i] || !held.some((p) => p.hash === o.hash)) { drop.push(o.hash); continue; }
+          if (l.status !== "ok" || !this.storedOpValid(key, l.state.signed, a.address, o)) continue;
+          out.push(await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, !!o.op.factory, undefined, { prefund: 0n, value: 0n }, true));
+        }
+      }
+      if (drop.length) await deletePendingOp(this.storage, root, drop);
+      return out;
+    });
+  }
+
+  /** R5: a stored op may be resent only if it is exactly what this wallet bound to that leaf and its signature verifies. */
+  private storedOpValid(key: KeyRecord, signed: Record<number, string>, sender: Address, o: StoredPendingOp): boolean {
+    if (!eqHex(o.op.sender, sender) || o.op.nonce !== nonceForLeaf(BigInt(key.epoch), o.leaf) || o.op.maxFeePerGas <= 0n) return false;
+    if (signed[o.leaf] !== o.hash.slice(2)) return false;
+    if ((userOpHash({ ...o.op, signature: "0x" }, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex) !== o.hash) return false;
+    const pk = { lmsType: WALLET_LMS.type, lmotsType: WALLET_LMOTS.type, I: hexToBytes(key.I.slice(2)), root: hexToBytes(key.root.slice(2)) };
+    try { return lmsVerify(pk, hexToBytes(o.hash.slice(2)), hexToBytes(o.op.signature.slice(2))); } catch { return false; }
+  }
 
   // ---------------------------------------------------------------- rotation
 

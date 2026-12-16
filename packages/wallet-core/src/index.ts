@@ -7,6 +7,8 @@ export type { CoreErrorCode, WalletErrorCode } from "./errors.ts";
 export { checkPassphrase, MIN_PASSPHRASE_BITS, MIN_PASSPHRASE_CHARS } from "./passphrase.ts";
 export type { PassphraseCheck } from "./passphrase.ts";
 export { LogScanError, RpcChainReader, RpcBundlerClient } from "./chain.ts";
+export { EoaSelfBundler, FailoverBundler } from "./bundlers.ts";
+export type { EoaSelfBundlerOptions, SelfBundler } from "./bundlers.ts";
 export { attributeLeaves, attributionWarnings } from "./attrib.ts";
 export type { Attribution, AttributionInput, LeafOwner } from "./attrib.ts";
 export type { ChainReader, ChainReaderOptions, BundlerClient, AccountChainState, AccountFunds, LandedUserOp, GasEstimate, GasPrice, UserOpReceipt } from "./chain.ts";
