@@ -1,0 +1,17 @@
+export const CHAIN_ID = 19480;
+export const CHAIN_ID_HEX = "0x4c18";
+export const NETWORK_NAME = "QMS Testnet 2";
+export const TICKER = "QMS";
+export const DEFAULT_RPC_URL = "https://rpc.testnet.qms.finance";
+export const DEFAULT_BUNDLER_URL = "http://127.0.0.1:4337";
+export const EXPLORER_URL = "https://testnet.qmsscan.io";
+export const AUTO_LOCK_OPTIONS = [1, 5, 15, 30, 60] as const;
+export const DEFAULT_AUTO_LOCK_MINUTES = 5;
+export const CLIPBOARD_CLEAR_MS = 30_000;
+export const REVIEW_TTL_MS = 120_000;
+export const MIN_PASSPHRASE_LENGTH = 12;
+export const MIN_PASSPHRASE_SCORE = 3;
+export const MAX_ACCOUNTS = 20;
+export const GAS_LIMIT_FALLBACK = 330_000n;
+export const txUrl = (hash: string) => `${EXPLORER_URL}/tx/${hash}`;
+export const addressUrl = (address: string) => `${EXPLORER_URL}/address/${address}`;

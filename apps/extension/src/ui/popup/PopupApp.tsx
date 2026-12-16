@@ -1,0 +1,104 @@
+import { useCallback, useEffect, useState } from "react";
+import type { AccountView, ReviewView, SentView, StateView } from "../../shared/messages";
+import { api } from "../api";
+import { useActivityPing } from "../hooks";
+import { Icon, type IconName } from "../components/Icon";
+import { Logo } from "../components/Logo";
+import { ToastHost } from "../components/ui";
+import { Accounts } from "./screens/Accounts";
+import { Activity } from "./screens/Activity";
+import { Backup } from "./screens/Backup";
+import { Home } from "./screens/Home";
+import { NoVault } from "./screens/NoVault";
+import { Receive } from "./screens/Receive";
+import { Rotation } from "./screens/Rotation";
+import { Review, SendForm, Sent } from "./screens/Send";
+import { Settings } from "./screens/Settings";
+import { Unlock } from "./screens/Unlock";
+
+export type Route =
+  | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
+  | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" };
+export type Nav = (r: Route) => void;
+
+const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
+  { name: "home", icon: "home", label: "Home" },
+  { name: "activity", icon: "activity", label: "Activity" },
+  { name: "accounts", icon: "users", label: "Accounts" },
+  { name: "settings", icon: "settings", label: "Settings" },
+];
+
+export function PopupApp() {
+  const [state, setState] = useState<StateView | null>(null);
+  const [route, setRoute] = useState<Route>({ name: "home" });
+  const [view, setView] = useState<AccountView | null>(null);
+
+  const refresh = useCallback(async () => {
+    try { setState(await api({ type: "getState" })); } catch { /* service worker restarting */ }
+  }, []);
+  useEffect(() => {
+    void refresh();
+    const t = setInterval(refresh, 1500);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  const unlocked = !!state && state.hasVault && !state.locked;
+  useActivityPing(unlocked);
+
+  const loadView = useCallback(async () => {
+    try { setView(await api({ type: "getAccountView" })); } catch { /* locked */ }
+  }, []);
+  useEffect(() => {
+    if (!unlocked) { setView(null); return; }
+    void loadView();
+    const t = setInterval(loadView, 8000);
+    return () => clearInterval(t);
+  }, [unlocked, route.name, state?.activeAccountId, loadView]);
+
+  if (!state) return <div className="app center"><Logo size={56} spin /></div>;
+  if (!state.hasVault) return <NoVault />;
+  if (state.locked) return <Unlock state={state} onUnlocked={(s) => { setState(s); setRoute({ name: "home" }); }} />;
+
+  const nav: Nav = (r) => setRoute(r);
+  const lock = async () => setState(await api({ type: "lock" }));
+  const tab = TABS.some((t) => t.name === route.name) ? route.name : null;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <button className="acct-pill" onClick={() => nav({ name: "accounts" })} data-testid="account-pill">
+          <Logo size={26} />
+          <span className="acct-meta">
+            <span className="acct-name">{view?.label ?? "…"}</span>
+            <span className="net"><i className="dot" />QMS Testnet 2</span>
+          </span>
+        </button>
+        <button className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
+          <Icon name="lock" size={18} />
+        </button>
+      </header>
+      <main className="content" key={route.name}>
+        {route.name === "home" && <Home view={view} state={state} nav={nav} />}
+        {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} />}
+        {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} />}
+        {route.name === "sent" && <Sent sent={route.sent} review={route.review} nav={nav} />}
+        {route.name === "receive" && <Receive view={view} nav={nav} />}
+        {route.name === "activity" && <Activity />}
+        {route.name === "accounts" && <Accounts onChange={() => { void refresh(); void loadView(); }} />}
+        {route.name === "backup" && <Backup state={state} nav={nav} />}
+        {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
+        {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
+      </main>
+      <nav className="tabbar">
+        {TABS.map((t) => (
+          <button key={t.name} className={tab === t.name ? "on" : ""} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`}>
+            <Icon name={t.icon} size={19} />
+            <span>{t.label}</span>
+          </button>
+        ))}
+      </nav>
+      <ToastHost />
+    </div>
+  );
+}

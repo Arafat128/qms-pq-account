@@ -1,0 +1,46 @@
+import { useState, type FormEvent } from "react";
+import type { StateView } from "../../../shared/messages";
+import { api, errorText, openFullPage } from "../../api";
+import { Logo } from "../../components/Logo";
+import { Button, PassInput } from "../../components/ui";
+import { useNow } from "../../hooks";
+
+export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s: StateView) => void }) {
+  const [pass, setPass] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const now = useNow();
+  const wait = Math.max(0, Math.ceil((state.unlockRetryAt - now) / 1000));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pass || busy || wait) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const s = await api({ type: "unlock", passphrase: pass });
+      setPass("");
+      onUnlocked(s);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="app center unlock screen" onSubmit={submit}>
+      <div className="glow" />
+      <Logo size={76} spin />
+      <h1 className="title">Welcome back</h1>
+      <p className="lead">Unlock to sign with your post-quantum key.</p>
+      <div className="stack w100">
+        <PassInput label="Passphrase" value={pass} onChange={setPass} autoFocus testId="unlock-pass" />
+        {error && <p className="err" role="alert" data-testid="unlock-error">{error}</p>}
+        {wait > 0 && <p className="err">Too many attempts. Try again in {wait}s.</p>}
+        <Button type="submit" icon="unlock" busy={busy} disabled={!pass || wait > 0} data-testid="unlock">Unlock</Button>
+      </div>
+      <button type="button" className="link" onClick={() => openFullPage("#restore")}>Forgot it? Restore from your encrypted backup</button>
+    </form>
+  );
+}
