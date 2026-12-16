@@ -31,7 +31,7 @@ export function validateKdf(k: KdfParams): void {
   }
 }
 
-async function aesGcm(mode: "encrypt" | "decrypt", key: Uint8Array, iv: Uint8Array, data: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
+export async function aesGcm(mode: "encrypt" | "decrypt", key: Uint8Array, iv: Uint8Array, data: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
   const subtle = globalThis.crypto.subtle;
   const k = await subtle.importKey("raw", key as BufferSource, { name: "AES-GCM" }, false, [mode]);
   const params = { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource, tagLength: 128 };
