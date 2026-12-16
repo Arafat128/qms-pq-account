@@ -45,7 +45,7 @@ The first three were sent directly through `EntryPoint.handleOps`, with the depl
   `AA25 invalid account nonce`; reusing leaf 1 with a bumped nonce sequence fails with `AA24 signature error`; and the
   signer refuses to sign leaf 1 again for a different message.
 
-Reproduce (needs a funded testnet key in `.env`):
+Reproduce (needs a funded testnet deployer key in the local environment file):
 
 ```bash
 forge build && cd signer && node scripts/qms-live.ts
@@ -82,6 +82,8 @@ limit: 300,000. Call gas and pre-verification gas come from `eth_estimateUserOpe
 | 4 | No-op call (CLI) | 3 | `0xbc6fc9a5…d7fa` | [`0x90e0e108…`](https://testnet.qmsscan.io/tx/0x90e0e1089709ef800fe2b916001f54f805c98a7425b8eee6d2c0389f82548ecd) | 251,750 | 269,556 |
 | 5 | Transfer 0.001 QMS (CLI) | 4 | `0x643019ca…a791` | [`0x3fd0a602…`](https://testnet.qmsscan.io/tx/0x3fd0a6027e2e5ad20ca11fa689f3df207600bc3a0d321074c6d4c9f504050953) | 264,970 | 281,860 |
 | 6 | No-op call (demo UI, headless browser) | 5 | `0x750c9c48…915c` | [`0x3ed2f6f2…`](https://testnet.qmsscan.io/tx/0x3ed2f6f2ce858114c4fc97bf4bead1ec527032cbb0d0a9dc7d82911c9d392275) | 255,635 | 273,561 |
+| 7 | No-op call (CLI) | 6 | `0x5b91c663…a14f` | [`0xaef220a4…`](https://testnet.qmsscan.io/tx/0xaef220a46508ab884543910759ad8153fcad142c3148869b37f4e56ad6eb3005) | 259,712 | 277,566 |
+| 8 | No-op call (demo UI, headless browser) | 7 | `0xfc8e6ddd…2419` | [`0xdc81521f…`](https://testnet.qmsscan.io/tx/0xdc81521f0af96747ecf087ebca8251781bdf337459da0b07de43346df508de74) | 251,704 | 269,546 |
 
 Full hashes are in `deployments/qms-testnet.json` under `bundlerOps`. `actualGasUsed` is the EntryPoint's own
 accounting (full pre-verification gas plus its charge on unused call gas), so it sits slightly above the receipt gas.
@@ -89,7 +91,7 @@ accounting (full pre-verification gas plus its charge on unused call gas), so it
 Run it:
 
 ```powershell
-# Windows (PowerShell). Needs BUNDLER_EXECUTOR_PRIVATE_KEY in the environment file (see .env.example).
+# Windows (PowerShell). Needs the bundler executor key in the local environment file.
 powershell -ExecutionPolicy Bypass -File scripts/bundler.ps1
 ```
 
@@ -109,7 +111,8 @@ node scripts/send-userop.ts transfer 0x<recipient> 0.001     # capped at 0.01 QM
 ## Demo app
 
 A small Vite + React app (`web/`) served by a local signer service (`signer/service/server.ts`). It shows the account,
-its balance and EntryPoint deposit, one-time signatures used out of 1,024, and every past operation with its gas and an
+its balance and EntryPoint deposit, one-time signatures used out of 1,024, the gas benchmark (reference vs optimized
+verifier, live QMS figures and the worst case against the 500k cap), and every past operation with its gas and an
 explorer link. It can send a QMS transfer or a no-op: the browser only posts the request; the service reserves a leaf,
 signs the `userOpHash` with LMS and submits it to the local bundler. The LMS key stays on disk on the host and is never
 part of the browser bundle.
@@ -131,16 +134,24 @@ Chrome, sends a no-op from the UI, waits for inclusion and saves screenshots to 
 ## Key-state safety and rotation
 
 * **Append-only state log.** Every leaf reservation and every signed message is appended (and fsynced) to
-  `state.log` next to the key before `state.json` is updated. Set `LMS_STATE_BACKUP_DIR` to mirror the same log to a
-  second location, such as another drive.
+  `state.log` next to the key before `state.json` is updated. The signer can also mirror the same log to a second
+  location, such as another drive (see `signer/src/keystore.ts`).
 * **Rollback detection.** If `state.json` is ever older than the log (for example after restoring an old backup), the
   keystore refuses to load instead of reusing leaves. `node src/cli.ts restore-state --dir <key>` rebuilds the state
   from the log's high-water mark.
+* **Encrypted backup.** `node scripts/keystore-backup.ts backup` writes the key, its state and its log into one file
+  encrypted with AES-256-GCM under a scrypt-derived key (N = 2^17). The passphrase is asked for at the terminal and is
+  never stored; files go to `signer/backups/`, which is gitignored. Keep a copy somewhere other than this machine.
+* **Chain-checked restore.** `node scripts/keystore-backup.ts restore --in <file> --dir <empty dir>` only restores into
+  an empty directory. A backup is always older than the live key, so before installing it the script reads the
+  EntryPoint nonce of every leaf, finds the last one used on chain and moves the counter past it plus a margin of 16
+  (`--skip`) for operations that were signed but never included. A restored key therefore never signs a leaf twice.
+  Tested on QMS Testnet 2 with a throwaway copy: the backup's counter was 7 and the restored key resumed at leaf 23.
 * **Rotation.** `node scripts/rotate-key.ts` generates the next key (`<key>-e<epoch>`), simulates
   `rotateKey(I, root)` from the account and prints the plan without sending anything. `--execute` sends the rotation
   as an LMS-signed operation through the bundler (one leaf of the current key), checks the new root on chain and makes
   the new key active. The live key has **not** been rotated; the plan was simulated successfully on QMS Testnet 2
-  (6/1,024 leaves used), and the full rotation, including a first operation signed by the new key, was exercised on a
+  (6/1,024 leaves used at the time), and the full rotation, including a first operation signed by the new key, was exercised on a
   local node.
 
 ## Contents
@@ -161,6 +172,7 @@ Chrome, sends a no-op from the UI, waits for inclusion and saves screenshots to 
 | `signer/src/aa.ts` | Bundler client: builds, signs and submits UserOperations, tracks history |
 | `signer/scripts/send-userop.ts` | Send a no-op or a transfer through the bundler |
 | `signer/scripts/rotate-key.ts` | Key rotation plan and execution |
+| `signer/scripts/keystore-backup.ts` | Encrypted keystore backup and chain-checked restore |
 | `signer/service/` | Local signer service behind the demo app |
 | `web/` | Demo app (Vite + React) |
 | `deployments/` | Deployed addresses and transactions, plus the canonical EntryPoint init code and compiler input |
@@ -219,7 +231,8 @@ where `q` is the leaf index inside the signature. Consequences:
 * **RFC 8554 test vectors** (Appendix F, both test cases): HSS signatures verify, Appendix A key generation
   reproduces both published public keys (including the H10/W4 top-level tree), and signing with the RFC's `C` at
   `q = 3` reproduces the published LMOTS signature byte for byte.
-* **Signer tests:** 19 passing (vectors, keystore state rules, state-log rollback detection and mirroring).
+* **Signer tests:** 20 passing (vectors, keystore state rules, state-log rollback detection and mirroring, encrypted
+  backup round trip, wrong passphrase, tampering and counter-only-moves-forward on restore).
 * **Verifier tests:** valid signatures pass at the first, middle and last leaves; tampered signature bytes, tampered
   hash, wrong type codes, wrong length, out-of-range leaf and wrong key all fail; a fuzz test checks that random
   signatures never verify. The optimized and reference verifiers must agree on every case.
@@ -310,7 +323,8 @@ The ZKNOX verifiers were not run locally, so these are quoted as published, not 
 | Explorer | https://testnet.qmsscan.io |
 | Faucet | https://faucet.testnet.qms.finance |
 
-Deployer keys go in `.env` (see `.env.example`; the real file is gitignored). Use a fresh testnet-only key.
+Keys are read from a local environment file that is gitignored; the repository ships a template with the variable
+names. Use fresh testnet-only keys.
 
 ## Next steps
 
