@@ -136,10 +136,9 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   until it is garbage collected.
 - **The RPC is trusted** for chain reads. It cannot choose what gets signed (the hash is computed locally), and its answers
   only move the leaf counter forward. A lying RPC could still hide used leaves during a restore.
-- **Deployment** costs about 3.7M gas inside the first UserOp (`initCode`). The project's bundler allows up to 7M gas
-  per UserOp for this (see the repository README); a bundler with a lower ceiling rejects the first send. As a
-  fallback, `deploymentCall` returns the permissionless factory call for any EOA (the address commits to the key and
-  daily limit, so this cannot be front-run into a different account).
+- **Deployment** costs about 5.1M verification gas on PQAccountV2.2. The per-UserOp gas check mirrors the local Alto bundler's 7M `max-gas-per-user-op`, which applies to the bundle transaction gas limit (AA95 floor x 105%), not to the sum of the UserOp gas limits; a first send with initCode fits with its full margins. If only the margins would push an op over that limit, they are reduced (never below the estimate); `GAS_CAP` is raised only when the unmargined estimate itself does not fit. Before signing, the account's balance plus its EntryPoint deposit must cover the prefund (all gas limits x `maxFeePerGas`) plus any value sent.
+  with initCode is likely rejected there. Deploy with `deploymentCall` from any EOA (the address commits to the key
+  and daily limit, so this cannot be front-run into a different account).
 - `executeRotation` in the `waiting` phase sends nothing and has no `txHash`.
 - The bundler runs in unsafe mode (see the repo README). The code has not been externally audited. Testnet only.
 

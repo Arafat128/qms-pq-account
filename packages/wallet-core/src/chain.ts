@@ -29,6 +29,11 @@ export interface ChainReader {
   spendRoom(account: Address, to: Address): Promise<{ remainingToday: bigint; allowlisted: boolean }>;
   /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
   spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
+  /**
+   * Optional. QMS the account can pay gas and value from: its native balance plus its EntryPoint deposit.
+   * When absent, the core skips its prefund check.
+   */
+  accountFunds?(account: Address): Promise<bigint>;
 }
 
 export interface GasPrice { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
@@ -255,6 +260,14 @@ export class RpcChainReader implements ChainReader {
       remainingToday: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "remainingToday", data: r }) as bigint,
       allowlisted: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "isAllowlisted", data: a }) as boolean,
     };
+  }
+
+  async accountFunds(account: Address): Promise<bigint> {
+    const [bal, dep] = await Promise.all([
+      this.rpc.call<Hex>("eth_getBalance", [account, "latest"]),
+      this.rpc.call<Hex>("eth_call", [{ to: this.entryPoint, data: encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", args: [account] }) }, "latest"]),
+    ]);
+    return BigInt(bal) + (decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint);
   }
 
   async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {
