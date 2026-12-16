@@ -21,6 +21,11 @@ describe("B-01 leaf-burn alerts survive this device's own signatures", () => {
     const h = await boot(); await h.setup();
     h.burn(...range(200, 10));
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);
+    // Real R5 core: key slots used by someone else pause ordinary sends until the owner confirms them.
+    expect((await h.send()).code).toBe("FOREIGN_SIGNER");
+    const flagged = (await h.ok<any>({ type: "getForeignLeafAlert" })).flagged;
+    expect(flagged).toEqual(range(200, 10));
+    await h.ok({ type: "acknowledgeForeignLeaves", leaves: flagged, confirm: true });
     expect((await h.send()).ok).toBe(true);
     await h.settle();
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);
@@ -139,6 +144,7 @@ describe("B-04 key change", () => {
     // Forget the stored watch state, as after a restore or a lost sidecar.
     for (const k of [...h.local.m.keys()]) if (String(k).includes("qms-pq/app/watch")) h.local.m.delete(k);
     await h.session.remove("watchSnapshot");
+    await h.local.remove("ext:watchPersist");
     h.acct().epoch = 1n;
     h.acct().root = FOREIGN.root;
     h.acct().I = FOREIGN.I;
@@ -200,12 +206,15 @@ describe("B-06 propose labels", () => {
 });
 
 describe("B-08 leaf 1015 used", () => {
-  it("shows proposals blocked once leaf 1015 is used on chain", async () => {
+  // R5: propose leaves are picked from a fresh scan of 1008..1015, so only all 8 used blocks proposals.
+  it("doesn't block proposals when only leaf 1015 is used on chain, and blocks once all 8 slots are used", async () => {
     const h = await boot(); await h.setup();
     expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(false);
     h.burn(1015);
     const v = await h.ok<any>({ type: "getRotation" });
     expect(v.status.rotation.phase).toBe("not-proposed");
-    expect(v.proposeBlocked).toBe(true);
+    expect(v.proposeBlocked).toBe(false);
+    h.burn(1008, 1009, 1010, 1011, 1012, 1013, 1014);
+    expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(true);
   }, T);
 });

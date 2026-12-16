@@ -71,3 +71,46 @@ export function validateServiceUrl(input: string): UrlCheck {
 export const shortAddress = (a: string) => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 export const shortHash = (h: string) => (h.length > 18 ? `${h.slice(0, 10)}…${h.slice(-6)}` : h);
 export const chunkAddress = (a: string) => [a.slice(0, 2), ...(a.slice(2).match(/.{1,4}/g) ?? [])];
+
+/** Edit distance (Levenshtein) between two strings, stopping early once it exceeds max. */
+function editDistance(a: string, b: string, max: number): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev: number[] = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur: number[] = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min((prev[j] ?? 0) + 1, (cur[j - 1] ?? 0) + 1, (prev[j - 1] ?? 0) + (a.charAt(i - 1) === b.charAt(j - 1) ? 0 : 1));
+      if ((cur[j] ?? 0) < rowMin) rowMin = cur[j] ?? 0;
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length] ?? max + 1;
+}
+
+const commonPrefix = (a: string, b: string) => { let n = 0; while (n < a.length && a.charAt(n) === b.charAt(n)) n++; return n; };
+
+/**
+ * Address poisoning: a different address that looks like a known one. Flagged when, against any known address:
+ * - the first and last 4 hex characters match (shortened display),
+ * - the first 6 and last 6 match, or together at least 10 characters match (e.g. 5 + 5, 4 + 6),
+ * - the first 8 or the last 8 match,
+ * - at most 4 characters differ (edit distance), which catches a small change anywhere, including swapped characters.
+ */
+export function isLookalike(candidate: string, known: string[]): boolean {
+  const c0 = candidate.toLowerCase();
+  if (!HEX_ADDRESS.test(c0)) return false;
+  const c = c0.slice(2);
+  return known.some((k0) => {
+    const x0 = k0.toLowerCase();
+    if (!HEX_ADDRESS.test(x0) || x0 === c0) return false;
+    const x = x0.slice(2);
+    const p = commonPrefix(c, x);
+    const s = commonPrefix([...c].reverse().join(""), [...x].reverse().join(""));
+    if (p >= 4 && s >= 4) return true;
+    if (p >= 8 || s >= 8) return true;
+    if (p >= 2 && s >= 2 && p + s >= 10) return true;
+    return editDistance(c, x, 4) <= 4;
+  });
+}

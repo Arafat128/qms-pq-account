@@ -1,7 +1,11 @@
-import type { AccountView, StateView } from "../../../shared/messages";
+import { useEffect, useState } from "react";
+import { urgencyOf, type AccountView, type StateView } from "../../../shared/messages";
+import { api } from "../../api";
+import { foreignSlotsText, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { Icon } from "../../components/Icon";
 import { Countdown, CopyButton, LeafRing, Notice } from "../../components/ui";
+import { recoveryLines } from "../../copy";
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
 
@@ -9,9 +13,31 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   const leaf = view?.leaf;
   const status = view?.status ?? null;
   const phase = status?.rotation.phase;
+  const [foreign, setForeign] = useState<number[]>([]);
+  const [pausedOther, setPausedOther] = useState(false);
+  useEffect(() => {
+    const load = () => api({ type: "getForeignLeafAlert" }).then((a) => setForeign(a.flagged), () => undefined);
+    const loadOther = () => api({ type: "getForeignLeafAlert" }).then((a) => setPausedOther(a.flagged.length === 0 && (a.unverified.length > 0 || a.rpcDisagreement)), () => undefined);
+    void loadOther();
+    const t2 = setInterval(loadOther, 15_000);
+    void load();
+    const t = setInterval(load, 15_000);
+    return () => { clearInterval(t); clearInterval(t2); };
+  }, [view?.id]);
+  const urgency = leaf ? rotationUrgency(urgencyOf(leaf)) : null;
   return (
     <div className="screen stack">
       <SecurityAlerts locked={false} />
+      {pausedOther && (
+        <Notice tone="warn" title="Sends paused: key use not verified" icon="alert" action={<button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="unverified-cta-home">Open security review →</button>}>
+          <span data-testid="unverified-home">The wallet couldn't confirm who used some of this key's one-time keys, or its network sources disagree. Ordinary sends are paused until that is resolved; key rotation still works.</span>
+        </Notice>
+      )}
+      {foreign.length > 0 && (
+        <Notice tone="danger" title="Sends paused: key used elsewhere" icon="alert" action={<button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-cta-home">Open security review →</button>}>
+          <span data-testid="foreign-home">The chain shows {foreignSlotsText(foreign)} of this key used by a transaction this wallet didn't sign. Ordinary sends are paused; key rotation still works.</span>
+        </Notice>
+      )}
       {(phase === "foreign-pending" || phase === "foreign-half-pending") && (
         <Notice tone="danger" title="Key change you didn't start" icon="alert" action={<button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="foreign-cta">Review and cancel it →</button>}>
           Someone proposed a new signing key for this account. If it wasn't you, your key may be exposed. Cancel it before{" "}
@@ -55,6 +81,11 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </Notice>
       )}
 
+      {state.recovery && (
+        <Notice tone="warn" title="Keys skipped for safety" icon="key">
+          <span data-testid="recovery-home">{recoveryLines(state.recovery).join(" ")}</span>
+        </Notice>
+      )}
       {state.restoredDevice && (
         <Notice tone="warn" title="Use one device at a time" icon="alert">
           This wallet was restored from a backup. Never sign from two devices with the same backup: their one-time keys could collide. Stop using the other copy.
@@ -72,8 +103,8 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </Notice>
       )}
 
-      {leaf?.warn && phase === "not-proposed" && (
-        <Notice tone="warn" title="Signing keys running low" icon="key" action={<button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>
+      {leaf?.warn && urgency && phase === "not-proposed" && (
+        <Notice tone={urgency.tone} title={urgency.title + ": signing keys running low"} icon="key" action={<button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>
           {leaf.remaining} ordinary one-time signatures left. Start a rotation now: it activates after a 48-hour security delay.
         </Notice>
       )}

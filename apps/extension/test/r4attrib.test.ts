@@ -30,10 +30,13 @@ describe("R4-03: same-leaf front-run is attributed by userOpHash", () => {
     expect((await h.send()).ok).toBe(true);
     expect(kinds(await h.alerts())).toEqual([]);
     const f = frontRun(h, 2);
-    for (let i = 0; i < 2; i++) await h.send();
+    await h.send();
+    // R5-1: the core flags the front-run leaf and pauses ordinary sends, so the second send is refused before signing.
+    const second = await h.send();
     f.restore();
     await h.settle();
-    expect(f.stolen.length).toBe(2);
+    expect(second.code).toBe("FOREIGN_SIGNER");
+    expect(f.stolen.length).toBe(1);
     const u = await h.core().getLeafUsage(h.account().id);
     expect(u.foreign).toEqual(f.stolen);
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);

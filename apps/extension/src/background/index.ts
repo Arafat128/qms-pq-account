@@ -1,14 +1,18 @@
-import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus } from "../core";
-import { fetchChainId } from "../core/chain";
-import { CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
+import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
+import type { PendingReconcileReport } from "@qms-pq/wallet-core";
+import { checkBundler, fetchChainId } from "../core/chain";
+import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
+import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
+  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
-import { parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { classifyPrefund } from "./funds";
+import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
-import { createWatchChain, foreignByHash, withLeaves } from "../core/watchChain";
+import { createWatchChain, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
 import {
   acknowledgeBurn, alertKey, chainKeyIdMissing, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
@@ -30,14 +34,14 @@ interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
 interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null }
 
-const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL };
+const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true, rpcFallbackUrls: [], bundlerUrls: [] };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
 const ACTIVITY_LIMIT = 200;
 const FIRST_ACCOUNT_LABEL = "Main";
 
 const ext = new ChromeStorageAdapter(chrome.storage.local, "ext:");
 let settings: SettingsView = { ...DEFAULT_SETTINGS };
-const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl: settings.bundlerUrl });
+const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl: settings.bundlerUrl, rpcFallbackUrls: settings.rpcFallbackUrls, bundlerUrls: settings.bundlerUrls });
 
 // Argon2id runs in 25 ms slices inside this worker; the UI polls getState and shows this progress.
 const kdf = { fraction: 1, at: 0 };
@@ -50,7 +54,7 @@ const onKdfProgress = (f: number) => {
   for (const p of kdfPorts) { try { p.postMessage({ kdf: f }); } catch { kdfPorts.delete(p); } }
 };
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== KDF_PORT || port.sender?.id !== chrome.runtime.id) { port.disconnect(); return; }
+  if (port.name !== KDF_PORT || !port.sender || !isTrustedSender(port.sender)) { port.disconnect(); return; }
   kdfPorts.add(port);
   port.onDisconnect.addListener(() => kdfPorts.delete(port));
 });
@@ -62,9 +66,32 @@ const chain = createChainReader(deps);
 const watchChain = createWatchChain(network);
 const reviews = new Map<string, PendingReview>();
 
+const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
+const UI_PAGES = ["popup.html", "onboarding.html"].map((p) => chrome.runtime.getURL(p));
+
+function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
+  if (sender.id !== chrome.runtime.id || typeof sender.url !== "string") return false;
+  if (sender.origin !== undefined && sender.origin !== EXTENSION_ORIGIN) return false;
+  const page = sender.url.split(/[?#]/)[0];
+  return UI_PAGES.includes(page ?? "");
+}
+
+
+/** Stored settings are re-checked on load: anything malformed falls back to the default (fails closed). */
+function sanitizeSettings(saved: Partial<SettingsView>): SettingsView {
+  const one = (v: unknown, d: string) => (typeof v === "string" && validateServiceUrl(v).ok ? (validateServiceUrl(v) as { url: string }).url : d);
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string" && validateServiceUrl(u).ok).slice(0, MAX_EXTRA_URLS) : []);
+  return {
+    autoLockMinutes: (AUTO_LOCK_OPTIONS as readonly unknown[]).includes(saved.autoLockMinutes) ? saved.autoLockMinutes! : DEFAULT_SETTINGS.autoLockMinutes,
+    rpcUrl: one(saved.rpcUrl, DEFAULT_RPC_URL), bundlerUrl: one(saved.bundlerUrl, DEFAULT_BUNDLER_URL),
+    watchAfterRestart: typeof saved.watchAfterRestart === "boolean" ? saved.watchAfterRestart : true,
+    rpcFallbackUrls: list(saved.rpcFallbackUrls), bundlerUrls: list(saved.bundlerUrls),
+  };
+}
+
 const ready = (async () => {
   const saved = await ext.get<Partial<SettingsView>>("settings");
-  if (saved) settings = { ...DEFAULT_SETTINGS, ...saved };
+  if (saved) settings = sanitizeSettings(saved);
 })();
 
 // Serialises every state-changing core call (the core also locks per account and per key).
@@ -112,6 +139,14 @@ function requireUnlocked() {
   if (core.isLocked()) throw new UserError("LOCKED", "Your wallet is locked");
 }
 
+async function recoveryView(): Promise<RecoveryView | null> {
+  const r = await ext.get<RecoveryView>("recovery");
+  if (!r || typeof r !== "object" || !Number.isInteger(r.skippedLeaves)) return null;
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((q) => Number.isInteger(q)) : []);
+  const v = { skippedLeaves: r.skippedLeaves, blockedProposeLeaves: list(r.blockedProposeLeaves), blockedCancelLeaves: list(r.blockedCancelLeaves) };
+  return v.skippedLeaves || v.blockedProposeLeaves.length || v.blockedCancelLeaves.length ? v : null;
+}
+
 async function stateView(): Promise<StateView> {
   const [meta, guard, hasVault] = await Promise.all([getMeta(), ext.get<Guard>("unlockGuard"), core.hasVault()]);
   const locked = core.isLocked();
@@ -126,6 +161,7 @@ async function stateView(): Promise<StateView> {
     unlockRetryAt: guard?.retryAt ?? 0,
     kdfProgress: kdfProgress(),
     restoredDevice: hasVault && meta.restoredAt !== null,
+    recovery: hasVault ? await recoveryView() : null,
   };
 }
 
@@ -154,7 +190,7 @@ async function recordActivity(accountId: string, item: ActivityItem) {
   await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
 }
 
-const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, remaining: l.remaining, mustRotate: l.mustRotate });
+const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, urgent: l.urgent, remaining: l.remaining, mustRotate: l.mustRotate });
 const statusView = (s: AccountStatus): StatusView => ({
   deployed: s.deployed, dailyLimitWei: s.dailyLimitWei.toString(), remainingTodayWei: s.remainingTodayWei.toString(), keyHeld: s.keyHeld,
   rotation: { phase: s.rotation.phase, executeAfter: s.rotation.executeAfter ?? null, chainTime: s.rotation.chainTime },
@@ -173,19 +209,72 @@ async function afterVaultReady(patch: Partial<Meta>) {
 }
 
 /**
- * B-08: a used propose leaf 1015 (the last of 1008-1015) makes the current core fast-forward past the propose leaves,
- * so this key can no longer propose. Shown as its own state instead of a generic failure.
- * Core API note: if wallet-core later proposes on the lowest free propose leaf or reports this state, use that instead.
+ * B-08: the core proposes on any free proposal slot (1008-1015), even below its counter, so this key can no longer
+ * propose only once all 8 are used on chain. Shown as its own state instead of a generic failure.
  */
-const LAST_PROPOSE_LEAF = 1015;
-async function proposeBlocked(id: string, leaf: LeafStatus, status: AccountStatus): Promise<boolean | null> {
+const PROPOSE_LEAVES = Array.from({ length: 8 }, (_, i) => 1008 + i);
+async function proposeBlocked(id: string, status: AccountStatus): Promise<boolean | null> {
   if (!status.deployed || status.rotation.phase !== "not-proposed") return false;
-  if (leaf.used > LAST_PROPOSE_LEAF) return true;
   try {
-    const [used] = await watchChain.readLeafUsage(core.getAddress(id), status.epoch, [LAST_PROPOSE_LEAF]);
-    return !!used;
+    const used = await watchChain.readLeafUsage(core.getAddress(id), status.epoch, PROPOSE_LEAVES);
+    return used.length === PROPOSE_LEAVES.length && used.every(Boolean);
   } catch { return null; }
 }
+const PROPOSE_BLOCKED_TEXT = "All 8 proposal slots of this key are used, so it can't propose a new key rotation. Nothing was signed. It can still cancel a pending key change. If you didn't use them, your key may be in use elsewhere: move your funds to a new account from a clean device.";
+
+/** R5 gas: what the rotation screen shows about fee caps. Read-only; null when the chain can't be read. */
+async function gasCapsView(id: string): Promise<GasCapsView | null> {
+  try {
+    const [c, price] = await Promise.all([core.getGasCaps(id), Promise.resolve().then(() => chain.getGasPrice()).catch(() => null)]);
+    return {
+      rotationCapWei: c.rotationCapWei.toString(), cancelMaxFeePerGasWei: c.cancelMaxFeePerGas.toString(), proposeMaxFeePerGasWei: c.proposeMaxFeePerGas.toString(),
+      onChainRotationCap: c.onChainRotationCap, currentGasPriceWei: price === null ? null : price.toString(),
+    };
+  } catch { return null; }
+}
+
+// ---- R5-3 pending-send reconcile ------------------------------------------------
+// While unlocked, the held pending-send charges are checked against the chain every few minutes (and by the core right
+// after unlock); the ones that provably can no longer land are cleared. Never on age alone.
+const RECONCILE_ALARM = "qms-pending-reconcile";
+const RECONCILE_PERIOD_MIN = 10;
+let lastReconcile: { at: number; reports: PendingReconcileReport[] } | null = null;
+async function reconcilePending(): Promise<void> {
+  if (core.isLocked()) return;
+  try { lastReconcile = { at: Date.now(), reports: await core.reconcileAllPendingSends() }; } catch { /* locked meanwhile or chain unreachable */ }
+}
+function pendingCheckView(accountId: string): PendingCheckView | null {
+  const src = lastReconcile ?? (core.lastPendingReconcile() ? { at: null, reports: core.lastPendingReconcile()! } : null);
+  if (!src) return null;
+  const r = src.reports.find((x) => x.accountId === accountId);
+  const foreign = !!r?.cleared.some((c) => c.reason === "foreign");
+  const unattributed = !!r?.cleared.some((c) => c.reason === "unverified");
+  return { at: src.at, cleared: r?.cleared.length ?? 0, held: r?.held ?? 0, foreign, unattributed, incomplete: !!r?.warning && !foreign && !unattributed };
+}
+/**
+ * R5: backup RPCs and extra bundlers. Each must be https (http only for this computer), allowed by the browser, and
+ * on chain 19480; a bundler must also serve this wallet's EntryPoint. The main URL and duplicates are dropped.
+ */
+async function checkedExtraUrls(raw: string[], main: string, kind: "rpc" | "bundler"): Promise<string[]> {
+  if (raw.length > MAX_EXTRA_URLS) throw new UserError("BAD_URL", `Add at most ${MAX_EXTRA_URLS}`);
+  const out: string[] = [];
+  for (const r of raw) {
+    const check = validateServiceUrl(r);
+    if (!check.ok) throw new UserError("BAD_URL", check.error);
+    if (check.url === main || out.includes(check.url)) continue;
+    if (!(await chrome.permissions.contains({ origins: [check.pattern] }))) throw new UserError("PERMISSION", "Allow access to that host first");
+    if (kind === "rpc") {
+      const id = await fetchChainId(check.url).catch(() => null);
+      if (id !== CHAIN_ID) throw new UserError("WRONG_CHAIN", `${check.url} is not QMS Testnet 2 (chain ${CHAIN_ID}), or it didn't answer`);
+    } else {
+      const v = await checkBundler(check.url, CHAIN_ID, ENTRYPOINT_V07).catch(() => null);
+      if (v !== "ok") throw new UserError("WRONG_CHAIN", v === "no-entrypoint" ? `${check.url} doesn't serve this wallet's EntryPoint` : `${check.url} is not a QMS Testnet 2 (chain ${CHAIN_ID}) bundler, or it didn't answer`);
+    }
+    out.push(check.url);
+  }
+  return out;
+}
+
 // ---- handlers ----------------------------------------------------------------
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
@@ -221,6 +310,7 @@ const handlers: Handlers = {
     }
     await ext.remove("unlockGuard");
     touch();
+    lastReconcile = null;
     void runWatch();
     return stateView();
   },
@@ -299,9 +389,14 @@ const handlers: Handlers = {
     const total = valueWei + quote.maxCostWei;
     // The core's prefund check is authoritative: it counts the EntryPoint deposit and this account's sends that may
     // still land. The send itself runs the same check again before signing.
-    const fundsProblem = quote.prefund.ok ? null : quote.prefund.code === "PREFUND_UNAVAILABLE" ? "unavailable" as const : "insufficient" as const;
+    const fundsProblem = classifyPrefund(quote.prefund);
     const insufficient = fundsProblem !== null;
-    const pendingHeldWei = quote.prefund.ok ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei : 0n;
+    // When short, the core's refusal does not report the held amount, so read the pending sends it counted.
+    const pendingHeldWei = quote.prefund.ok
+      ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei
+      : fundsProblem === "insufficient"
+        ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
+        : 0n;
     const reviewId = randomHex(16);
     const expiresAt = Date.now() + REVIEW_TTL_MS;
     reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
@@ -310,7 +405,7 @@ const handlers: Handlers = {
       valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
       totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
       deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
-      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self },
+      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: !self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own]) },
     };
   },
 
@@ -323,7 +418,7 @@ const handlers: Handlers = {
     if (!review || Date.now() > review.expiresAt) throw new UserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
     if (review.params.accountId !== id) throw new UserError("ACCOUNT_CHANGED", "The active account changed. Review the transaction again.");
     if (review.insufficient) {
-      if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Couldn't read this account's balance from the network, so nothing was signed. Try again.");
+      if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
     const res = await exclusive(() => core.buildAndSend(review.params));
@@ -368,16 +463,51 @@ const handlers: Handlers = {
       const meta = await getMeta();
       if (!meta.backupDone || core.listAccounts().some((a) => a.backupStale)) throw new UserError("MERGE_BLOCKED", "Download a current backup of this wallet first, then add the other backup");
     }
+    let res: Awaited<ReturnType<WalletCore["importBackup"]>>;
     try {
-      await exclusive(() => core.importBackup(blob, passphrase));
+      res = await exclusive(() => core.importBackup(blob, passphrase));
     } catch (e) {
       if (e instanceof CoreError && (e.code === "BAD_BACKUP" || e.code === "BAD_PASSPHRASE")) throw new UserError("BAD_BACKUP", "Wrong passphrase, or this isn't a valid wallet backup");
       throw e;
     }
     reviews.clear();
+    // Recovery summary for the owner: one-time keys skipped for safety, proposal / cancel slots blocked.
+    const recovery = {
+      skippedLeaves: res.imported.reduce((n, x) => n + x.skippedLeaves, 0),
+      blockedProposeLeaves: [...new Set(res.imported.flatMap((x) => x.blockedProposeLeaves))].sort((a, b) => a - b),
+      blockedCancelLeaves: [...new Set(res.imported.flatMap((x) => x.blockedCancelLeaves))].sort((a, b) => a - b),
+    };
+    await ext.set("recovery", recovery);
     if (hasVault) { await patchMeta({ restoredAt: Date.now() }); touch(); }
     else await afterVaultReady({ backupDone: true, backupAt: Date.now(), restoredAt: Date.now() });
     return stateView();
+  },
+
+  /**
+   * LEAF_STATE: this key's one-time-key records are damaged or missing. Rebuild them from this device's stored signed
+   * operations and the chain. Never signs.
+   */
+  async recoverPendingLedger() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const r = await exclusive(() => core.recoverPendingLedger(id));
+    touch();
+    return { rebuilt: r.rebuilt, held: r.held, cleared: r.cleared };
+  },
+
+  async recoverLeafState() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const r = await exclusive(() => core.recoverLeafState(id));
+    const out = {
+      skippedLeaves: r.keys.reduce((n, k) => n + k.skippedLeaves, 0),
+      blockedProposeLeaves: [...new Set(r.keys.flatMap((k) => k.blockedProposeLeaves))].sort((a, b) => a - b),
+      blockedCancelLeaves: [...new Set(r.keys.flatMap((k) => k.blockedCancelLeaves))].sort((a, b) => a - b),
+    };
+    await ext.set("recovery", out);
+    touch();
+    void runWatch([id]);
+    return out;
   },
 
   async getRotation() {
@@ -385,17 +515,25 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const [leaf, status] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id)]);
     const info = core.listAccounts().find((a) => a.id === id)!;
-    return { leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale, proposeBlocked: await proposeBlocked(id, leaf, status) };
+    const [blocked, gasCaps] = await Promise.all([proposeBlocked(id, status), gasCapsView(id)]);
+    return {
+      leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale, proposeBlocked: blocked,
+      urgency: urgencyOf(leaf), gasCaps, leafStateDamaged: leaf.state !== "ok",
+    };
   },
 
-  async executeRotation() {
+  async executeRotation({ allowNewLeaf }: { allowNewLeaf?: true } = {}) {
     const id = await activeAccountId();
     if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before rotating keys");
     const status = await core.getAccountStatus(id);
     if (!status.deployed) throw new UserError("NOT_DEPLOYED", "Make your first send to deploy this account, then rotate its key.");
     const r = await exclusive(async () => {
       await core.planRotation(id);
-      return core.executeRotation(id);
+      return core.executeRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {});
+    }).catch((e) => {
+      // B-08: with nothing pending, the only key slots a proposal can use are the 8 proposal slots.
+      if (e instanceof CoreError && e.code === "KEYS_EXHAUSTED" && status.rotation.phase === "not-proposed") throw new UserError("PROPOSE_BLOCKED", PROPOSE_BLOCKED_TEXT);
+      throw e;
     });
     touch();
     void runWatch([id]);
@@ -432,9 +570,9 @@ const handlers: Handlers = {
     return { phase: r.phase, txHash: r.txHash ?? null, executeAfter: r.executeAfter ?? null, pending, resent, message: withResent(message, resent) };
   },
 
-  async cancelRotation() {
+  async cancelRotation({ allowNewLeaf }: { allowNewLeaf?: true } = {}) {
     const id = await activeAccountId();
-    const res = await exclusive(() => core.cancelRotation(id));
+    const res = await exclusive(() => core.cancelRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {}));
     touch();
     await recordActivity(id, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     return cancelOutcome(id, res);
@@ -458,7 +596,7 @@ const handlers: Handlers = {
     await exclusive(async () => {
       await core.putAppData("watch", JSON.stringify(drop(await readSealed<WatchState>("watch", {}))));
       const snap = await readSnapshot();
-      if (snap) { drop(snap.state); await session().set({ [SNAPSHOT_KEY]: snap }); }
+      if (snap) { drop(snap.state); await writeSnapshot(snap); }
     });
     await clearWatchNotification(accountId, kind);
     return securityAlertsView();
@@ -482,7 +620,33 @@ const handlers: Handlers = {
     requireUnlocked();
     const id = await activeAccountId();
     const list = await exclusive(() => core.pendingSends(id));
-    return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })) };
+    return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })), lastCheck: pendingCheckView(id) };
+  },
+
+  /** R5-1: the active account's key uses on chain that this wallet can't explain (they pause ordinary sends). */
+  async getForeignLeafAlert() {
+    requireUnlocked();
+    const a = await core.getForeignLeafAlert(await activeAccountId());
+    return { flagged: [...a.flagged], acknowledged: [...a.acknowledged], unverified: [...(a.unverified ?? [])], rpcDisagreement: (a.rpcDisagreement ?? []).length > 0 };
+  },
+
+  /**
+   * R5-1: the owner confirms the flagged key uses were their own other device (now wiped). Only the exact list the owner
+   * reviewed is acknowledged: if another use appeared meanwhile, nothing is cleared and the list must be reviewed again.
+   */
+  async acknowledgeForeignLeaves({ leaves }) {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const cleared = await exclusive(async () => {
+      const al = await core.getForeignLeafAlert(id);
+      const now = [...new Set([...al.flagged, ...(al.unverified ?? [])])].sort((x, y) => x - y);
+      const want = [...leaves].sort((x, y) => x - y);
+      if (now.length !== want.length || now.some((q, i) => q !== want[i])) throw new UserError("ALERT_CHANGED", "The list of unexplained key uses changed. Review it again before confirming.");
+      return core.acknowledgeForeignLeaves(id, want);
+    });
+    touch();
+    void runWatch([id]);
+    return { cleared };
   },
 
   /** Stops holding every pending send of the active account against its funds. Only for sends that can no longer land. */
@@ -510,8 +674,16 @@ const handlers: Handlers = {
       const id = await fetchChainId(next.rpcUrl).catch(() => null);
       if (id !== CHAIN_ID) throw new UserError("WRONG_CHAIN", `That RPC is not QMS Testnet 2 (chain ${CHAIN_ID})`);
     }
+    if (req.rpcFallbackUrls !== undefined) next.rpcFallbackUrls = await checkedExtraUrls(req.rpcFallbackUrls, next.rpcUrl, "rpc");
+    if (req.bundlerUrls !== undefined) next.bundlerUrls = await checkedExtraUrls(req.bundlerUrls, next.bundlerUrl, "bundler");
+    if (req.watchAfterRestart !== undefined) next.watchAfterRestart = req.watchAfterRestart;
+    const persistChanged = next.watchAfterRestart !== settings.watchAfterRestart;
     settings = next;
     await ext.set("settings", next);
+    if (persistChanged) await exclusive(async () => {
+      if (!next.watchAfterRestart) await ext.remove(PERSIST_KEY);
+      else { const snap = await readSnapshot(); if (snap) await writeSnapshot(snap); }
+    });
     touch();
     return { ...settings };
   },
@@ -520,16 +692,13 @@ const handlers: Handlers = {
 
 // ---- R-01 security watch ------------------------------------------------------
 // While unlocked, the per-account baseline and alerts live in the encrypted sidecar ("watch"). For checks while locked,
-// a snapshot (addresses, counters, prepared-key public values, alerts) is kept only in chrome.storage.session: memory
-// only, cleared when the browser closes, never written to disk. Nothing about accounts goes into plaintext local storage.
+// a snapshot (addresses, counters, prepared-key public values, alerts) is kept in chrome.storage.session. R5: with
+// watchAfterRestart on (default), a label-free copy also goes to local storage so the locked watch survives a browser
+// restart (see watchPersist.ts). It never holds key material, labels, amounts, recipients or history.
 const WATCH_ALARM = "qms-security-watch";
 const WATCH_PERIOD_MIN = 5;
 const SNAPSHOT_KEY = "watchSnapshot";
-interface WatchSnapshot {
-  state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number;
-  /** B-05: the foreign proposal seen at the last successful check per account (null: none pending then). */
-  foreignSeen?: Record<string, ForeignSeen | null>;
-}
+const PERSIST_KEY = "watchPersist";
 /** foreignSeen of the run in progress, saved with the snapshot. */
 let foreignSeenRun: Record<string, ForeignSeen | null> = {};
 const session = () => chrome.storage.session;
@@ -570,13 +739,35 @@ async function localAccounts(): Promise<LocalAccount[]> {
 }
 
 async function readSnapshot(): Promise<WatchSnapshot | null> {
-  return ((await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined) ?? null;
+  const s = (await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined;
+  if (s) return s;
+  await ready;
+  if (!settings.watchAfterRestart) return null;
+  // After a browser restart: rebuild from the label-free local copy (malformed copies are ignored, fail closed).
+  const restored = fromPersisted(await ext.get(PERSIST_KEY));
+  if (restored) await session().set({ [SNAPSHOT_KEY]: restored });
+  return restored;
+}
+
+async function writeSnapshot(snap: WatchSnapshot) {
+  await session().set({ [SNAPSHOT_KEY]: snap });
+  if (settings.watchAfterRestart) await ext.set(PERSIST_KEY, toPersisted(snap));
+  await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
+}
+
+async function showBadge(alerts: SecurityAlert[], untrusted = false) {
+  const b = badgeFor(alerts, untrusted);
+  try {
+    await chrome.action.setBadgeText({ text: b.text });
+    if (b.text) await chrome.action.setBadgeBackgroundColor({ color: b.color });
+    await chrome.action.setTitle({ title: b.text ? "QMS Quantum Wallet: security alert" : "QMS Quantum Wallet" });
+  } catch { /* no toolbar */ }
 }
 
 async function saveWatch(state: WatchState, accounts: LocalAccount[], notified: string[], checkedAt: number) {
   await core.putAppData("watch", JSON.stringify(state));
   const snap: WatchSnapshot = { state, accounts: accounts.map(({ id, label, address, pendingKey }) => ({ id, label, address, pendingKey })), notified, checkedAt, foreignSeen: foreignSeenRun };
-  await session().set({ [SNAPSHOT_KEY]: snap });
+  await writeSnapshot(snap);
 }
 
 async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<string[]> {
@@ -587,8 +778,12 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
     if (keep.includes(k)) continue;
     keep.push(k);
     const left = timeLeft(a.executeAfter, a.chainTime, Date.now(), Date.now());
-    const title = a.kind === "foreign-rotation" ? "Key change you didn't start" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : a.kind === "watch-degraded" ? "Security check can't reach the network" : "Your account's signing key changed";
-    const message = a.kind === "foreign-rotation"
+    const title = a.kind === "foreign-rotation" ? (a.unconfirmed ? "Key change pending: unlock to confirm it's yours" : "Key change you didn't start") : a.kind === "leaf-unverified" ? "Couldn't verify recent key use" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : a.kind === "watch-degraded" ? "Security check can't reach the network" : "Your account's signing key changed";
+    const message = a.kind === "foreign-rotation" && a.unconfirmed
+      ? a.label + ": a new signing key is pending. The wallet is locked, so it can't confirm this is the rotation you started. Unlock to check; if you didn't start it, cancel it" + (left !== null ? " within " + formatDuration(left) : "") + "."
+      : a.kind === "leaf-unverified"
+      ? a.label + ": " + (a.extraUses > 0 ? a.extraUses + " key use(s) on chain couldn't be matched to this wallet" : "the key-use check was incomplete") + ", because the network's transaction history couldn't be read completely. This isn't proof of a problem. Add a backup RPC in Settings if it continues."
+      : a.kind === "foreign-rotation"
       ? a.label + ": someone proposed a new signing key. " + (isHalfPending(a) ? "It is recorded but its delay has not started; cancel it and propose your own key." : "Cancel it before it activates" + (left !== null ? " (in " + formatDuration(left) + ")" : "") + ".")
       : a.kind === "leaf-burn"
         ? a.label + ": the chain shows " + a.extraUses + " more key use(s) than this device signed. Cancel any pending rotation and rotate to a fresh key from a clean device."
@@ -605,7 +800,7 @@ async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<s
   return keep;
 }
 
-interface CheckTarget { id: string; label: string; address: string; epoch: number; pendingKey: LocalAccount["pendingKey"]; local?: LocalAccount }
+interface CheckTarget { id: string; label: string; address: string; epoch: number; pendingKey: LocalAccount["pendingKey"]; local?: LocalAccount; trusted?: boolean }
 
 /**
  * One account check. B-03: the account state (with the pending rotation) is read first and on its own, so the
@@ -637,7 +832,8 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
     // Unlocked: the core's read-only leaf usage report is the source of truth for signed-set accounting.
     try {
       const u = await core.getLeafUsage(t.id);
-      signed = { known: true, leaves: u.signedHere, epoch: u.epoch, foreign: u.foreign };
+      // R5: the core's attribution: foreign only on complete evidence, unverified when logs or records are incomplete.
+      signed = { known: true, leaves: u.signedHere, epoch: u.epoch, foreign: u.foreign, unverified: u.unverified, incomplete: !u.attributed };
       usageChain = { ...chain, usedLeaves: u.usedOnChain, highestUsed: u.usedOnChain.length ? Math.max(...u.usedOnChain) : -1 };
     } catch (e) {
       if ((e as { code?: string })?.code === "KEY_MISMATCH") {
@@ -652,19 +848,26 @@ async function checkAccount(t: CheckTarget, prev: AccountWatch | undefined, lock
   } else if (!scanFailed) {
     // Locked: the core has no session, so read the same leaf records from storage.
     signed = await readSignedLeaves(acct.root);
-    // R4-03: a used leaf this wallet bound counts as ours only if the UserOp that landed on it carries the userOpHash
-    // this wallet bound. If the landed ops cannot be read, keep the previous leaf-burn state (as for a failed scan).
-    if (signed.known && used && used.some((q) => signed!.leaves.includes(q))) {
-      try {
-        signed = { ...signed, foreign: foreignByHash(used, signed, await watchChainReader.readLandedUserOps(t.address), acct.epoch) };
-      } catch (e) {
-        scanFailed = true;
-        console.warn("watch landed UserOp read failed", String((e as Error)?.message ?? e));
+    // R5: the core's attributeLeaves, the same rule the unlocked check uses. A used leaf this wallet never bound is
+    // foreign; a bound one is ours only if the UserOp that landed on it carries the userOpHash this wallet bound. When the
+    // logs cannot be read (or have no event for a used leaf) the leaf is unverified (amber), never foreign or safe.
+    // Logs are only needed for leaves this wallet bound, so they are read only then.
+    if (used) {
+      const s = signed;
+      let landed: LandedUserOp[] | null = [];
+      if (s.known && used.some((q) => s.leaves.includes(q))) {
+        try { landed = await watchChainReader.readLandedUserOps(t.address); } catch (e) {
+          landed = null;
+          console.warn("watch landed UserOp read failed", String((e as Error)?.message ?? e));
+        }
       }
+      const bound: Record<number, string> | null = s.known && s.hashes ? s.hashes : null;
+      const a = attributeLeaves({ epoch: acct.epoch, usedOnChain: used, signed: bound, landed, leavesUsed: acct.leavesUsed });
+      signed = { ...s, foreign: a.foreign, unverified: a.unverified, incomplete: !a.complete };
     }
   }
   let watch = locked
-    ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed)
+    ? evaluateLocked(prev, usageChain, t, now, signed, scanFailed, t.trusted !== false)
     : evaluateAccount({ local, chain: usageChain, prev, now, signed, scanFailed, keyMismatch });
   if (scanFailed) watch = noteFailure(watch, t, now);
   const foreign = isForeignPending(acct.pending, t);
@@ -697,13 +900,17 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
       const state = await readSealed<WatchState>("watch", {});
       const snap = await readSnapshot();
       // Carry over alerts raised while locked (a dismissal is written to both stores, so nothing dismissed returns).
+      // R5: from an unverified on-disk copy only its alerts are carried (they can only add warnings); its baseline and
+      // burn dismissal are ignored in favour of the vault's own record.
       if (snap) for (const [id, w] of Object.entries(snap.state)) {
-        if (!state[id]) { state[id] = w; continue; }
+        if (!state[id]) { state[id] = snap.untrusted ? { baseline: null, alerts: w.alerts, burnAck: null } : w; continue; }
         if (w.alerts.length) {
           const have = new Set(state[id]!.alerts.map((a) => a.kind));
-          state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: w.burnAck ?? state[id]!.burnAck ?? null };
+          state[id] = { ...state[id]!, alerts: [...state[id]!.alerts, ...w.alerts.filter((a) => !have.has(a.kind))], burnAck: (snap.untrusted ? null : w.burnAck) ?? state[id]!.burnAck ?? null };
         }
       }
+      // Alerts raised from the restart copy name accounts by address; put this wallet's labels back.
+      Object.assign(state, relabel(state, Object.fromEntries(accounts.map((x) => [x.id, x.label]))));
       for (const local of accounts) {
         const r = await checkAccount({ ...local }, state[local.id], false, now);
         state[local.id] = r.watch;
@@ -720,7 +927,7 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
     const snap = await readSnapshot();
     if (!snap) return;
     for (const a of snap.accounts) {
-      const r = await checkAccount({ ...a, epoch: snap.state[a.id]?.baseline?.epoch ?? 0 }, snap.state[a.id], true, now);
+      const r = await checkAccount({ ...a, epoch: snap.state[a.id]?.baseline?.epoch ?? 0, trusted: !snap.untrusted }, snap.state[a.id], true, now);
       snap.state[a.id] = r.watch;
       if (!r.ok) allOk = false;
       track(a.id, r.seen);
@@ -729,7 +936,7 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
     snap.notified = await notifyNew(Object.values(snap.state).flatMap((w) => w.alerts), prevNotified);
     if (allOk) snap.checkedAt = Date.now();
     snap.foreignSeen = foreignSeenRun;
-    await session().set({ [SNAPSHOT_KEY]: snap });
+    await writeSnapshot(snap);
   };
   watchRun = (watchRun ?? Promise.resolve()).then(run, run).catch((e) => { console.warn("watch run failed", String(e?.message ?? e)); });
   return watchRun;
@@ -740,7 +947,7 @@ async function forgetForeignNotification(id: string) {
   if (!snap) return;
   snap.notified = snap.notified.filter((k) => !k.startsWith(id + ":foreign-rotation:"));
   if (snap.foreignSeen) snap.foreignSeen[id] = null;
-  await session().set({ [SNAPSHOT_KEY]: snap });
+  await writeSnapshot(snap);
   await clearWatchNotification(id, "foreign-rotation");
 }
 /** B-05: after a cancel, re-read the chain; a re-proposal (possibly in the same block) must not be reported as "cancelled". */
@@ -775,19 +982,41 @@ async function securityAlertsView() {
   const snap = await readSnapshot();
   const state = locked ? snap?.state ?? {} : { ...(await readSealed<WatchState>("watch", {})), ...(snap?.state ?? {}) };
   const alerts = Object.values(state).flatMap((w: AccountWatch) => w.alerts);
-  return { alerts, checkedAt: snap?.checkedAt ?? null, locked, watching: !!snap };
+  return { alerts, checkedAt: snap?.checkedAt ?? null, locked, watching: !!snap, verified: !snap?.untrusted };
 }
 
 async function clearWatchNotification(accountId: string, kind: string) {
   try { await chrome.notifications.clear("qms-watch:" + accountId + ":" + kind); } catch { /* none */ }
 }
 
-function scheduleWatch() {
-  void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes: WATCH_PERIOD_MIN });
+function scheduleWatch(delayInMinutes = WATCH_PERIOD_MIN) {
+  void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes });
 }
+/** Every service-worker start: re-arm the alarm if the browser dropped it, and show the badge for alerts on record. */
+function scheduleReconcile() {
+  void chrome.alarms.create(RECONCILE_ALARM, { periodInMinutes: RECONCILE_PERIOD_MIN, delayInMinutes: RECONCILE_PERIOD_MIN });
+}
+async function onWake() {
+  try {
+    const a = await chrome.alarms.get(WATCH_ALARM);
+    if (!a || a.periodInMinutes !== WATCH_PERIOD_MIN) scheduleWatch(1);
+  } catch { scheduleWatch(1); }
+  try {
+    const r = await chrome.alarms.get(RECONCILE_ALARM);
+    if (!r || r.periodInMinutes !== RECONCILE_PERIOD_MIN) scheduleReconcile();
+  } catch { scheduleReconcile(); }
+  const snap = await readSnapshot().catch(() => null);
+  if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
+}
+void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
-chrome.runtime.onStartup.addListener(() => scheduleWatch());
-chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === WATCH_ALARM) void runWatch(); });
+// Browser start: alarms may not survive a restart, so re-arm, and check right away from the restart copy (locked).
+chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === WATCH_ALARM) void runWatch();
+  // Runs only while unlocked; never counts as activity for the auto-lock.
+  else if (alarm.name === RECONCILE_ALARM) void reconcilePending();
+});
 
 async function openWallet(accountId: string, action: "cancel" | "review") {
   await session().set({ watchIntent: { accountId, action } });
@@ -808,7 +1037,7 @@ chrome.notifications.onClicked.addListener((nid) => {
 });
 
 // Passive reads (polling) never count as activity for the auto-lock.
-const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity"]);
+const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity", "getPendingSends", "getForeignLeafAlert"]);
 
 async function handle(req: Request): Promise<unknown> {
   await ready;
@@ -824,15 +1053,6 @@ function toError(e: unknown): Response {
   return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again." };
 }
 
-const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
-const UI_PAGES = ["popup.html", "onboarding.html"].map((p) => chrome.runtime.getURL(p));
-
-function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
-  if (sender.id !== chrome.runtime.id || typeof sender.url !== "string") return false;
-  if (sender.origin !== undefined && sender.origin !== EXTENSION_ORIGIN) return false;
-  const page = sender.url.split(/[?#]/)[0];
-  return UI_PAGES.includes(page ?? "");
-}
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (!isTrustedSender(sender)) return false;

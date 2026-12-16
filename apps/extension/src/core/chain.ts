@@ -34,3 +34,10 @@ export class RpcChain implements ChainReader {
 export async function fetchChainId(rpcUrl: string): Promise<number> {
   return Number(hexQuantity(await rpc(rpcUrl, "eth_chainId", [])));
 }
+
+/** R5: a bundler is accepted only when it reports chain 19480 and serves the EntryPoint v0.7 this wallet uses. */
+export async function checkBundler(url: string, chainId: number, entryPoint: string): Promise<"ok" | "wrong-chain" | "no-entrypoint"> {
+  if (Number(hexQuantity(await rpc(url, "eth_chainId", []))) !== chainId) return "wrong-chain";
+  const eps = await rpc<unknown>(url, "eth_supportedEntryPoints", []);
+  return Array.isArray(eps) && eps.some((e) => typeof e === "string" && e.toLowerCase() === entryPoint.toLowerCase()) ? "ok" : "no-entrypoint";
+}

@@ -2,11 +2,12 @@ import { useMemo, useState, type FormEvent } from "react";
 import type { AccountView, ReviewView, SentView, StateView } from "../../../shared/messages";
 import { txUrl } from "../../../shared/constants";
 import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../shared/validate";
-import { api, errorText } from "../../api";
+import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
 import { useNow } from "../../hooks";
 import type { Nav } from "../PopupApp";
+import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 
 function ScreenHead({ title, onBack }: { title: string; onBack: () => void }) {
   return (
@@ -23,6 +24,17 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
   const [amount, setAmount] = useState(initialAmount);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const recoverPending = async () => {
+    setRecovering(true);
+    try {
+      const r = await api({ type: "recoverPendingLedger" });
+      setError(r.held ? "Rebuilt from chain. " + r.held + (r.held === 1 ? " earlier send is" : " earlier sends are") + " still waiting and stay reserved. Review your transaction again." : "Rebuilt from chain. Review your transaction again.");
+      setErrorCode("");
+    } catch (e) { setError(errorText(e)); setErrorCode(e instanceof ApiError ? e.code : ""); }
+    finally { setRecovering(false); }
+  };
   const addr = useMemo(() => (to.trim() ? validateAddress(to) : null), [to]);
   const wei = useMemo(() => (amount.trim() ? parseAmount(amount) : null), [amount]);
   const amountError = amount.trim() && (wei === null || wei === 0n) ? "Enter a positive amount with up to 18 decimals" : null;
@@ -50,7 +62,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
       const review = await api({ type: "reviewSend", to: addr.address, amount: amount.trim() });
       nav({ name: "review", review, to: addr.address, amount: amount.trim() });
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err)); setErrorCode(err instanceof ApiError ? err.code : "");
     } finally {
       setBusy(false);
     }
@@ -78,7 +90,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
-      {error && <p className="err" role="alert" data-testid="send-error">{error}</p>}
+      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="grow" />
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
@@ -86,9 +98,21 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
 }
 
 export function Review({ review, nav, to, amount }: { review: ReviewView; nav: Nav; to: string; amount: string }) {
-  const [ack, setAck] = useState(!review.warnings.newRecipient);
+  const [ack, setAck] = useState(!review.warnings.newRecipient && !review.warnings.lookalike);
+  const funds = fundsNotice(review);
+  const [recovering, setRecovering] = useState(false);
+  const recoverPending = async () => {
+    setRecovering(true);
+    try {
+      const r = await api({ type: "recoverPendingLedger" });
+      setError(r.held ? "Rebuilt from chain. " + r.held + (r.held === 1 ? " earlier send is" : " earlier sends are") + " still waiting and stay reserved. Review your transaction again." : "Rebuilt from chain. Review your transaction again.");
+      setErrorCode("");
+    } catch (e) { setError(errorText(e)); setErrorCode(e instanceof ApiError ? e.code : ""); }
+    finally { setRecovering(false); }
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState("");
   const now = useNow();
   const secs = Math.max(0, Math.ceil((review.expiresAt - now) / 1000));
   const expired = secs === 0;
@@ -100,7 +124,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       const sent = await api({ type: "send", reviewId: review.reviewId });
       nav({ name: "sent", sent, review });
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err)); setErrorCode(err instanceof ApiError ? err.code : "");
       setBusy(false);
     }
   };
@@ -119,6 +143,11 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
           <AddressBlock address={review.to} />
         </div>
       </div>
+      {review.warnings.lookalike && (
+        <Notice tone="danger" title="Look-alike address" icon="alert">
+          <span data-testid="lookalike">{LOOKALIKE_WARNING}</span>
+        </Notice>
+      )}
       {review.warnings.newRecipient && (
         <Notice tone="warn" title="New recipient" icon="alert">
           You haven't sent to this address before. Check every character against a trusted source. Scammers use look-alike addresses.
@@ -143,10 +172,8 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
         </Notice>
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
-      {review.insufficient && (review.fundsProblem === "unavailable"
-        ? <Notice tone="danger" title="Balance unavailable">Couldn't read this account's balance from the network. Try again in a moment.</Notice>
-        : <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee{BigInt(review.pendingHeldWei) > 0n ? " and your sends that are still pending" : ""}.</Notice>)}
-      {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
+      {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
         <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">

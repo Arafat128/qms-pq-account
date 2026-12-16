@@ -30,16 +30,22 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
     try { setView(await api({ type: "dismissSecurityAlert", accountId: a.accountId, kind: a.kind })); } catch (e) { setError(errorText(e)); }
   };
 
-  if (!view || view.alerts.length === 0) return null;
+  const unverifiedCopy = !!view && view.locked && view.watching && !view.verified;
+  if (!view || (view.alerts.length === 0 && !unverifiedCopy)) return null;
   return (
     <div className="stack" data-testid="security-alerts" role="alert">
+      {unverifiedCopy && (
+        <Notice tone="warn" title="Unlock to confirm your security status" icon="alert">
+          <span data-testid="alert-unverified-copy">The browser restarted, so the security watch is running from a saved copy it can't verify while the wallet is locked. Any pending key change is shown as one you didn't start until you unlock.</span>
+        </Notice>
+      )}
       {view.alerts.map((a) => {
         const key = a.accountId + a.kind;
         if (a.kind === "foreign-rotation") {
           const t = left(a, now);
           return (
-            <Notice key={key} tone="danger" title="Key change you didn't start" icon="alert">
-              <span data-testid="alert-foreign">{a.label}: a new signing key that this wallet did not propose is pending on chain. If it activates, whoever proposed it controls the account{a.executeAfter === 0 ? <>. It is recorded, but its security delay has not started yet. Cancel it now{locked ? "" : ", then propose your own key rotation"}.</> : t ? <>. It can activate in <b>{t}</b>.</> : "."}</span>
+            <Notice key={key} tone="danger" title={a.unconfirmed ? "Key change pending: unlock to confirm it's yours" : "Key change you didn't start"} icon="alert">
+              <span data-testid="alert-foreign">{a.label}: {a.unconfirmed ? "a new signing key is pending on chain. The wallet can't confirm it's the rotation you started until you unlock; if you didn't start it, whoever proposed it can take over the account" : "a new signing key that this wallet did not propose is pending on chain"}. If it activates, whoever proposed it controls the account{a.executeAfter === 0 ? <>. It is recorded, but its security delay has not started yet. Cancel it now{locked ? "" : ", then propose your own key rotation"}.</> : t ? <>. It can activate in <b>{t}</b>.</> : "."}</span>
               {locked ? <p className="micro">Unlock to cancel it.</p> : confirm === key ? (
                 <div className="stack-sm">
                   <p className="micro">Cancelling signs with one of this account's reserved one-time keys and pays a network fee.</p>
@@ -49,6 +55,13 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
                   </div>
                 </div>
               ) : <Button variant="danger" icon="x" onClick={() => setConfirm(key)} data-testid="alert-cancel">Cancel this rotation</Button>}
+            </Notice>
+          );
+        }
+        if (a.kind === "leaf-unverified") {
+          return (
+            <Notice key={key} tone="warn" title="Couldn't verify recent key use" icon="alert">
+              <span data-testid="alert-unverified">{a.label}: {a.extraUses > 0 ? <>{a.extraUses} use(s) of this signing key on chain couldn't be matched to this wallet</> : <>the key-use check was incomplete</>}, because the network's transaction history couldn't be read completely. This isn't proof of a problem, and it isn't confirmed safe either. The wallet checks again every few minutes; add a backup RPC in Settings if this continues.</span>
             </Notice>
           );
         }
