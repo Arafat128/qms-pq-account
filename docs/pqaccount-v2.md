@@ -53,7 +53,7 @@ only testnet dust.
   | Leaves | Accepts |
   |---|---|
   | 0 to 1007 | Any call except propose and finalize; cancel while pending. |
-  | 1008 to 1015 (`PROPOSE_LEAVES` = 8) | Only `proposeKeyRotation`, only while nothing is pending. |
+  | 1008 to 1015 (`PROPOSE_LEAVES` = 8) | `proposeKeyRotation` while nothing is pending, or `cancelKeyRotation` while a rotation is pending. |
   | 1016 to 1023 (`CANCEL_ONLY_LEAVES` = 8) | Only `cancelKeyRotation`, only while something is pending. |
 
 * **Why a pending rotation can always be cancelled (QMS-01 R-01).** Within one key epoch a proposal exists only
@@ -69,7 +69,15 @@ only testnet dust.
   thief burns it at once, while an active owner gets throttled. With the leaf classes, burning normal leaves no
   longer gives a thief anything beyond what it already has (spending within the policy), so the cap would cost
   legitimate use without closing an attack.
-* Retired roots can never come back (`retiredRoot`), so a used one-time key is never reactivated.
+* **Bundles: a cancel beats a finalize in the same bundle (recheck 2, N-01).** EntryPoint v0.7 validates every op in
+  a bundle before any op executes. A finalize is validated while the proposal is still pending, but a cancel by the
+  current key anywhere in the same bundle, even after the finalize, clears the proposal during its own validation.
+  `finalizeKeyRotation` then reverts with `NoPendingRotation`: the finalize op is included with `success = false`
+  and its leaf of the new key is spent. The effect is symmetric, so it also stops a thief's finalize. Other bundle
+  orders behave consistently: propose then cancel leaves nothing pending (the propose execution reverts with
+  `RotationNotRecorded`), cancel then propose records the new proposal, and two proposes or two cancels in one
+  bundle make the second fail validation, which reverts the whole bundle without spending anything (resend the op
+  alone). See `test_Q3a` to `test_Q3g` in `test/Recheck2Regression.t.sol`.
 * Retired roots can never come back (`retiredRoot`), so a used one-time key is never reactivated.
 * Delay: `securityDelay`, default 48 h, bounds 1 h to 30 days.
 
@@ -150,6 +158,18 @@ and cancels and 400,000 for proposals (validation also writes the pending key); 
 `pendingKeyRotation().executeAfter` is non-zero; watch for `KeyRotationRecorded` you did not send and cancel at once;
 propose a rotation well before leaf 1008.
 
+* **Send finalize alone (N-01).** Never bundle `finalizeKeyRotation` with other ops of the same account. After
+  sending it, check the result: `keyEpoch()` must have increased and `lmsRoot()` must be the new root. If the
+  finalize executed with `success = false` (look at `UserOperationEvent`), read `pendingKeyRotation()`: if nothing
+  is pending, someone cancelled it, so the new key's leaf was spent and the owner must propose again.
+* **Cancel under a low gas cap (N-02).** If the gas cost cap was lowered to its floor of 0.001 QMS, a cancel with
+  the usual generous limits can be rejected. Build the cancel with tight gas limits, for example verification
+  320,000, call 60,000 and preVerification 60,000 (440,000 in total; `validateUserOp` for a cancel costs about
+  150,500 as measured by `test_Q5e`), and a fee no higher than needed: at 0.2 gwei that is 0.000088 QMS and passes. If even tight limits at the
+  current fee exceed the cap, send the cancel through a paymaster, which skips the cap. If the cap is lowered and
+  the fee spikes, the owner may have to wait for fees to fall or use a paymaster, but a thief cannot make the
+  cancel impossible by the cap alone.
+
 ## Gas
 
 | | V1 | V2 |
@@ -173,7 +193,20 @@ depth 64, against an independent model that also tracks leaf budgets per class: 
 window, a rotation never takes effect early, only a valid signature from the active key (or the pending key's own
 activation, valid from executeAfter) passes, key management validates exactly when the model says it takes effect,
 a pending rotation is always cancellable, a proposal is possible while nothing is pending and propose leaves remain,
-and neither an immediate rotation nor a zero-fee op is accepted). Gas comparison:
+and neither an immediate rotation nor a zero-fee op is accepted).
+
+Invariant probe limits (recheck 2, N-03): the invariant handler calls `validateUserOp` directly and models used
+leaves with per-class counters, reusing one representative leaf per class (for example 1016 in the cancel probe).
+The account itself does not reject a reused nonce, because the EntryPoint does, so the probes show that the account
+logic accepts the cancel or proposal, not that the probed leaf's nonce is still unused. The property with real
+EntryPoint nonces is covered by the ported recheck 2 tests: `test_Q4a` (cancels on a normal leaf, a propose leaf and
+cancel-only leaves; 4 cancel-only leaves free), `test_Q4b` (worst case, every cancel on a cancel-only leaf; exactly 1
+free, and the owner cancels on 1023) and `test_Q4c` (fresh reserve after a finalize).
+
+Recheck 2 regression tests (`test/Recheck2Regression.t.sol`, 16 tests, ported from Bug Hunter's `Recheck2.t.sol`):
+bundle ordering (Q3a to Q3g, including N-01 as documented behaviour), cancel-only reserve with real nonces (Q4a to
+Q4c), gas cap floor, daily limit 0, drained balance and paymaster for cancels (Q5a to Q5e, including N-02 as
+documented behaviour) and validation-time state writes (Q2). Gas comparison:
 `forge test --match-contract ValidateGasV1V2 --isolate -vv`.
 
 ## Slither 0.11.6
@@ -208,10 +241,14 @@ new). One was fixed (event emitted before the EntryPoint call in `withdrawDeposi
 * The owner must be watching. A thief's proposal finalizes after `securityDelay` (default 48 h) unless cancelled,
   so the wallet must alert on `KeyRotationRecorded` it did not send and cancel at once.
 * The owner's cancel must be includable. Anyone can fund the account or its EntryPoint deposit, so a drained balance
-  is not a blocker. A thief can lower `gasCostCapGwei` to 0.001 QMS at once; at about 470k gas a cancel then needs
-  `maxFeePerGas` of about 2 gwei or less with a 320k verification limit, or a paymaster, which skips the cap.
+  is not a blocker. A thief can lower `gasCostCapGwei` to 0.001 QMS at once. A cancel with generous default limits
+  (for example 450k + 300k + 100k = 850k gas at 2 gwei = 0.0017 QMS) is then rejected; the owner must use tight
+  limits (440k gas, which fits at 0.2 gwei) or a paymaster, which skips the cap (N-02, Wallet rules). If the fee
+  rises above about 2.27 gwei, even tight limits exceed the floor cap and only a paymaster works.
 * Fee drain by a key holder: every op may pay up to the gas cap to the bundler's beneficiary, so a thief bundling its
   own ops can move up to about 1,024 x 0.01 QMS per key through fees at the default cap.
+* A cancel by the current key anywhere in a bundle defeats a finalize in the same bundle, even one placed before
+  it, and spends the new key's finalize leaf (N-01). Wallets must send finalize alone and check the result.
 * An owner gets 8 proposal attempts per key (cancels are not counted against them).
 * If every leaf of the current key is spent while no usable rotation is pending, the account is stuck.
 * There is no ERC-1271 signing on purpose: off-chain signatures would spend leaves outside the nonce map.
