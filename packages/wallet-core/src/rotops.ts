@@ -19,7 +19,7 @@ export const rotationOpsKey = STORAGE_KEYS.rotationOps;
 const BIG_FIELDS = ["nonce", "callGasLimit", "verificationGasLimit", "preVerificationGas", "maxFeePerGas", "maxPriorityFeePerGas"] as const;
 const MODES: readonly string[] = ["propose", "cancel", "finalize"];
 
-function encodeOp(op: UserOperationV07): Record<string, string> {
+export function encodeOp(op: UserOperationV07): Record<string, string> {
   const out: Record<string, string> = { sender: op.sender, callData: op.callData, signature: op.signature };
   for (const f of BIG_FIELDS) out[f] = op[f].toString();
   if (op.factory) out.factory = op.factory;
@@ -27,7 +27,7 @@ function encodeOp(op: UserOperationV07): Record<string, string> {
   return out;
 }
 
-function decodeOp(r: unknown): UserOperationV07 | null {
+export function decodeOp(r: unknown): UserOperationV07 | null {
   if (!r || typeof r !== "object") return null;
   const o = r as Record<string, unknown>;
   if (typeof o.sender !== "string" || !isAddress(o.sender, { strict: false })) return null;
