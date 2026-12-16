@@ -44,7 +44,7 @@ export function fundsNotice(r: Pick<ReviewView, "insufficient" | "fundsProblem" 
 export const pendingSendsSummary = (n: number) =>
   (n === 1 ? "1 earlier send has" : n + " earlier sends have") + " no confirmation yet. Their maximum cost stays reserved from your balance until they land or can no longer land.";
 
-export const RELEASE_WARNING = "Only release them if you're sure they can't be included any more (for example, you checked them on the explorer). If one still lands, a later send can fail on chain and use up a one-time signature.";
+export const RELEASE_WARNING = "The wallet releases a pending send only when the chain proves it can no longer go through. If it could still go through, nothing is released. The one-time key it used stays used either way.";
 
 export const releasedToast = (n: number) => (n === 0 ? "No pending sends to release" : n === 1 ? "Released 1 pending send" : "Released " + n + " pending sends");
 

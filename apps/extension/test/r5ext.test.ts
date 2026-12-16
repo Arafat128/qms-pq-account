@@ -247,7 +247,7 @@ describe("R5-1 R4-10/11/12 across a restart", () => {
 });
 
 describe("R5-2 pending sends", () => {
-  it("lists a send with no receipt, refuses release without an explicit confirm or while locked, then releases it", async () => {
+  it("lists a send with no receipt, refuses release without an explicit confirm or while locked, then releases it only once the chain shows its key slot used", async () => {
     const h = await boot(); await h.setup();
     h.net.dropNext = 1;
     const s = await h.send();
@@ -264,6 +264,11 @@ describe("R5-2 pending sends", () => {
     expect((await h.call({ type: "getPendingSends" })).code).toBe("LOCKED");
     await unlock(h);
     expect((await h.ok<any>({ type: "getPendingSends" })).items).toHaveLength(1);
+    const still = await h.call<any>({ type: "releasePendingSends", confirm: true });
+    expect(still.code).toBe("PENDING_MAY_LAND");
+    expect(still.error).toBe("This send could still go through. Wait, or resend it.");
+    expect((await h.ok<any>({ type: "getPendingSends" })).items).toHaveLength(1);
+    h.net.markUsed(h.addr(), 0n, list.items[0].leaf);
     expect(await h.ok<any>({ type: "releasePendingSends", confirm: true })).toEqual({ released: 1 });
     expect((await h.ok<any>({ type: "getPendingSends" })).items).toHaveLength(0);
     expect(await h.ok<any>({ type: "releasePendingSends", confirm: true })).toEqual({ released: 0 });

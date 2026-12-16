@@ -29,6 +29,7 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   CHAIN: "Couldn't read the QMS network. Check your connection or the RPC setting.",
   BUNDLER: "The bundler couldn't process the transaction. Make sure it's running, then try again.",
   INVALID_INPUT: "That request isn't valid.",
+  PENDING_MAY_LAND: "This send could still go through. Wait, or resend it.",
   LEAF_UNVERIFIED: "Sends are paused: the wallet couldn't confirm who used some of this account's one-time keys on chain. This isn't proof of a problem, but it isn't confirmed safe either. Nothing was signed. Check again later, add a backup RPC in Settings, or open the security review.",
 };
 

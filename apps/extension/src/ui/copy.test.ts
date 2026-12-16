@@ -65,8 +65,9 @@ describe("pending sends card", () => {
     expect(pendingSendsSummary(3)).toMatch(/^3 earlier sends have no confirmation yet/);
   });
   it("release warning explains the risk before confirming", () => {
-    expect(RELEASE_WARNING).toMatch(/sure they can't be included/);
-    expect(RELEASE_WARNING).toMatch(/one-time signature/);
+    expect(RELEASE_WARNING).toMatch(/only when the chain proves/);
+    expect(RELEASE_WARNING).toMatch(/nothing is released/);
+    expect(RELEASE_WARNING).toMatch(/stays used/);
   });
   it("release toast", () => {
     expect(releasedToast(0)).toBe("No pending sends to release");
