@@ -46,10 +46,10 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     expect(bound(net.sent.at(-1)!) <= MAX_GAS_PER_OP).toBe(true);
   });
 
-  it("fails GAS_CAP before signing when the raw estimate itself exceeds the bundler limit", async () => {
+  it("fails GAS_LIMIT (not the fee-cost GAS_CAP) before signing when the raw estimate itself exceeds the bundler limit", async () => {
     const { net, w, a } = await fresh({ callGasLimit: 23_647n, verificationGasLimit: 6_800_000n, preVerificationGas: 92_686n });
-    expect(await code(w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_CAP");
-    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_CAP");
+    expect(await code(w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_LIMIT");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_LIMIT");
     expect(net.sent.length).toBe(0);
     expect((await w.getLeafStatus(a.id)).used).toBe(0);
   });
