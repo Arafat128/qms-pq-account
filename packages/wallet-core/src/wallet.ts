@@ -6,7 +6,7 @@ import { utf8 } from "./bytes.ts";
 import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
-  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
+  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, PENDING_CHARGE_TTL_MS, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
@@ -154,6 +154,8 @@ export interface ImportResult {
   warning: string;
 }
 
+interface PendingCharge { hash: Hex; epoch: bigint; leaf: number; prefund: bigint; value: bigint; at: number }
+
 interface Session {
   dek: Uint8Array;
   head: Omit<Envelope, "data">;
@@ -217,6 +219,8 @@ export class WalletCore {
   readonly chainId = QMS_TESTNET_CHAIN_ID;
   private s: Session | null = null;
   private chainChecked = false;
+  /** A-03: UserOps this instance sent that had no receipt yet, per account. In memory only; see pendingCharges. */
+  private readonly pendingOps = new Map<Address, PendingCharge[]>();
 
   constructor(opts: WalletCoreOptions) {
     if (!opts?.storage) throw new WalletError("INVALID_INPUT", "a StorageAdapter is required");
@@ -704,18 +708,45 @@ export class WalletCore {
    * (cancels skip gas estimation, so this is their only funds check). Fails closed (PREFUND_UNAVAILABLE) when the chain
    * reader cannot report funds (D-02 / A-04).
    */
-  private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<void> {
+  /**
+   * A-03: charges of this wallet's sends that are still pending. An entry is dropped once its receipt exists or its leaf
+   * is used on chain (then the chain funds already reflect it), or after PENDING_CHARGE_TTL_MS.
+   */
+  private async pendingCharges(account: Address): Promise<{ prefund: bigint; value: bigint }> {
+    const list = this.pendingOps.get(account) ?? [];
+    const keep: PendingCharge[] = [];
+    let prefund = 0n, value = 0n;
+    for (const p of list) {
+      if (Date.now() - p.at > PENDING_CHARGE_TTL_MS) continue;
+      const r = await this.bundler.receipt(p.hash).catch(() => null);
+      if (r) continue;
+      const [used] = await this.chain.leafUsage(account, p.epoch, [p.leaf]);
+      if (used) continue;
+      keep.push(p);
+      prefund += p.prefund;
+      value += p.value;
+    }
+    if (keep.length) this.pendingOps.set(account, keep); else this.pendingOps.delete(account);
+    return { prefund, value };
+  }
+
+  private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<{ prefund: bigint; value: bigint }> {
     if (typeof this.chain.accountFunds !== "function") fail("PREFUND_UNAVAILABLE", "the chain reader cannot report the account's balance and EntryPoint deposit, so the prefund check cannot run; nothing was signed");
-    const prefund = totalGas * maxFeePerGas;
+    const own = totalGas * maxFeePerGas;
+    const pend = await this.pendingCharges(account);
+    const prefund = own + pend.prefund;
     const f = await this.chain.accountFunds(account);
     if (typeof f?.balance !== "bigint" || typeof f?.deposit !== "bigint" || f.balance < 0n || f.deposit < 0n) fail("CHAIN", "the chain reader returned invalid account funds; nothing was signed");
+    value += pend.value;
     const fromBalance = prefund > f.deposit ? prefund - f.deposit : 0n;
     const needed = fromBalance + value;
     if (f.balance < needed) {
       fail("CHAIN", "insufficient funds: the account's balance is " + f.balance + " wei (EntryPoint deposit " + f.deposit + " wei), but this UserOp needs "
-        + needed + " wei from the balance (" + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei, " + (prefund - fromBalance) + " of it from the deposit"
-        + (value > 0n ? ", plus " + value + " wei value, which the deposit cannot pay" : "") + "); nothing was signed");
+        + needed + " wei from the balance (" + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei" + (pend.prefund > 0n ? " plus pending sends" : "") + ", " + (prefund - fromBalance) + " of it from the deposit"
+        + (value > 0n ? ", plus " + value + " wei value, which the deposit cannot pay" : "")
+        + (pend.prefund + pend.value > 0n ? "; includes " + pend.prefund + " wei prefund and " + pend.value + " wei value of this wallet's sends that are still pending" : "") + "); nothing was signed");
     }
+    return { prefund: own, value: value - pend.value };
   }
 
   private validateCall(req: SendRequest): { a: AccountRecord; callData: Hex; to: Address; value: bigint } {
@@ -754,7 +785,7 @@ export class WalletCore {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
       const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
-      await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n);
+      const charge = await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n);
       const root = rootKey(key);
       let warning: string | undefined;
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
@@ -799,6 +830,9 @@ export class WalletCore {
         }
         await sleep(this.receiptPollMs);
       }
+      const list = this.pendingOps.get(a.address) ?? [];
+      list.push({ hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() });
+      this.pendingOps.set(a.address, list);
       return { ...base, status: "pending" } satisfies SendResult;
     });
   }

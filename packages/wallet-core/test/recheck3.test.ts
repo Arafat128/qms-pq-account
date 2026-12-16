@@ -245,3 +245,38 @@ describe("D-02 / A-04: the prefund check fails closed and also guards cancels", 
     expect(acct.pending).toBeNull();
   });
 });
+
+describe("A-03: the prefund check counts this wallet's sends that are still pending", () => {
+  it("refuses a second send while an earlier one is pending and the funds cover only one, then allows it once the first lands", async () => {
+    const { net, w, a } = await setup();
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    const need = q.maxCostWei + 1n;
+    (net as any).accountFunds = async () => ({ balance: (need * 3n) / 2n, deposit: 0n });
+    net.dropNext = 1;
+    const first = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(first.status).toBe("pending");
+    const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
+    const e = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((x) => x);
+    expect(e.code).toBe("CHAIN");
+    expect(e.message).toMatch(/still pending/);
+    expect(net.sent.length).toBe(before);
+    expect((await w.getLeafStatus(a.id)).used).toBe(next);
+    // The pending send lands: its leaf is used on chain, so it no longer counts twice.
+    net.markUsed(a.address, 0n, first.leaf);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+  });
+
+  it("stops counting a pending send after the 30 minute TTL", async () => {
+    const { net, w, a } = await setup();
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    (net as any).accountFunds = async () => ({ balance: ((q.maxCostWei + 1n) * 3n) / 2n, deposit: 0n });
+    net.dropNext = 1;
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 31 * 60_000;
+      expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+    } finally { Date.now = realNow; }
+  });
+});
