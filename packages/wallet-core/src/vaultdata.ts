@@ -1,0 +1,137 @@
+import { getAddress, isAddress, type Address, type Hex } from "viem";
+import { concatBytes, fromUtf8, readU32, u32, utf8, zeroize } from "./bytes.ts";
+import { PQ_ACCOUNT_FACTORY, TOTAL_LEAVES } from "./constants.ts";
+import { fail } from "./errors.ts";
+import { predictAccountAddress } from "./userop.ts";
+
+export type KeyStatus = "active" | "pending" | "retired";
+
+export interface KeyRecord {
+  epoch: number;
+  I: Hex;
+  root: Hex;
+  status: KeyStatus;
+  createdAt: string;
+  /** 32-byte LMS seed; null once retired (wiped). */
+  seed: Uint8Array | null;
+}
+
+export interface AccountRecord {
+  id: string;
+  label: string;
+  address: Address;
+  factory: Address;
+  salt: string;
+  /** Initial daily limit (wei, decimal); part of the CREATE2 address. */
+  dailyLimit: string;
+  createdAt: string;
+  keys: KeyRecord[];
+}
+
+export interface LeafSnapshot { next: number; signed: Record<string, string> }
+
+export interface VaultData {
+  v: 1;
+  accounts: AccountRecord[];
+  keysChangedAt: string | null;
+  lastBackupAt: string | null;
+  /** Only present inside backups. */
+  leaves?: Record<string, LeafSnapshot>;
+}
+
+const MAGIC = utf8("QPW1");
+const hexRe = (bytes: number) => new RegExp("^0x[0-9a-f]{" + bytes * 2 + "}$");
+const I_RE = hexRe(16), ROOT_RE = hexRe(32);
+const isIso = (s: unknown): s is string => typeof s === "string" && !Number.isNaN(Date.parse(s));
+
+export function validLabel(label: unknown): string {
+  if (typeof label !== "string") return fail("INVALID_INPUT", "label must be a string");
+  const l = label.normalize("NFC").trim();
+  if (!l.length || [...l].length > 64 || /[\u0000-\u001f\u007f]/.test(l)) fail("INVALID_INPUT", "label must be 1-64 printable characters");
+  return l;
+}
+
+/** Binary layout: "QPW1" | u32 jsonLength | json (no secrets) | 32-byte seeds. Seeds never become JS strings. */
+export function encodeVault(d: VaultData): Uint8Array {
+  const secrets: Uint8Array[] = [];
+  const json = {
+    v: 1, keysChangedAt: d.keysChangedAt, lastBackupAt: d.lastBackupAt, leaves: d.leaves,
+    accounts: d.accounts.map((a) => ({
+      id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
+      keys: a.keys.map((k) => {
+        let secret = -1;
+        if (k.seed) { if (k.seed.length !== 32) fail("CORRUPTED", "seed must be 32 bytes"); secret = secrets.length; secrets.push(k.seed); }
+        return { epoch: k.epoch, I: k.I, root: k.root, status: k.status, createdAt: k.createdAt, secret };
+      }),
+    })),
+  };
+  const jb = utf8(JSON.stringify(json));
+  return concatBytes(MAGIC, u32(jb.length), jb, ...secrets);
+}
+
+export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): VaultData {
+  if (b.length < 8 || MAGIC.some((m, i) => b[i] !== m)) fail("CORRUPTED", "unknown vault payload");
+  const jl = readU32(b, 4);
+  if (8 + jl > b.length) fail("CORRUPTED", "truncated vault payload");
+  let j: any;
+  try { j = JSON.parse(fromUtf8(b.subarray(8, 8 + jl))); } catch { return fail("CORRUPTED", "unreadable vault payload"); }
+  const sec = b.subarray(8 + jl);
+  if (sec.length % 32 !== 0) fail("CORRUPTED", "bad secret section");
+  const nSecrets = sec.length / 32;
+  const used = new Set<number>();
+  if (!j || j.v !== 1 || !Array.isArray(j.accounts)) fail("CORRUPTED", "bad vault structure");
+  if (j.keysChangedAt !== null && !isIso(j.keysChangedAt)) fail("CORRUPTED", "bad keysChangedAt");
+  if (j.lastBackupAt !== null && !isIso(j.lastBackupAt)) fail("CORRUPTED", "bad lastBackupAt");
+  const ids = new Set<string>(), addrs = new Set<string>(), roots = new Set<string>();
+  const accounts: AccountRecord[] = j.accounts.map((a: any): AccountRecord => {
+    if (!a || typeof a.id !== "string" || !/^[0-9a-f]{32}$/.test(a.id) || ids.has(a.id)) fail("CORRUPTED", "bad account id");
+    ids.add(a.id);
+    if (typeof a.address !== "string" || !isAddress(a.address, { strict: false }) || typeof a.factory !== "string" || !isAddress(a.factory, { strict: false })) fail("CORRUPTED", "bad account address");
+    if (getAddress(a.factory) !== getAddress(PQ_ACCOUNT_FACTORY)) fail("CORRUPTED", "account uses an unknown factory");
+    if (typeof a.salt !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(a.salt)) fail("CORRUPTED", "bad account salt");
+    if (typeof a.dailyLimit !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(a.dailyLimit) || BigInt(a.dailyLimit) >= 1n << 128n) fail("CORRUPTED", "bad daily limit");
+    if (!isIso(a.createdAt) || !Array.isArray(a.keys) || !a.keys.length) fail("CORRUPTED", "bad account record");
+    const keys: KeyRecord[] = a.keys.map((k: any): KeyRecord => {
+      if (!k || !Number.isInteger(k.epoch) || k.epoch < 0 || typeof k.I !== "string" || !I_RE.test(k.I) || typeof k.root !== "string" || !ROOT_RE.test(k.root)) fail("CORRUPTED", "bad key record");
+      if (!["active", "pending", "retired"].includes(k.status) || !isIso(k.createdAt) || !Number.isInteger(k.secret)) fail("CORRUPTED", "bad key record");
+      if (roots.has(k.root)) fail("CORRUPTED", "duplicate key");
+      roots.add(k.root);
+      let seed: Uint8Array | null = null;
+      if (k.secret >= 0) {
+        if (k.secret >= nSecrets || used.has(k.secret)) fail("CORRUPTED", "bad secret reference");
+        used.add(k.secret);
+        seed = sec.slice(32 * k.secret, 32 * k.secret + 32);
+      } else if (k.status !== "retired") fail("CORRUPTED", "an active or pending key has no seed");
+      return { epoch: k.epoch, I: k.I, root: k.root, status: k.status, createdAt: k.createdAt, seed };
+    });
+    const act = keys.filter((k) => k.status === "active"), pend = keys.filter((k) => k.status === "pending");
+    if (act.length !== 1 || pend.length > 1) fail("CORRUPTED", "an account needs exactly one active key");
+    if (pend.length && pend[0].epoch !== act[0].epoch + 1) fail("CORRUPTED", "pending key epoch must follow the active key");
+    const first = keys.find((k) => k.epoch === 0);
+    if (!first) fail("CORRUPTED", "account is missing its initial key");
+    const address = getAddress(a.address);
+    if (predictAccountAddress(first!.I, first!.root, BigInt(a.dailyLimit), BigInt(a.salt)) !== address) fail("CORRUPTED", "account address does not match its initial key");
+    if (addrs.has(address)) fail("CORRUPTED", "duplicate account");
+    addrs.add(address);
+    return { id: a.id, label: validLabel(a.label), address, factory: getAddress(a.factory), salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt, keys };
+  });
+  if (used.size !== nSecrets) fail("CORRUPTED", "unreferenced secrets");
+  let leaves: Record<string, LeafSnapshot> | undefined;
+  if (j.leaves !== undefined) {
+    if (!opts.allowLeaves || typeof j.leaves !== "object" || j.leaves === null) fail("CORRUPTED", "unexpected leaf section");
+    leaves = {};
+    for (const [root, s] of Object.entries<any>(j.leaves)) {
+      if (!ROOT_RE.test(root) || !s || !Number.isInteger(s.next) || s.next < 0 || s.next > TOTAL_LEAVES || typeof s.signed !== "object" || s.signed === null) fail("CORRUPTED", "bad leaf snapshot");
+      leaves[root] = { next: s.next, signed: { ...s.signed } };
+    }
+  }
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves };
+}
+
+export function wipeVault(d: VaultData | null | undefined): void {
+  if (!d) return;
+  for (const a of d.accounts) for (const k of a.keys) { zeroize(k.seed); k.seed = null; }
+  d.accounts.length = 0;
+}
+
+export function cloneKey(k: KeyRecord): KeyRecord { return { ...k, seed: k.seed ? Uint8Array.from(k.seed) : null }; }

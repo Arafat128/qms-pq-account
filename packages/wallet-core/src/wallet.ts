@@ -1,0 +1,749 @@
+import { encodeFunctionData, getAddress, isAddress, isHex, toHex, type Address, type Hex } from "viem";
+import { bytesToHex, ctEqual, hexToBytes, randomBytes, zeroize } from "./bytes.ts";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { utf8 } from "./bytes.ts";
+import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
+import {
+  DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN, EMERGENCY_MIN_LEAVES_USED,
+  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
+  RESERVED_LEAVES, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_WITH_DEPLOY, WARN_AT,
+} from "./constants.ts";
+import { KDF_DEFAULT, openWithPass, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
+import { CoreError, WalletError, fail } from "./errors.ts";
+import { LeafStore, type LeafState } from "./leafstate.ts";
+import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
+import { withLock } from "./lock.ts";
+import { checkPassphrase } from "./passphrase.ts";
+import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
+import { ACCOUNT_ABI, FACTORY_ABI, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type UserOperationV07 } from "./userop.ts";
+import { decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
+
+export interface WalletCoreOptions {
+  storage: StorageAdapter;
+  rpcUrl?: string;
+  bundlerUrl?: string;
+  chain?: ChainReader;
+  bundler?: BundlerClient;
+  fetch?: (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<any>;
+  /** Testnet only: anything other than 19480 is refused. */
+  chainId?: number;
+  /** Argon2id parameters; values below 64 MiB / t=3 are refused. */
+  kdf?: KdfParams;
+  safetyMargin?: number;
+  /** Refuse any UserOp whose maximum gas cost (all limits x maxFeePerGas) exceeds this. Default 0.01 QMS (the PQAccountV2 default cap). */
+  maxGasCostWei?: bigint;
+  receiptTimeoutMs?: number;
+  receiptPollMs?: number;
+}
+
+export interface AccountInfo {
+  id: string; label: string; address: Address; epoch: number; createdAt: string; pendingRotation: boolean; backupStale: boolean;
+  /** Initial daily limit (wei) the account was created with; later changes live on chain. */
+  dailyLimitWei: bigint;
+}
+
+export interface CreateAccountOptions {
+  /** PQAccountV2 initial daily limit for native QMS, in wei. Part of the address. Default 0.1 QMS. */
+  dailyLimitWei?: bigint | string | number;
+}
+
+export interface LeafStatus {
+  /** Leaves of the active key consumed locally (signed, burned or skipped). */
+  used: number;
+  total: number;
+  /** used >= 90% of 1024: propose a rotation now (the security delay is 48 h by default). */
+  warn: boolean;
+  /** Leaves still usable for ordinary operations (below 1008). */
+  remaining: number;
+  normalLimit: number; reservedLeaves: number; mustRotate: boolean; epoch: number; pendingRotation: boolean; backupStale: boolean;
+  state: "ok" | "missing" | "unclear";
+}
+
+export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
+
+export interface SendResult {
+  userOpHash: Hex; leaf: number; epoch: number; status: "included" | "reverted" | "pending";
+  txHash?: Hex; blockNumber?: bigint; actualGasUsed?: bigint; actualGasCost?: bigint; reason?: string; deployedAccount: boolean;
+  warning?: string;
+}
+
+export interface GasQuote {
+  callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint; totalGas: bigint;
+  maxFeePerGas: bigint; maxPriorityFeePerGas: bigint; maxCostWei: bigint; deploysAccount: boolean; leaf: number;
+}
+
+export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending";
+
+export interface RotationPlan {
+  accountId: string; address: Address; currentEpoch: number; nextEpoch: number; newI: Hex; newRoot: Hex;
+  used: number; total: number; remaining: number; warn: boolean; mustRotate: boolean; backupStale: boolean;
+  /** true from 90% usage on, or when a foreign rotation is pending. */
+  recommended: boolean;
+  summary: string;
+  /** Where the on-chain rotation stands. foreign-pending: a key this wallet does not hold was proposed; cancel it. */
+  phase: RotationPhase;
+  /** Unix seconds after which finalize is valid (proposed / ready / foreign-pending). */
+  executeAfter?: number;
+  onchainLeavesUsed: number;
+  /** rotateKeyEmergency is possible (on-chain leavesUsed >= 896). */
+  emergencyAvailable: boolean;
+}
+
+export interface RotationResult {
+  /** proposed: proposeKeyRotation landed, call again after executeAfter. waiting: delay not over, nothing sent.
+   *  finalized: the new key is active (finalize or emergency). */
+  phase: "proposed" | "waiting" | "finalized";
+  txHash?: Hex; userOpHash?: Hex; executeAfter?: number; newEpoch: number; newRoot: Hex; send?: SendResult;
+}
+
+export interface ImportResult {
+  imported: { id: string; label: string; address: Address; epoch: number; nextLeaf: number; onchainMaxUsed: number; backupNext: number }[];
+  skipped: { address: Address; reason: string }[];
+  warning: string;
+}
+
+interface Session {
+  dek: Uint8Array;
+  head: Omit<Envelope, "data">;
+  data: VaultData;
+  leaves: LeafStore;
+  macKey: Uint8Array;
+  trees: Map<string, LmsTree>;
+  synced: Set<string>;
+}
+
+const now = () => new Date().toISOString();
+const eqHex = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+const rootKey = (k: KeyRecord) => k.root.slice(2);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+type SendMode = "normal" | "keymgmt" | "finalize";
+
+/**
+ * Re-derive key roles once the chain-trusted key is known. Older keys can never sign again, so their seeds are
+ * wiped. Keys of the following epoch keep their seed (newest is pending) so a rotation in flight can still land.
+ */
+function setStatuses(keys: KeyRecord[], active: KeyRecord): void {
+  const following = keys.filter((k) => k !== active && k.seed && k.epoch === active.epoch + 1).sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
+  for (const k of keys) {
+    if (k === active) k.status = "active";
+    else if (k === following[0]) k.status = "pending";
+    else {
+      k.status = "retired";
+      if (!following.includes(k)) { zeroize(k.seed); k.seed = null; }
+    }
+  }
+}
+
+export class WalletCore {
+  private readonly storage: StorageAdapter;
+  private readonly chain: ChainReader;
+  private readonly bundler: BundlerClient;
+  private readonly kdf: KdfParams;
+  private readonly margin: number;
+  private readonly maxGasCostWei: bigint;
+  private readonly receiptTimeoutMs: number;
+  private readonly receiptPollMs: number;
+  readonly chainId = QMS_TESTNET_CHAIN_ID;
+  private s: Session | null = null;
+  private chainChecked = false;
+
+  constructor(opts: WalletCoreOptions) {
+    if (!opts?.storage) throw new WalletError("INVALID_INPUT", "a StorageAdapter is required");
+    if (opts.chainId !== undefined && opts.chainId !== QMS_TESTNET_CHAIN_ID) throw new WalletError("INVALID_INPUT", "testnet only: chain id must be 19480");
+    this.storage = opts.storage;
+    this.chain = opts.chain ?? new RpcChainReader(opts.rpcUrl ?? DEFAULT_RPC_URL, opts.fetch);
+    this.bundler = opts.bundler ?? new RpcBundlerClient(opts.bundlerUrl ?? DEFAULT_BUNDLER_URL, opts.fetch);
+    this.kdf = opts.kdf ?? KDF_DEFAULT;
+    validateKdf(this.kdf);
+    this.margin = Math.max(MIN_SAFETY_MARGIN, Math.floor(opts.safetyMargin ?? DEFAULT_SAFETY_MARGIN));
+    this.maxGasCostWei = opts.maxGasCostWei ?? DEFAULT_MAX_GAS_COST_WEI;
+    this.receiptTimeoutMs = opts.receiptTimeoutMs ?? 180_000;
+    this.receiptPollMs = opts.receiptPollMs ?? 3_000;
+  }
+
+  // ---------------------------------------------------------------- vault lifecycle
+
+  async hasVault(): Promise<boolean> { return !!(await this.storage.get(STORAGE_KEYS.vault)); }
+
+  async createVault(pass: string): Promise<void> {
+    const c = checkPassphrase(pass);
+    if (!c.ok) fail("WEAK_PASSPHRASE", "passphrase too weak: " + c.problems.join("; "));
+    await withLock("vault", async () => {
+      if (await this.storage.get(STORAGE_KEYS.vault)) fail("VAULT_EXISTS", "a vault already exists; it is never overwritten");
+      await this.createVaultWith(pass, { v: 1, accounts: [], keysChangedAt: null, lastBackupAt: null });
+    });
+  }
+
+  private async createVaultWith(pass: string, data: VaultData): Promise<void> {
+    this.lock();
+    const meta: EnvelopeMeta = { app: "qms-pq-wallet", chainId: this.chainId, writeCounter: 1, updatedAt: now() };
+    const pt = encodeVault(data);
+    try {
+      const { envelope, dek } = await sealNew("qms-pq-vault", pass, pt, meta, this.kdf);
+      const raw = serializeEnvelope(envelope);
+      await this.storage.set(STORAGE_KEYS.vault, raw);
+      if ((await this.storage.get(STORAGE_KEYS.vault)) !== raw) fail("CONCURRENT_WRITE", "vault write could not be confirmed");
+      this.startSession(dek, envelope, data);
+    } finally { zeroize(pt); }
+  }
+
+  async unlock(pass: string): Promise<void> {
+    if (typeof pass !== "string") fail("INVALID_INPUT", "passphrase must be a string");
+    const raw = await this.storage.get(STORAGE_KEYS.vault);
+    if (!raw) fail("NO_VAULT", "no vault exists yet");
+    this.lock();
+    const { envelope, dek, plaintext } = await openWithPass(raw!, "qms-pq-vault", pass);
+    try {
+      if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "vault belongs to another chain");
+      this.startSession(dek, envelope, decodeVault(plaintext, { allowLeaves: false }));
+    } catch (e) { zeroize(dek); throw e; } finally { zeroize(plaintext); }
+  }
+
+  private startSession(dek: Uint8Array, envelope: Envelope, data: VaultData): void {
+    const { data: _d, ...head } = envelope;
+    const macKey = hkdf(sha256, dek, new Uint8Array(0), utf8("qms-pq-leaf-mac/v1"), 32);
+    this.s = { dek, head, data, macKey, leaves: new LeafStore(this.storage, macKey), trees: new Map(), synced: new Set() };
+  }
+
+  /** Wipes the DEK, every seed and every cached tree. Strings (e.g. the passphrase the caller holds) cannot be wiped by JS. */
+  lock(): void {
+    const s = this.s;
+    this.s = null;
+    if (!s) return;
+    zeroize(s.dek, s.macKey);
+    for (const t of s.trees.values()) zeroize(t.nodes);
+    s.trees.clear();
+    s.synced.clear();
+    s.leaves.close();
+    wipeVault(s.data);
+  }
+
+  isLocked(): boolean { return this.s === null; }
+
+  private session(): Session {
+    if (!this.s) throw new WalletError("LOCKED", "wallet is locked");
+    return this.s;
+  }
+
+  private async persistVault(): Promise<void> {
+    const s = this.session();
+    await withLock("vault", async () => {
+      const head = { ...s.head, meta: { ...s.head.meta, writeCounter: s.head.meta.writeCounter + 1, updatedAt: now() } };
+      const pt = encodeVault(s.data);
+      try {
+        const env = await sealData(head, s.dek, pt);
+        const raw = serializeEnvelope(env);
+        await this.storage.set(STORAGE_KEYS.vault, raw);
+        if ((await this.storage.get(STORAGE_KEYS.vault)) !== raw) fail("CONCURRENT_WRITE", "vault write could not be confirmed");
+        s.head = head;
+      } finally { zeroize(pt); }
+    });
+  }
+
+  // ---------------------------------------------------------------- accounts
+
+  private acct(id: string): AccountRecord {
+    const a = this.session().data.accounts.find((x) => x.id === id);
+    if (!a) throw new WalletError("NOT_FOUND", "no account with id " + String(id));
+    return a;
+  }
+
+  private backupStale(): boolean {
+    const d = this.session().data;
+    return d.keysChangedAt !== null && (d.lastBackupAt === null || Date.parse(d.lastBackupAt) < Date.parse(d.keysChangedAt));
+  }
+
+  private info(a: AccountRecord): AccountInfo {
+    const act = a.keys.find((k) => k.status === "active")!;
+    return { id: a.id, label: a.label, address: a.address, epoch: act.epoch, createdAt: a.createdAt, pendingRotation: a.keys.some((k) => k.status === "pending"), backupStale: this.backupStale(), dailyLimitWei: BigInt(a.dailyLimit) };
+  }
+
+  listAccounts(): AccountInfo[] { return this.session().data.accounts.map((a) => this.info(a)); }
+
+  getAddress(id: string): Address { return this.acct(id).address; }
+
+  private newKey(epoch: number): { key: KeyRecord; tree: LmsTree } {
+    const seed = randomBytes(32), I = randomBytes(16);
+    const tree = buildTree(I, seed, WALLET_LMS, WALLET_LMOTS);
+    const key: KeyRecord = { epoch, I: toHex(I), root: toHex(treeRoot(tree)), status: "active", createdAt: now(), seed };
+    return { key, tree };
+  }
+
+  async createAccount(label: string, opts: CreateAccountOptions = {}): Promise<AccountInfo> {
+    const s = this.session();
+    const l = validLabel(label);
+    let dailyLimit: bigint;
+    try { dailyLimit = BigInt(opts.dailyLimitWei ?? DEFAULT_DAILY_LIMIT_WEI); } catch { return fail("INVALID_INPUT", "dailyLimitWei must be an integer"); }
+    if (dailyLimit < 0n || dailyLimit >= 1n << 128n) fail("INVALID_INPUT", "dailyLimitWei out of uint128 range");
+    const { key, tree } = this.newKey(0);
+    const address = predictAccountAddress(key.I, key.root, dailyLimit, 0n);
+    try {
+      const onchain = await this.chain.factoryAddress(key.I, key.root, dailyLimit, 0n);
+      if (onchain !== address) fail("KEY_MISMATCH", "factory reports a different account address; refusing to create the account");
+    } catch (e) { if (e instanceof CoreError && e.code === "KEY_MISMATCH") throw e; }
+    await s.leaves.init(rootKey(key), 0);
+    const a: AccountRecord = {
+      id: bytesToHex(randomBytes(16)), label: l, address, factory: getAddress(PQ_ACCOUNT_FACTORY), salt: "0", dailyLimit: dailyLimit.toString(),
+      createdAt: now(), keys: [key],
+    };
+    s.data.accounts.push(a);
+    s.data.keysChangedAt = now();
+    s.trees.set(rootKey(key), tree);
+    s.synced.add(rootKey(key));
+    await this.persistVault();
+    return this.info(a);
+  }
+
+  /**
+   * The factory call that deploys the account (permissionless; the address commits to key and limit). Use it to
+   * deploy from any funded EOA when the bundler cannot take the ~3.7M-gas deployment inside a UserOp.
+   */
+  deploymentCall(id: string): { to: Address; data: Hex; address: Address } {
+    const a = this.acct(id);
+    const k = a.keys.find((x) => x.epoch === 0)!;
+    return { to: a.factory, address: a.address, data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [k.I, k.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) };
+  }
+
+  // ---------------------------------------------------------------- leaf state
+
+  async getLeafStatus(id: string): Promise<LeafStatus> {
+    const s = this.session();
+    const a = this.acct(id);
+    const k = a.keys.find((x) => x.status === "active")!;
+    const l = await s.leaves.load(rootKey(k));
+    const used = l.state?.next ?? 0;
+    return {
+      used, total: TOTAL_LEAVES, warn: used >= WARN_AT, remaining: Math.max(0, NORMAL_LEAVES - used), normalLimit: NORMAL_LEAVES, reservedLeaves: RESERVED_LEAVES,
+      mustRotate: used >= NORMAL_LEAVES, epoch: k.epoch, pendingRotation: a.keys.some((x) => x.status === "pending"),
+      backupStale: this.backupStale(), state: l.status,
+    };
+  }
+
+  private async scanMaxUsed(address: Address, epoch: number): Promise<number> {
+    const all = Array.from({ length: TOTAL_LEAVES }, (_, q) => q);
+    const used = await this.chain.leafUsage(address, BigInt(epoch), all);
+    if (used.length !== TOTAL_LEAVES) fail("CHAIN", "incomplete leaf usage scan");
+    return used.lastIndexOf(true);
+  }
+
+  /**
+   * Make local leaf state trustworthy before use. Lost or unclear state, and the first use of a key in each unlock
+   * session, are checked against the EntryPoint; anything behind the chain jumps to highest-used + 1 + margin.
+   */
+  private async ensureLeafState(a: AccountRecord, k: KeyRecord, cs: AccountChainState): Promise<LeafState> {
+    const s = this.session();
+    const root = rootKey(k);
+    const l = await s.leaves.load(root);
+    if (l.status === "ok" && s.synced.has(root)) return l.state;
+    const maxUsed = await this.scanMaxUsed(a.address, k.epoch);
+    let target: number | null = null;
+    if (l.status !== "ok") target = Math.max(l.state?.next ?? 0, maxUsed + 1) + this.margin;
+    else if (maxUsed >= l.state.next) target = maxUsed + 1 + this.margin;
+    const st = target === null ? l.state! : await s.leaves.fastForward(root, k.epoch, target);
+    s.synced.add(root);
+    return st;
+  }
+
+  // ---------------------------------------------------------------- key / chain reconciliation
+
+  private async checkChain(): Promise<void> {
+    if (this.chainChecked) return;
+    const id = await this.chain.chainId();
+    if (id !== this.chainId) fail("CHAIN", "RPC is on chain " + id + ", expected QMS Testnet 2 (19480)");
+    this.chainChecked = true;
+  }
+
+  /** The key the chain currently trusts. Promotes a pending key if a rotation landed (e.g. before a crash). */
+  private async reconcile(a: AccountRecord): Promise<{ key: KeyRecord; cs: AccountChainState }> {
+    await this.checkChain();
+    const cs = await this.chain.accountState(a.address);
+    const active = a.keys.find((k) => k.status === "active")!;
+    if (!cs.deployed) {
+      if (active.epoch !== 0) fail("KEY_MISMATCH", "account is not deployed but the wallet's active key is not its initial key");
+      return { key: active, cs };
+    }
+    if (eqHex(cs.root, active.root) && eqHex(cs.I, active.I) && cs.epoch === BigInt(active.epoch)) return { key: active, cs };
+    const next = a.keys.find((k) => k.seed && eqHex(cs.root, k.root) && eqHex(cs.I, k.I) && cs.epoch === BigInt(k.epoch));
+    if (next && next.epoch > active.epoch) {
+      setStatuses(a.keys, next);
+      for (const k of a.keys) if (!k.seed) { const t = this.session().trees.get(rootKey(k)); if (t) { zeroize(t.nodes); this.session().trees.delete(rootKey(k)); } }
+      await this.persistVault();
+      return { key: next, cs };
+    }
+    return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; refusing to sign");
+  }
+
+  private tree(k: KeyRecord): LmsTree {
+    const s = this.session();
+    const root = rootKey(k);
+    let t = s.trees.get(root);
+    if (!t) {
+      if (!k.seed) fail("KEY_MISMATCH", "key material is not available");
+      t = buildTree(hexToBytes(k.I.slice(2)), k.seed!, WALLET_LMS, WALLET_LMOTS);
+      if (!ctEqual(treeRoot(t), hexToBytes(root))) { zeroize(t.nodes); fail("CORRUPTED", "stored seed does not reproduce the key's root"); }
+      s.trees.set(root, t);
+    }
+    return t;
+  }
+
+  /** The only place a signature is made: the leaf must already be durably bound to exactly this message. */
+  private async signBound(k: KeyRecord, q: number, msg: Uint8Array): Promise<Uint8Array> {
+    const s = this.session();
+    await s.leaves.assertBound(rootKey(k), q, bytesToHex(msg));
+    if (!k.seed) fail("KEY_MISMATCH", "key material is not available");
+    const I = hexToBytes(k.I.slice(2));
+    const sig = lmsSignAt(I, k.seed!, this.tree(k), q, msg, WALLET_LMS, WALLET_LMOTS, SIGN_GRIND);
+    if (!lmsVerify({ lmsType: WALLET_LMS.type, lmotsType: WALLET_LMOTS.type, I, root: hexToBytes(k.root.slice(2)) }, msg, sig)) {
+      fail("CORRUPTED", "self-check failed: signature does not verify");
+    }
+    return sig;
+  }
+
+  // ---------------------------------------------------------------- sending
+
+  /** Signs and sends one call from the account, then waits for the receipt (status "pending" if it times out). */
+  async buildAndSend(req: SendRequest): Promise<SendResult> {
+    const { a, callData, to, value } = this.validateCall(req);
+    return this.sendCall(a, callData, "normal", { to, value });
+  }
+
+  /**
+   * Everything up to (not including) leaf reservation: key reconciliation, leaf sync, daily-limit pre-check,
+   * gas estimation and caps. mode: normal = execute(...) on leaves < 1008; keymgmt = propose/cancel/emergency as
+   * top-level callData, any leaf of the current key; finalize = finalizeKeyRotation signed by the pending key.
+   */
+  private async prepare(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }) {
+    const { key: active, cs } = await this.reconcile(a);
+    let key = active;
+    if (mode === "finalize") {
+      const p = a.keys.find((k) => k.status === "pending");
+      if (!p || !cs.deployed || !cs.pending || !eqHex(cs.pending.root, p.root)) fail("KEY_MISMATCH", "the pending key on chain is not this wallet's pending key");
+      key = p!;
+    }
+    const st = await this.ensureLeafState(a, key, cs);
+    const limit = mode === "normal" ? NORMAL_LEAVES : TOTAL_LEAVES;
+    if (st.next >= limit) {
+      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)" : "no leaves left on this key");
+    }
+    if (mode === "normal" && spend && cs.deployed && spend.value > 0n && spend.to !== a.address) {
+      const room = await this.chain.spendRoom(a.address, spend.to);
+      if (!room.allowlisted && spend.value > room.remainingToday) fail("DAILY_LIMIT", "value exceeds today's remaining limit of " + room.remainingToday + " wei; nothing was signed");
+    }
+    const epoch = BigInt(key.epoch);
+    const initial = a.keys.find((k) => k.epoch === 0)!;
+    const deploy = !cs.deployed;
+    const price = await this.bundler.gasPrice();
+    if (price.maxFeePerGas <= 0n || price.maxPriorityFeePerGas > price.maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
+    const draft: UserOperationV07 = {
+      sender: a.address, nonce: nonceForLeaf(epoch, st.next), callData,
+      ...(deploy ? { factory: a.factory, factoryData: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [initial.I, initial.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) } : {}),
+      callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
+      maxFeePerGas: price.maxFeePerGas, maxPriorityFeePerGas: price.maxPriorityFeePerGas, signature: dummySignature(st.next),
+    };
+    const est = await this.bundler.estimate(draft);
+    draft.callGasLimit = (est.callGasLimit * 12n) / 10n + 10_000n;
+    draft.preVerificationGas = (est.preVerificationGas * 11n) / 10n;
+    if (deploy) {
+      const v = (est.verificationGasLimit * 12n) / 10n;
+      draft.verificationGasLimit = v > VERIFICATION_GAS_WITH_DEPLOY ? v : VERIFICATION_GAS_WITH_DEPLOY;
+    }
+    const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
+    if (totalGas > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs " + totalGas + " gas, above the " + MAX_GAS_PER_OP + " cap");
+    // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
+    const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
+    if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
+    return { key, cs, st, draft, deploy, epoch, limit, totalGas };
+  }
+
+  private validateCall(req: SendRequest): { a: AccountRecord; callData: Hex; to: Address; value: bigint } {
+    this.session();
+    if (!req || typeof req !== "object") fail("INVALID_INPUT", "missing request");
+    if (typeof req.to !== "string" || !isAddress(req.to, { strict: false })) fail("INVALID_INPUT", "invalid recipient address");
+    let value: bigint;
+    try { value = BigInt(req.valueWei); } catch { return fail("INVALID_INPUT", "valueWei must be an integer"); }
+    if (value < 0n || value >= 1n << 256n) fail("INVALID_INPUT", "valueWei out of range");
+    const data = req.data ?? "0x";
+    if (!isHex(data, { strict: true }) || data.length % 2 !== 0) fail("INVALID_INPUT", "data must be 0x-prefixed hex bytes");
+    const a = this.acct(req.accountId);
+    const to = getAddress(req.to);
+    if (to === a.address && data !== "0x") fail("INVALID_INPUT", "calls into the account itself are not allowed here; key rotation goes through planRotation/executeRotation");
+    if (to === getAddress(ENTRYPOINT_V07)) fail("INVALID_INPUT", "the EntryPoint is not a call target (PQAccountV2 forbids it)");
+    return { a, to, value, callData: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [to, value, data] }) };
+  }
+
+  /**
+   * Exactly the gas limits and fees buildAndSend would use if called now (same estimate, same margins and caps).
+   * Signs nothing and consumes no leaf. maxCostWei is the most the UserOp can be charged; actual cost is usually lower.
+   */
+  async estimate(req: SendRequest): Promise<GasQuote> {
+    const { a, callData, to, value } = this.validateCall(req);
+    return withLock("account:" + a.address, async () => {
+      const p = await this.prepare(a, callData, "normal", { to, value });
+      return {
+        callGasLimit: p.draft.callGasLimit, verificationGasLimit: p.draft.verificationGasLimit, preVerificationGas: p.draft.preVerificationGas,
+        totalGas: p.totalGas, maxFeePerGas: p.draft.maxFeePerGas, maxPriorityFeePerGas: p.draft.maxPriorityFeePerGas,
+        maxCostWei: p.totalGas * p.draft.maxFeePerGas, deploysAccount: p.deploy, leaf: p.st.next,
+      };
+    });
+  }
+
+  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
+    return withLock("account:" + a.address, async () => {
+      const s = this.session();
+      const { key, st, draft, deploy, epoch, limit } = await this.prepare(a, callData, mode, spend);
+      const root = rootKey(key);
+      let warning: string | undefined;
+      if (mode === "normal" && st.next + 1 >= WARN_AT) {
+        await this.ensurePendingKey(a);
+        warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
+      }
+      const signed = await withLock("leaf:" + root, async () => {
+        const q = await s.leaves.reserve(root, limit);
+        const window = Array.from({ length: Math.min(GUARD_WINDOW, TOTAL_LEAVES - q) }, (_, i) => q + i);
+        const used = await this.chain.leafUsage(a.address, epoch, window);
+        if (used.length !== window.length) fail("CHAIN", "incomplete leaf usage reply");
+        if (used.some(Boolean)) {
+          const maxUsed = await this.scanMaxUsed(a.address, key.epoch);
+          await s.leaves.fastForward(root, key.epoch, maxUsed + 1 + this.margin);
+          fail("ROLLBACK_DETECTED", "local leaf state was behind the chain (restored or rolled back); skipped past used leaves, nothing was signed. Retry.");
+        }
+        const op: UserOperationV07 = { ...draft, nonce: nonceForLeaf(epoch, q), signature: "0x" };
+        const hash = userOpHash(op, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex;
+        const remote = await this.chain.entryPointUserOpHash(packUserOp(op));
+        if (remote.toLowerCase() !== hash) fail("CHAIN", "EntryPoint hash disagrees with the locally computed UserOp hash; nothing was signed");
+        await s.leaves.bind(root, q, hash.slice(2));
+        const sig = await this.signBound(key, q, hexToBytes(hash.slice(2)));
+        op.signature = toHex(sig);
+        return { op, q, hash };
+      });
+
+      const sent = await this.bundler.send(signed.op);
+      if (sent.toLowerCase() !== signed.hash) fail("BUNDLER", "bundler returned a different userOpHash");
+      const base = { userOpHash: signed.hash, leaf: signed.q, epoch: key.epoch, deployedAccount: deploy, warning };
+      const deadline = Date.now() + this.receiptTimeoutMs;
+      while (Date.now() < deadline) {
+        const r = await this.bundler.receipt(signed.hash).catch(() => null);
+        if (r) {
+          return { ...base, status: r.success ? "included" : "reverted", txHash: r.txHash, blockNumber: r.blockNumber, actualGasUsed: r.actualGasUsed, actualGasCost: r.actualGasCost, reason: r.reason } satisfies SendResult;
+        }
+        await sleep(this.receiptPollMs);
+      }
+      return { ...base, status: "pending" } satisfies SendResult;
+    });
+  }
+
+
+  // ---------------------------------------------------------------- rotation
+
+  private async ensurePendingKey(a: AccountRecord): Promise<KeyRecord> {
+    const s = this.session();
+    const existing = a.keys.find((k) => k.status === "pending");
+    if (existing) return existing;
+    const active = a.keys.find((k) => k.status === "active")!;
+    const { key, tree } = this.newKey(active.epoch + 1);
+    key.status = "pending";
+    await s.leaves.init(rootKey(key), key.epoch);
+    a.keys.push(key);
+    s.trees.set(rootKey(key), tree);
+    s.synced.add(rootKey(key));
+    s.data.keysChangedAt = now();
+    await this.persistVault();
+    return key;
+  }
+
+  /**
+   * Generates (once) and persists the next key, and reports where the delayed on-chain rotation stands.
+   * Safe to call any time; it never sends anything.
+   */
+  async planRotation(id: string): Promise<RotationPlan> {
+    const a = this.acct(id);
+    const { cs } = await this.reconcile(a);
+    const pending = await this.ensurePendingKey(a);
+    const active = a.keys.find((k) => k.status === "active")!;
+    const st = await this.getLeafStatus(id);
+    let phase: RotationPhase = "not-proposed";
+    let executeAfter: number | undefined;
+    if (cs.pending) {
+      executeAfter = cs.pending.executeAfter;
+      if (!eqHex(cs.pending.root, pending.root) || !eqHex(cs.pending.I, pending.I)) phase = "foreign-pending";
+      else phase = (await this.chain.latestTimestamp()) >= cs.pending.executeAfter ? "ready" : "proposed";
+    }
+    const emergencyAvailable = cs.deployed && cs.leavesUsed >= EMERGENCY_MIN_LEAVES_USED;
+    const when = executeAfter ? new Date(executeAfter * 1000).toISOString() : "";
+    const summary =
+      phase === "foreign-pending" ? "WARNING: a rotation to a key this wallet does not hold is pending on chain (finalizable after " + when + "). Someone else may hold your key: cancel it now with cancelRotation."
+      : phase === "ready" ? "The new key's delay is over: run executeRotation to activate it."
+      : phase === "proposed" ? "Rotation proposed; the new key can be activated after " + when + "."
+      : st.mustRotate ? "All " + NORMAL_LEAVES + " ordinary one-time keys are used: rotate now (only key management is possible)."
+      : st.warn ? st.used + " of " + st.total + " one-time keys used. Propose a rotation now; it activates after the security delay."
+      : st.used + " of " + st.total + " one-time keys used. No rotation needed yet.";
+    return {
+      accountId: a.id, address: a.address, currentEpoch: active.epoch, nextEpoch: pending.epoch, newI: pending.I, newRoot: pending.root,
+      used: st.used, total: st.total, remaining: st.remaining, warn: st.warn, mustRotate: st.mustRotate, backupStale: st.backupStale,
+      recommended: st.warn || st.mustRotate || phase === "foreign-pending" || phase === "ready",
+      summary, phase, executeAfter, onchainLeavesUsed: cs.leavesUsed, emergencyAvailable,
+    };
+  }
+
+  /**
+   * Drives the PQAccountV2 delayed rotation one step: propose (current key) -> wait securityDelay -> finalize
+   * (signed by the new key at epoch + 1). With emergency: true it uses rotateKeyEmergency, which is immediate but
+   * only allowed once 896 leaves are used on chain. Refuses while the newest backup predates the new key, because
+   * after the rotation an older backup can no longer control the account (allowStaleBackup overrides).
+   */
+  async executeRotation(id: string, opts: { allowStaleBackup?: boolean; emergency?: boolean } = {}): Promise<RotationResult> {
+    const a = this.acct(id);
+    const plan = await this.planRotation(id);
+    if (plan.backupStale && !opts.allowStaleBackup) fail("BACKUP_REQUIRED", "export a new backup first: it must contain the new key before the rotation runs");
+    const out = (phase: RotationResult["phase"], send?: SendResult, executeAfter?: number): RotationResult =>
+      ({ phase, send, txHash: send?.txHash, userOpHash: send?.userOpHash, executeAfter, newEpoch: plan.nextEpoch, newRoot: plan.newRoot });
+    const settle = async (send: SendResult, phase: RotationResult["phase"]) => {
+      if (send.status === "reverted") fail("CHAIN", "the rotation UserOp was included but reverted" + (send.reason ? ": " + send.reason : ""));
+      if (send.status === "included" && phase === "finalized") {
+        const { key } = await this.reconcile(a);
+        if (!eqHex(key.root, plan.newRoot)) fail("KEY_MISMATCH", "rotation was included but the chain does not show the new key");
+      }
+      return send;
+    };
+    if (opts.emergency) {
+      if (!plan.emergencyAvailable) fail("INVALID_INPUT", "emergency rotation needs " + EMERGENCY_MIN_LEAVES_USED + " leaves used on chain (now " + plan.onchainLeavesUsed + ")");
+      const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotateKeyEmergency", args: [plan.newI, plan.newRoot] });
+      return out("finalized", await settle(await this.sendCall(a, data, "keymgmt"), "finalized"));
+    }
+    if (plan.phase === "foreign-pending") fail("ROTATION_PENDING_FOREIGN", "a rotation to a key this wallet does not hold is pending; call cancelRotation first");
+    if (plan.phase === "not-proposed") {
+      const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [plan.newI, plan.newRoot] });
+      const send = await settle(await this.sendCall(a, data, "keymgmt"), "proposed");
+      const { cs } = await this.reconcile(a);
+      return out("proposed", send, cs.pending?.executeAfter);
+    }
+    if (plan.phase === "proposed") return out("waiting", undefined, plan.executeAfter);
+    const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "finalizeKeyRotation", args: [plan.newRoot] });
+    return out("finalized", await settle(await this.sendCall(a, data, "finalize"), "finalized"), plan.executeAfter);
+  }
+
+  /** cancelKeyRotation with the current key (allowed on reserved leaves). Keeps this wallet's planned key for a re-proposal. */
+  async cancelRotation(id: string): Promise<SendResult> {
+    const a = this.acct(id);
+    const { cs } = await this.reconcile(a);
+    if (!cs.pending) fail("INVALID_INPUT", "no rotation is pending on chain");
+    return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "keymgmt");
+  }
+
+  // ---------------------------------------------------------------- backup
+
+  /** Encrypted backup of every account's live keys (active and pending) plus leaf counters. The only recovery path. */
+  async exportBackup(pass: string): Promise<string> {
+    const s = this.session();
+    const c = checkPassphrase(pass);
+    if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak: " + c.problems.join("; "));
+    const leaves: Record<string, LeafSnapshot> = {};
+    for (const a of s.data.accounts) for (const k of a.keys) {
+      if (k.status === "retired") continue;
+      const l = await s.leaves.load(rootKey(k));
+      const signed: Record<string, string> = {};
+      for (const [q, m] of Object.entries(l.state?.signed ?? {})) signed[q] = m;
+      leaves[k.root] = { next: l.state?.next ?? 0, signed };
+    }
+    const at = now();
+    const data: VaultData = {
+      v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves,
+      accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0).map((k) => ({ ...k })) })),
+    };
+    const pt = encodeVault(data);
+    try {
+      const { envelope, dek } = await sealNew("qms-pq-backup", pass, pt, { app: "qms-pq-wallet", chainId: this.chainId, writeCounter: 1, updatedAt: at }, this.kdf);
+      zeroize(dek);
+      s.data.lastBackupAt = at;
+      await this.persistVault();
+      return serializeEnvelope(envelope);
+    } finally { zeroize(pt); }
+  }
+
+  /**
+   * Restores a backup. With no vault yet, it becomes a new vault under the same passphrase; otherwise the vault must
+   * be unlocked and the backup is merged in. Every account is checked on chain first (fails closed if the chain is
+   * unreachable): the leaf counter moves to max(backup, local, highest used on chain + 1) + safety margin.
+   */
+  async importBackup(blob: string, pass: string): Promise<ImportResult> {
+    if (typeof blob !== "string" || typeof pass !== "string") fail("INVALID_INPUT", "backup and passphrase must be strings");
+    const asBackupError = (e: unknown): never => {
+      if (e instanceof CoreError && (e.code === "CORRUPTED" || e.code === "BAD_PASSPHRASE")) throw new CoreError("BAD_BACKUP", "backup rejected: " + e.message);
+      throw e;
+    };
+    try { parseEnvelope(blob, "qms-pq-backup"); } catch (e) { asBackupError(e); }
+    const hasVault = await this.hasVault();
+    if (hasVault && this.isLocked()) fail("LOCKED", "unlock the existing vault before importing into it");
+    let backup: VaultData;
+    try {
+      const { envelope, dek, plaintext } = await openWithPass(blob, "qms-pq-backup", pass);
+      zeroize(dek);
+      try {
+        if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "backup belongs to another chain");
+        backup = decodeVault(plaintext, { allowLeaves: true });
+      } finally { zeroize(plaintext); }
+    } catch (e) { return asBackupError(e); }
+
+    await this.checkChain();
+    const plans: { a: AccountRecord; active: KeyRecord; cs: AccountChainState; maxUsed: number; backupNext: number }[] = [];
+    const skipped: ImportResult["skipped"] = [];
+    for (const a of backup.accounts) {
+      const cs = await this.chain.accountState(a.address);
+      let active: KeyRecord | undefined;
+      if (!cs.deployed) active = a.keys.find((k) => k.epoch === 0 && k.seed);
+      else active = a.keys.find((k) => k.seed && eqHex(k.root, cs.root) && eqHex(k.I, cs.I) && BigInt(k.epoch) === cs.epoch);
+      if (!active) { skipped.push({ address: a.address, reason: "the backup does not hold the key the chain currently trusts for this account" }); continue; }
+      const maxUsed = await this.scanMaxUsed(a.address, active.epoch);
+      plans.push({ a, active, cs, maxUsed, backupNext: backup.leaves?.[active.root]?.next ?? 0 });
+    }
+
+    if (!hasVault) {
+      const c = checkPassphrase(pass);
+      if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak to protect a new vault: " + c.problems.join("; "));
+      await withLock("vault", async () => {
+        if (await this.storage.get(STORAGE_KEYS.vault)) fail("VAULT_EXISTS", "a vault appeared while importing");
+        await this.createVaultWith(pass, { v: 1, accounts: [], keysChangedAt: null, lastBackupAt: null });
+      });
+    }
+    const s = this.session();
+    const imported: ImportResult["imported"] = [];
+    for (const p of plans) {
+      const root = rootKey(p.active);
+      const local = await s.leaves.load(root);
+      const target = Math.max(p.backupNext, local.state?.next ?? 0, p.maxUsed + 1) + this.margin;
+      const st = await s.leaves.fastForward(root, p.active.epoch, target);
+      s.synced.add(root);
+      const existing = s.data.accounts.find((x) => x.address === p.a.address);
+      let rec: AccountRecord;
+      if (existing) {
+        const byRoot = new Map(existing.keys.map((k) => [k.root, k] as const));
+        for (const k of p.a.keys) {
+          const e = byRoot.get(k.root);
+          if (!e) byRoot.set(k.root, k);
+          else if (!e.seed && k.seed) e.seed = k.seed;
+          else zeroize(k.seed);
+        }
+        existing.keys = [...byRoot.values()];
+        rec = existing;
+        s.data.keysChangedAt = now();
+      } else {
+        rec = { ...p.a, id: s.data.accounts.some((x) => x.id === p.a.id) ? bytesToHex(randomBytes(16)) : p.a.id };
+        s.data.accounts.push(rec);
+      }
+      const active = rec.keys.find((k) => k.root === p.active.root)!;
+      setStatuses(rec.keys, active);
+      rec.keys = rec.keys.filter((k) => k.seed || k.epoch === 0);
+      const pend = rec.keys.find((k) => k.status === "pending");
+      if (pend && (await s.leaves.load(rootKey(pend))).status === "missing") await s.leaves.init(rootKey(pend), pend.epoch);
+      imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
+    }
+    if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
+    await this.persistVault();
+    for (const a of backup.accounts) if (!plans.some((p) => p.a === a)) for (const k of a.keys) zeroize(k.seed);
+    return {
+      imported, skipped,
+      warning: "Never keep signing from another device that holds the same backup: two signers sharing one LMS key can reuse a one-time leaf.",
+    };
+  }
+}
