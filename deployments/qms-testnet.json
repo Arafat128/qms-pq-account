@@ -165,5 +165,108 @@
       "entryPointSimulationsV7": "0xF9eF0B236f3B3152eBB1E303b8665ffCE3109174",
       "pimlicoSimulations": "0xB27a55727307Fd15F356a6C21b1836DDed12cF62"
     }
+  },
+  "v2": {
+    "chainId": 19480,
+    "entryPoint": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    "factory": {
+      "address": "0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b",
+      "tx": "0xc51bc5ec6238dbb1ace1baf48f2816a33840c2ce66608299e63b5c714d7b24f9",
+      "block": 139801,
+      "gasUsed": 4247893,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "account": {
+      "address": "0xe4D006400f51140308AfCa064e7a9cDB621938A7",
+      "factory": "0xC376032e9F2Daa9ad0813c6C3D8e2306744B5B3b",
+      "salt": "0",
+      "dailyLimitWei": "50000000000000000",
+      "deployTx": "0xae30f155e738ce9f4aa201944e99ade1bdb4b6b0b15e3a7eb78a43220a48ccbc",
+      "block": 139804,
+      "gasUsed": 3715181,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "lmsPublicKey": {
+      "I": "0xb18ac610968bce5934cc0ae343aa9c12",
+      "root": "0x041a25599f974f0656ca88d263e8ce40d9349ec2373826b68d16cc1579896ead",
+      "publicKey": "0x0000000600000003b18ac610968bce5934cc0ae343aa9c12041a25599f974f0656ca88d263e8ce40d9349ec2373826b68d16cc1579896ead"
+    },
+    "keyDir": "signer/keys/qms-testnet-v2 (gitignored)",
+    "funding": {
+      "tx": "0x74d28fa92469a0ccb9c688255264f4fbf1afa79506efc922adf2823f61585a3d",
+      "amount": "0.03"
+    },
+    "userOps": [
+      {
+        "label": "transfer 0.001 QMS to the deployer",
+        "via": "bundler",
+        "leaf": 0,
+        "epoch": 0,
+        "nonce": "0x0",
+        "userOpHash": "0x2d95eb4489ce83235e671f696f79760f4eb20f09611f49682629f861977319d1",
+        "tx": "0xc6d099c74e035d6f2aa48317733eedd473d052d95a3fcb72673ce1a099097d57",
+        "block": 139806,
+        "receiptGasUsed": 311705,
+        "userOpActualGasUsed": 328848,
+        "actualGasCostWei": "32884802301936",
+        "success": true,
+        "verificationGasLimit": 320000,
+        "at": "2026-12-16T10:31:23.188Z"
+      },
+      {
+        "label": "transfer 0.001 QMS to the deployer",
+        "via": "bundler",
+        "leaf": 1,
+        "epoch": 0,
+        "nonce": "0x10000000000000000",
+        "userOpHash": "0xb9d4be42311a5ff23499e6da2a4d68d1473ccf6de3a3dd2d6b1b6be9c717f2e3",
+        "tx": "0x206ac03c69b7d2fb21746812669358dbf4d4e81f37ca5a84e5ac817a41cdbf36",
+        "block": 139810,
+        "receiptGasUsed": 283869,
+        "userOpActualGasUsed": 301320,
+        "actualGasCostWei": "30132002109240",
+        "success": true,
+        "verificationGasLimit": 320000,
+        "at": "2026-12-16T10:32:08.147Z"
+      }
+    ],
+    "state": {
+      "keyEpoch": 0,
+      "leavesUsed": 2,
+      "spentTodayWei": "2000000000000000",
+      "dailyLimitWei": "50000000000000000",
+      "securityDelaySeconds": 172800,
+      "gasCostCapGwei": 10000000,
+      "balanceWei": "27921396894040600",
+      "at": "2026-12-16T10:32:08.263Z"
+    },
+    "gas": {
+      "validateUserOp": {
+        "source": "gas-report/validate-v1-v2.json (forge --isolate, N=32, signer grind 256)",
+        "v1Mean": 139683,
+        "v2Mean": 145290,
+        "deltaMean": 5607,
+        "v1Range": [
+          132419,
+          144454
+        ],
+        "v2Range": [
+          138026,
+          150061
+        ],
+        "v2WorstCaseEstimate": 298000
+      },
+      "transferReceipt": {
+        "v1SteadyState": 264934,
+        "v2FirstOp": 311705,
+        "v2SteadyState": 283869,
+        "note": "first V2 op also paid the account's first EntryPoint deposit and first spend-window write"
+      },
+      "deployment": {
+        "factory": 4247893,
+        "account": 3715181
+      },
+      "recommendedVerificationGasLimit": 320000
+    }
   }
 }
