@@ -22,8 +22,32 @@ const noMockCore = (): Plugin => ({
   },
 });
 
+
+// R5: a production build must contain no dynamic code execution and no remote scripts. Fails the build otherwise.
+const REMOTE_CODE: [string, RegExp][] = [
+  ["eval(", /(?<![\w$.])eval\s*\(/],
+  ["new Function", /\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*["'\`]/],
+  ["remote import", /\bimport\s*\(\s*["'\`](?:https?:)?\/\//],
+  ["remote static import", /(?:^|[;\s}])(?:import|export)\b[^;\n]*\bfrom\s*["'](?:https?:)?\/\//],
+  ["importScripts", /\bimportScripts\s*\(/],
+  ["remote script tag", /<script\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i],
+];
+const noRemoteCode = (): Plugin => ({
+  name: "qms-no-remote-code",
+  apply: "build",
+  generateBundle(_, bundle) {
+    for (const f of Object.values(bundle)) {
+      const code = f.type === "chunk" ? f.code : typeof f.source === "string" ? f.source : "";
+      for (const [name, re] of REMOTE_CODE) {
+        const m = re.exec(code);
+        if (m) this.error("Remote or dynamic code (" + name + ") in " + f.fileName + ": " + code.slice(Math.max(0, m.index - 40), m.index + 60).replace(/\s+/g, " "));
+      }
+    }
+  },
+});
+
 export default defineConfig({
-  plugins: [react(), noMockCore()],
+  plugins: [react(), noMockCore(), noRemoteCode()],
   base: "/",
   build: {
     outDir: "dist",
