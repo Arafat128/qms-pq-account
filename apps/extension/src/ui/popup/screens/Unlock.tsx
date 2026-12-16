@@ -37,7 +37,7 @@ export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s
       <div className="stack w100">
         <PassInput label="Passphrase" value={pass} onChange={setPass} autoFocus testId="unlock-pass" />
         {error && <p className="err" role="alert" data-testid="unlock-error">{error}</p>}
-        {busy && <KdfBar value={state.kdfProgress} />}
+        <KdfBar active={busy} />
         {wait > 0 && <p className="err">Too many attempts. Try again in {wait}s.</p>}
         <Button type="submit" icon="unlock" busy={busy} disabled={!pass || wait > 0} data-testid="unlock">Unlock</Button>
       </div>

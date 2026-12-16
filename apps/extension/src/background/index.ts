@@ -1,6 +1,6 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus } from "../core";
 import { fetchChainId } from "../core/chain";
-import { CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
+import { CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
   parseRequest, type ActivityItem, type LeafView, type Request, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
@@ -30,7 +30,19 @@ const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl:
 
 // Argon2id runs in 25 ms slices inside this worker; the UI polls getState and shows this progress.
 const kdf = { fraction: 1, at: 0 };
-const onKdfProgress = (f: number) => { kdf.fraction = f; kdf.at = Date.now(); };
+const kdfPorts = new Set<chrome.runtime.Port>();
+let kdfPostedAt = 0;
+const onKdfProgress = (f: number) => {
+  kdf.fraction = f; kdf.at = Date.now();
+  if (f < 1 && kdf.at - kdfPostedAt < 100) return;
+  kdfPostedAt = kdf.at;
+  for (const p of kdfPorts) { try { p.postMessage({ kdf: f }); } catch { kdfPorts.delete(p); } }
+};
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== KDF_PORT || port.sender?.id !== chrome.runtime.id) { port.disconnect(); return; }
+  kdfPorts.add(port);
+  port.onDisconnect.addListener(() => kdfPorts.delete(port));
+});
 const kdfProgress = () => (kdf.fraction < 1 && Date.now() - kdf.at < 3000 ? Math.max(0, Math.min(1, kdf.fraction)) : null);
 
 const deps = { storage: new ChromeStorageAdapter(chrome.storage.local, "core:"), network, onKdfProgress };
@@ -234,6 +246,7 @@ const handlers: Handlers = {
 
   async reviewSend({ to, amount }) {
     const id = await activeAccountId();
+    if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
     const check = validateAddress(to);
     if (!check.ok) throw new UserError("BAD_ADDRESS", check.error);
     const valueWei = parseAmount(amount);

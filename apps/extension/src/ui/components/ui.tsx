@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { scorePassphrase } from "../../shared/passphrase";
 import { chunkAddress } from "../../shared/validate";
+import { KDF_PORT } from "../../shared/constants";
 import { copyWithAutoClear } from "../clipboard";
 import { Icon, type IconName } from "./Icon";
 
@@ -134,9 +135,16 @@ export function Countdown({ until, chainTime }: { until: number; chainTime: numb
   return <span className="mono" data-testid="countdown">{text}</span>;
 }
 
-/** Argon2id progress while the passphrase is being stretched in the background worker. */
-export function KdfBar({ value }: { value: number | null | undefined }) {
-  if (value === null || value === undefined) return null;
+/** Argon2id progress while the passphrase is being stretched; the background worker pushes it over a runtime port. */
+export function KdfBar({ active }: { active: boolean }) {
+  const [value, setValue] = useState<number | null>(null);
+  useEffect(() => {
+    if (!active) { setValue(null); return; }
+    const port = chrome.runtime.connect({ name: KDF_PORT });
+    port.onMessage.addListener((m: { kdf?: unknown }) => { if (typeof m?.kdf === "number") setValue(m.kdf >= 1 ? null : m.kdf); });
+    return () => port.disconnect();
+  }, [active]);
+  if (value === null) return null;
   const p = Math.round(value * 100);
   return (
     <div className="stack-sm" data-testid="kdf-progress" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100}>

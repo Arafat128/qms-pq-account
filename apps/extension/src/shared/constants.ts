@@ -17,3 +17,6 @@ export const txUrl = (hash: string) => `${EXPLORER_URL}/tx/${hash}`;
 export const addressUrl = (address: string) => `${EXPLORER_URL}/address/${address}`;
 export const DEFAULT_DAILY_LIMIT_QMS = "0.1";
 export const MAX_DAILY_LIMIT_WEI = 1_000_000n * 10n ** 18n;
+
+/** Runtime port name the background uses to stream Argon2id progress to an open page. */
+export const KDF_PORT = "kdf-progress";

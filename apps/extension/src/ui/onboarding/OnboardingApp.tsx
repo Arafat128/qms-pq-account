@@ -45,7 +45,7 @@ export function OnboardingApp() {
         {progress > 0 && <Stepper current={progress} />}
         <div className="panel" key={step}>
           {step === "welcome" && <Welcome onCreate={() => setStep("create")} onRestore={() => setStep("restore")} />}
-          {step === "create" && <Create progress={state.kdfProgress} onBack={() => setStep("welcome")} onCreated={(s) => { setState(s); setStep("backup"); }} />}
+          {step === "create" && <Create onBack={() => setStep("welcome")} onCreated={(s) => { setState(s); setStep("backup"); }} />}
           {step === "backup" && <BackupStep state={state} onState={setState} onDone={(s) => { setState(s); setStep("done"); }} />}
           {step === "done" && <Done minutes={state.autoLockMinutes} />}
           {step === "restore" && <Restore state={state} onBack={() => setStep(state.hasVault ? "done" : "welcome")} onRestored={(s) => { setState(s); setStep("done"); }} />}
@@ -107,7 +107,7 @@ function Checklist({ items }: { items: [boolean, string][] }) {
   );
 }
 
-function Create({ onBack, onCreated, progress }: { onBack: () => void; onCreated: (s: StateView) => void; progress: number | null }) {
+function Create({ onBack, onCreated }: { onBack: () => void; onCreated: (s: StateView) => void }) {
   const [pass, setPass] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -137,7 +137,7 @@ function Create({ onBack, onCreated, progress }: { onBack: () => void; onCreated
       <PassInput label="Passphrase" value={pass} onChange={setPass} autoFocus testId="create-pass" placeholder="Four or more random words work well" />
       <StrengthMeter value={pass} />
       <PassInput label="Confirm passphrase" value={confirm} onChange={setConfirm} testId="create-confirm" />
-      {busy && <KdfBar value={progress} />}
+      <KdfBar active={busy} />
       <Checklist items={[[pass.length >= MIN_PASSPHRASE_LENGTH, `At least ${MIN_PASSPHRASE_LENGTH} characters`], [strong, "Rated Strong or better"], [match, "Both entries match"]]} />
       {error && <p className="err" role="alert">{error}</p>}
       <div className="btn-row">
@@ -230,7 +230,7 @@ function BackupStep({ state, onState, onDone }: { state: StateView; onState: (s:
           <StrengthMeter value={pass} />
           <PassInput label="Confirm backup passphrase" value={confirm} onChange={setConfirm} testId="backup-confirm" />
           {error && <p className="err" role="alert">{error}</p>}
-          {busy && <KdfBar value={state.kdfProgress} />}
+          <KdfBar active={busy} />
           <Button icon="download" busy={busy} disabled={!strong || !match} onClick={exportNow} data-testid="backup-download">Download encrypted backup</Button>
           <p className="micro">The file is encrypted with this passphrase before it's saved.</p>
         </>
@@ -318,7 +318,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
         <input ref={input} type="file" accept="application/json,.json" hidden onChange={(e) => void readFile(e.target.files?.[0])} data-testid="restore-file" />
       </div>
       <PassInput label="Backup passphrase" value={pass} onChange={(v) => { setPass(v); setError(null); }} testId="restore-pass" />
-      {busy && <KdfBar value={state.kdfProgress} />}
+      <KdfBar active={busy} />
       {error && <p className="err" role="alert" data-testid="restore-error">{error}</p>}
       <div className="btn-row">
         <Button type="button" variant="ghost" icon="back" onClick={onBack}>Back</Button>
