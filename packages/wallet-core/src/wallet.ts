@@ -540,8 +540,8 @@ export class WalletCore {
   }
 
   /**
-   * D-01: the cancel-only leaf for a cancel once the counter has reached 1016. The lowest leaf in 1016..1023 that is
-   * unused on chain and not bound to any message by this wallet, even below the counter: a thief that spent 1023 must
+   * D-01: the cancel-only leaf for a cancel once the counter has reached 1016. A leaf in 1016..1023 that is unused on
+   * chain and not bound to any message by this wallet, even below the counter: a thief that spent 1023 must
    * not leave the owner unable to cancel after a resync or restore jumped the counter past 1024. Such a leaf can only
    * ever carry a cancel, so a skipped one is safe to use.
    */
@@ -549,9 +549,12 @@ export class WalletCore {
     const qs = Array.from({ length: CANCEL_ONLY_LEAVES }, (_, i) => CANCEL_ONLY_LEAVES_START + i);
     const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
-    const q = qs.find((x, i) => !used[i] && st.signed[x] === undefined);
-    if (q === undefined) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
-    return q!;
+    const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined);
+    if (!free.length) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
+    // R4-09: in order at or above the counter; below it (skipped by a resync or restore, where another device may have
+    // a cancel in flight on the lowest one) pick at random, so two devices rarely choose the same leaf.
+    const ahead = free.filter((x) => x >= st.next);
+    return ahead.length ? ahead[0] : free[randomBelow(free.length)];
   }
 
   // ---------------------------------------------------------------- key / chain reconciliation
