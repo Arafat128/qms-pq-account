@@ -1,0 +1,28 @@
+{
+  "name": "@qms-pq/wallet-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser-safe core for the QMS post-quantum (LMS) ERC-4337 wallet: encrypted vault, write-ahead leaf state, rotation, backup, UserOp signing",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "live": "node scripts/live-check.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.0",
+    "viem": "2.58.13"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "fast-check": "4.11.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}
