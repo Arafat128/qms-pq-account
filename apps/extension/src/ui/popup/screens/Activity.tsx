@@ -13,6 +13,9 @@ const ago = (t: number) => {
   return new Date(t).toLocaleDateString();
 };
 
+const TITLES: Record<ActivityItem["kind"], string> = { send: "Sent", rotation: "Key rotated", "rotation-proposed": "Key rotation proposed", "rotation-cancelled": "Key rotation cancelled" };
+const SUBTITLES: Record<ActivityItem["kind"], string> = { send: "", rotation: "New LMS key active", "rotation-proposed": "Activates after the security delay", "rotation-cancelled": "Pending key change removed" };
+
 export function Activity() {
   const [items, setItems] = useState<ActivityItem[] | null>(null);
   useEffect(() => { api({ type: "getActivity" }).then(setItems, () => setItems([])); }, []);
@@ -28,12 +31,12 @@ export function Activity() {
       )}
       <ul className="activity" data-testid="activity-list">
         {items?.map((it) => (
-          <li key={it.txHash}>
-            <a href={txUrl(it.txHash)} target="_blank" rel="noopener noreferrer" className="act-item">
-              <span className={`act-icon ${it.kind}`}><Icon name={it.kind === "send" ? "send" : "refresh"} size={16} /></span>
+          <li key={it.userOpHash ?? it.txHash ?? String(it.at)}>
+            <a href={it.txHash ? txUrl(it.txHash) : EXPLORER_URL} target="_blank" rel="noopener noreferrer" className="act-item">
+              <span className={`act-icon ${it.kind === "send" ? "send" : "rotation"}`}><Icon name={it.kind === "send" ? "send" : "refresh"} size={16} /></span>
               <span className="act-main">
-                <strong>{it.kind === "send" ? "Sent" : "Key rotated"}</strong>
-                <span className="muted">{it.kind === "send" && it.to ? `To ${shortAddress(it.to)}` : "New LMS key active"} · {ago(it.at)}</span>
+                <strong>{TITLES[it.kind]}{it.status && it.status !== "included" ? ` (${it.status})` : ""}</strong>
+                <span className="muted">{it.kind === "send" && it.to ? `To ${shortAddress(it.to)}` : SUBTITLES[it.kind]} · {ago(it.at)}</span>
               </span>
               <span className="act-amt mono">{it.kind === "send" ? `−${formatUnits(BigInt(it.valueWei), 4)}` : ""}<Icon name="external" size={12} /></span>
             </a>

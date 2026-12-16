@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AccountSummary } from "../../../shared/messages";
-import { shortAddress } from "../../../shared/validate";
+import { parseAmount, shortAddress } from "../../../shared/validate";
+import { DEFAULT_DAILY_LIMIT_QMS } from "../../../shared/constants";
 import { api, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { Button } from "../../components/ui";
@@ -10,6 +11,8 @@ export function Accounts({ onChange }: { onChange: () => void }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [label, setLabel] = useState("");
+  const [limit, setLimit] = useState(DEFAULT_DAILY_LIMIT_QMS);
+  const limitOk = (() => { const w = parseAmount(limit.trim()); return w !== null && w > 0n; })();
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => setList(await api({ type: "listAccounts" })), []);
@@ -19,7 +22,7 @@ export function Accounts({ onChange }: { onChange: () => void }) {
     setError(null);
     try { await fn(); await load(); onChange(); } catch (e) { setError(errorText(e)); }
   };
-  const add = (e: FormEvent) => { e.preventDefault(); if (label.trim()) void run(async () => { await api({ type: "createAccount", label: label.trim() }); setLabel(""); setAdding(false); }); };
+  const add = (e: FormEvent) => { e.preventDefault(); if (label.trim()) void run(async () => { await api({ type: "createAccount", label: label.trim(), dailyLimit: limit.trim() }); setLabel(""); setLimit(DEFAULT_DAILY_LIMIT_QMS); setAdding(false); }); };
   const rename = (e: FormEvent, id: string) => { e.preventDefault(); if (draft.trim()) void run(async () => { await api({ type: "renameAccount", id, label: draft.trim() }); setEditing(null); }); };
 
   return (
@@ -53,9 +56,14 @@ export function Accounts({ onChange }: { onChange: () => void }) {
             <span className="field-label">Account name</span>
             <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={32} placeholder="e.g. Savings" autoFocus data-testid="new-account-label" />
           </label>
+          <label className="field">
+            <span className="field-label">Daily sending limit (QMS)</span>
+            <input className="mono" value={limit} onChange={(e) => setLimit(e.target.value.replace(",", "."))} inputMode="decimal" data-testid="new-account-limit" />
+            <span className="micro">Built into the account's address. Raising it later takes the 48-hour security delay; lowering is instant.</span>
+          </label>
           <div className="btn-row">
             <Button type="button" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
-            <Button type="submit" icon="plus" disabled={!label.trim()} data-testid="create-account">Create</Button>
+            <Button type="submit" icon="plus" disabled={!label.trim() || !limitOk} data-testid="create-account">Create</Button>
           </div>
         </form>
       ) : (

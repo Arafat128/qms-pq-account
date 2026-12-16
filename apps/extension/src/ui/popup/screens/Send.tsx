@@ -137,6 +137,12 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
         <div className="divider" />
         <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 6)} QMS</strong>} mono />
       </div>
+      {review.deploysAccount && (
+        <Notice tone="info" title="First send deploys your account" icon="atom">
+          This transaction also creates your smart account on chain, so the fee is higher than usual (about 4M gas). Later sends cost about 0.3M.
+        </Notice>
+      )}
+      {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {review.insufficient && <Notice tone="danger" title="Insufficient balance">Your balance doesn't cover the amount plus the maximum network fee.</Notice>}
       {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
       <div className="btn-row">
@@ -154,12 +160,14 @@ export function Sent({ sent, review, nav }: { sent: SentView; review: ReviewView
   return (
     <div className="screen stack sent">
       <div className="success-badge"><Icon name="check" size={34} /></div>
-      <h2 className="center-text" data-testid="sent-title">Submitted to the bundler</h2>
-      <p className="lead center-text">{formatUnits(BigInt(review.valueWei), 18)} QMS signed with LMS key #{sent.leaf}.</p>
+      <h2 className="center-text" data-testid="sent-title">{sent.status === "included" ? "Confirmed on chain" : sent.status === "reverted" ? "Included, but the call failed" : "Waiting for inclusion"}</h2>
+      <p className="lead center-text">{formatUnits(BigInt(review.valueWei), 18)} QMS signed with LMS key #{sent.leaf}.{sent.deployedAccount ? " Your account is now deployed." : ""}</p>
+      {sent.status === "reverted" && <Notice tone="danger" title="The transfer did not go through">The UserOp was included and its key is used, but the call reverted. No QMS moved except the network fee.</Notice>}
+      {sent.status === "pending" && <Notice tone="warn" title="Not included yet">The bundler accepted it but no receipt arrived within 3 minutes. Check Activity later; don't send it again from another device.</Notice>}
       <div className="card tight">
-        <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />
+        {sent.txHash && <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono" data-testid="sent-tx">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />}
         <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />
-        <Row k="Copy hash" v={<CopyButton value={sent.txHash} compact />} />
+        <Row k="Copy hash" v={<CopyButton value={sent.txHash ?? sent.userOpHash} compact />} />
       </div>
       <div className="grow" />
       <Button onClick={() => nav({ name: "activity" })} variant="soft" icon="activity">View activity</Button>

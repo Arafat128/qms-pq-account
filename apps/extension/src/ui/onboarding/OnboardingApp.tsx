@@ -6,7 +6,7 @@ import { api, errorText } from "../api";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { Logo } from "../components/Logo";
-import { Button, Notice, PassInput, StrengthMeter } from "../components/ui";
+import { Button, KdfBar, Notice, PassInput, StrengthMeter } from "../components/ui";
 
 type Step = "welcome" | "create" | "backup" | "done" | "restore";
 const INITIAL_HASH = location.hash.replace("#", "");
@@ -45,7 +45,7 @@ export function OnboardingApp() {
         {progress > 0 && <Stepper current={progress} />}
         <div className="panel" key={step}>
           {step === "welcome" && <Welcome onCreate={() => setStep("create")} onRestore={() => setStep("restore")} />}
-          {step === "create" && <Create onBack={() => setStep("welcome")} onCreated={(s) => { setState(s); setStep("backup"); }} />}
+          {step === "create" && <Create progress={state.kdfProgress} onBack={() => setStep("welcome")} onCreated={(s) => { setState(s); setStep("backup"); }} />}
           {step === "backup" && <BackupStep state={state} onState={setState} onDone={(s) => { setState(s); setStep("done"); }} />}
           {step === "done" && <Done minutes={state.autoLockMinutes} />}
           {step === "restore" && <Restore state={state} onBack={() => setStep(state.hasVault ? "done" : "welcome")} onRestored={(s) => { setState(s); setStep("done"); }} />}
@@ -107,7 +107,7 @@ function Checklist({ items }: { items: [boolean, string][] }) {
   );
 }
 
-function Create({ onBack, onCreated }: { onBack: () => void; onCreated: (s: StateView) => void }) {
+function Create({ onBack, onCreated, progress }: { onBack: () => void; onCreated: (s: StateView) => void; progress: number | null }) {
   const [pass, setPass] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -137,6 +137,7 @@ function Create({ onBack, onCreated }: { onBack: () => void; onCreated: (s: Stat
       <PassInput label="Passphrase" value={pass} onChange={setPass} autoFocus testId="create-pass" placeholder="Four or more random words work well" />
       <StrengthMeter value={pass} />
       <PassInput label="Confirm passphrase" value={confirm} onChange={setConfirm} testId="create-confirm" />
+      {busy && <KdfBar value={progress} />}
       <Checklist items={[[pass.length >= MIN_PASSPHRASE_LENGTH, `At least ${MIN_PASSPHRASE_LENGTH} characters`], [strong, "Rated Strong or better"], [match, "Both entries match"]]} />
       {error && <p className="err" role="alert">{error}</p>}
       <div className="btn-row">
@@ -229,6 +230,7 @@ function BackupStep({ state, onState, onDone }: { state: StateView; onState: (s:
           <StrengthMeter value={pass} />
           <PassInput label="Confirm backup passphrase" value={confirm} onChange={setConfirm} testId="backup-confirm" />
           {error && <p className="err" role="alert">{error}</p>}
+          {busy && <KdfBar value={state.kdfProgress} />}
           <Button icon="download" busy={busy} disabled={!strong || !match} onClick={exportNow} data-testid="backup-download">Download encrypted backup</Button>
           <p className="micro">The file is encrypted with this passphrase before it's saved.</p>
         </>
@@ -273,7 +275,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
   const [drag, setDrag] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const replacing = state.hasVault;
+  const merging = state.hasVault;
 
   const readFile = async (f: File | undefined) => {
     setError(null);
@@ -289,7 +291,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
     setBusy(true);
     setError(null);
     try {
-      const s = await api({ type: "importBackup", blob, passphrase: pass, replace: replacing });
+      const s = await api({ type: "importBackup", blob, passphrase: pass, merge: merging });
       setPass("");
       onRestored(s);
     } catch (err) {
@@ -302,7 +304,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
     <form className="stack" onSubmit={submit} data-testid="restore">
       <h2 className="h2">Restore from backup</h2>
       <p className="lead">Choose your encrypted backup file and enter its passphrase. The wallet will use that passphrase to unlock from now on.</p>
-      {replacing && (
+      {merging && (
         <Notice tone="danger" title="This replaces the wallet in this browser">
           {state.locked || !state.backupDone ? "Unlock and back up the current wallet first." : "Make sure the current wallet is backed up. Its keys will be removed from this browser."}
           <label className="check"><input type="checkbox" checked={replaceOk} onChange={(e) => setReplaceOk(e.target.checked)} /><span>I understand</span></label>
@@ -315,10 +317,11 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
         <input ref={input} type="file" accept="application/json,.json" hidden onChange={(e) => void readFile(e.target.files?.[0])} data-testid="restore-file" />
       </div>
       <PassInput label="Backup passphrase" value={pass} onChange={(v) => { setPass(v); setError(null); }} testId="restore-pass" />
+      {busy && <KdfBar value={state.kdfProgress} />}
       {error && <p className="err" role="alert" data-testid="restore-error">{error}</p>}
       <div className="btn-row">
         <Button type="button" variant="ghost" icon="back" onClick={onBack}>Back</Button>
-        <Button type="submit" icon="upload" busy={busy} disabled={!blob || !pass || (replacing && !replaceOk)} data-testid="restore-submit">Restore wallet</Button>
+        <Button type="submit" icon="upload" busy={busy} disabled={!blob || !pass || (merging && !replaceOk)} data-testid="restore-submit">Restore wallet</Button>
       </div>
     </form>
   );

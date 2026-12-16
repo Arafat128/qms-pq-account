@@ -1,5 +1,4 @@
 import type { ChainReader, CoreNetwork, Hex } from "./types";
-import { mockLedger } from "./mockCore";
 
 async function rpc<T>(url: string, method: string, params: unknown[]): Promise<T> {
   const res = await fetch(url, {
@@ -34,11 +33,4 @@ export class RpcChain implements ChainReader {
 
 export async function fetchChainId(rpcUrl: string): Promise<number> {
   return Number(hexQuantity(await rpc(rpcUrl, "eth_chainId", [])));
-}
-
-export class MockChain implements ChainReader {
-  async getBalance(address: Hex) { return mockLedger.balanceOf(address); }
-  async getGasPrice() { return 1_000_000_000n; }
-  async isContract() { return false; }
-  async getChainId() { return 19480; }
 }

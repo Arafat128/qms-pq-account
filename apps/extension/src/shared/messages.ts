@@ -7,7 +7,7 @@ export type Request =
   | { type: "lock" }
   | { type: "activity" }
   | { type: "listAccounts" }
-  | { type: "createAccount"; label: string }
+  | { type: "createAccount"; label: string; dailyLimit?: string }
   | { type: "renameAccount"; id: string; label: string }
   | { type: "switchAccount"; id: string }
   | { type: "getAccountView" }
@@ -16,27 +16,46 @@ export type Request =
   | { type: "getActivity" }
   | { type: "exportBackup"; passphrase: string }
   | { type: "confirmBackup" }
-  | { type: "importBackup"; blob: string; passphrase: string; replace: boolean }
-  | { type: "planRotation" }
+  | { type: "importBackup"; blob: string; passphrase: string; merge: boolean }
+  | { type: "getRotation" }
   | { type: "executeRotation" }
+  | { type: "cancelRotation" }
   | { type: "getSettings" }
   | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string };
 
 export type RequestType = Request["type"];
 
-export interface StateView { hasVault: boolean; locked: boolean; backupDone: boolean; backupStale: boolean; backupAt: number | null; activeAccountId: string | null; autoLockMinutes: number; unlockRetryAt: number }
+export interface StateView {
+  hasVault: boolean; locked: boolean; backupDone: boolean; backupStale: boolean; backupAt: number | null; activeAccountId: string | null;
+  autoLockMinutes: number; unlockRetryAt: number;
+  /** Argon2id progress (0..1) while the passphrase is being stretched, else null. */
+  kdfProgress: number | null;
+  /** This wallet was restored from a backup: only one device may sign with it at a time. */
+  restoredDevice: boolean;
+}
 export interface AccountSummary { id: string; label: string; address: string; active: boolean }
-export interface LeafView { used: number; total: number; warn: boolean }
-export interface AccountView { id: string; label: string; address: string; balanceWei: string | null; leaf: LeafView }
+export interface LeafView { used: number; total: number; warn: boolean; remaining: number; mustRotate: boolean }
+export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending";
+export interface StatusView {
+  deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
+  rotation: { phase: RotationPhase; executeAfter: number | null; chainTime: number };
+}
+export interface AccountView { id: string; label: string; address: string; balanceWei: string | null; leaf: LeafView; status: StatusView | null }
 export interface ReviewView {
   reviewId: string; fromLabel: string; from: string; to: string; valueWei: string; feeWei: string; gasLimit: string; maxFeePerGasWei: string;
-  totalWei: string; balanceWei: string | null; insufficient: boolean; nextLeaf: number; expiresAt: number;
+  totalWei: string; balanceWei: string | null; insufficient: boolean; nextLeaf: number; expiresAt: number; deploysAccount: boolean;
+  remainingTodayWei: string | null;
   warnings: { newRecipient: boolean; contract: boolean; self: boolean };
 }
-export interface SentView { txHash: string; userOpHash: string; leaf: number }
-export interface ActivityItem { kind: "send" | "rotation"; txHash: string; userOpHash: string | null; to: string | null; valueWei: string; leaf: number | null; at: number }
+export type SendStatus = "included" | "reverted" | "pending";
+export interface SentView { txHash: string | null; userOpHash: string; leaf: number; status: SendStatus; deployedAccount: boolean }
+export interface ActivityItem {
+  kind: "send" | "rotation" | "rotation-proposed" | "rotation-cancelled"; txHash: string | null; userOpHash: string | null; to: string | null;
+  valueWei: string; leaf: number | null; at: number; status?: SendStatus;
+}
 export interface BackupView { blob: string; filename: string }
-export interface RotationPlanView { used: number; total: number; remaining: number; recommended: boolean; summary: string }
+export interface RotationView { leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean }
+export interface RotationStepView { phase: "proposed" | "waiting" | "finalized" | "cancelled"; txHash: string | null; executeAfter: number | null }
 export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string }
 
 export interface ResponseMap {
@@ -44,7 +63,7 @@ export interface ResponseMap {
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; confirmBackup: StateView; importBackup: StateView;
-  planRotation: RotationPlanView; executeRotation: { txHash: string };
+  getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView;
   getSettings: SettingsView; updateSettings: SettingsView;
 }
 
@@ -67,16 +86,16 @@ const minutes: Check = (v) => typeof v === "number" && (AUTO_LOCK_OPTIONS as rea
 type Field = { check: Check; optional?: true };
 const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getState: {}, lock: {}, activity: {}, listAccounts: {}, getAccountView: {}, getActivity: {}, confirmBackup: {},
-  planRotation: {}, executeRotation: {}, getSettings: {},
+  getRotation: {}, executeRotation: {}, cancelRotation: {}, getSettings: {},
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
-  createAccount: { label: { check: label } },
+  createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },
   renameAccount: { id: { check: id }, label: { check: label } },
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
   send: { reviewId: { check: reviewId } },
   exportBackup: { passphrase: { check: passphrase } },
-  importBackup: { blob: { check: blob }, passphrase: { check: passphrase }, replace: { check: bool } },
+  importBackup: { blob: { check: blob }, passphrase: { check: passphrase }, merge: { check: bool } },
   updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true } },
 };
 

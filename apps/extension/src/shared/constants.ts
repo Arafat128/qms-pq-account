@@ -15,3 +15,5 @@ export const MAX_ACCOUNTS = 20;
 export const GAS_LIMIT_FALLBACK = 330_000n;
 export const txUrl = (hash: string) => `${EXPLORER_URL}/tx/${hash}`;
 export const addressUrl = (address: string) => `${EXPLORER_URL}/address/${address}`;
+export const DEFAULT_DAILY_LIMIT_QMS = "0.1";
+export const MAX_DAILY_LIMIT_WEI = 1_000_000n * 10n ** 18n;

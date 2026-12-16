@@ -1,4 +1,4 @@
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { scorePassphrase } from "../../shared/passphrase";
 import { chunkAddress } from "../../shared/validate";
 import { copyWithAutoClear } from "../clipboard";
@@ -119,6 +119,29 @@ export function Row({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean })
     <div className="row">
       <span className="row-k">{k}</span>
       <span className={mono ? "row-v mono" : "row-v"}>{v}</span>
+    </div>
+  );
+}
+
+/** Live countdown to a chain timestamp; chainTime is the chain's clock when the data was read. */
+export function Countdown({ until, chainTime }: { until: number; chainTime: number }) {
+  const skew = useMemo(() => chainTime - Date.now() / 1000, [chainTime]);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  const left = Math.max(0, Math.floor(until - (now / 1000 + skew)));
+  const d = Math.floor(left / 86400), h = Math.floor((left % 86400) / 3600), m = Math.floor((left % 3600) / 60), s = left % 60;
+  const text = left === 0 ? "now" : d > 0 ? `${d}d ${h}h ${m}m` : h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+  return <span className="mono" data-testid="countdown">{text}</span>;
+}
+
+/** Argon2id progress while the passphrase is being stretched in the background worker. */
+export function KdfBar({ value }: { value: number | null | undefined }) {
+  if (value === null || value === undefined) return null;
+  const p = Math.round(value * 100);
+  return (
+    <div className="stack-sm" data-testid="kdf-progress" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100}>
+      <div className="bar"><div style={{ width: `${p}%` }} /></div>
+      <span className="micro">Strengthening passphrase (Argon2id, 64 MiB)… {p}%</span>
     </div>
   );
 }

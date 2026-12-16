@@ -13,7 +13,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "live": "node scripts/live-check.ts"
+    "live": "node scripts/live-check.ts",
+    "types": "tsc -p tsconfig.types.json"
   },
   "dependencies": {
     "@noble/hashes": "2.5.0",

@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build",
+    "typecheck": "npm --prefix ../../packages/wallet-core run types && tsc --noEmit",
+    "build": "npm run typecheck && vite build",
     "test": "vitest run",
     "e2e": "node e2e/run.mjs"
   },
@@ -13,6 +13,7 @@
     "@fontsource/inter": "^5.1.0",
     "@fontsource/jetbrains-mono": "^5.1.0",
     "@noble/hashes": "1.8.0",
+    "@qms-pq/wallet-core": "file:../../packages/wallet-core",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

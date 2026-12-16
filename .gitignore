@@ -12,6 +12,9 @@ cache/
 broadcast/
 node_modules/
 web/dist/
+packages/wallet-core/types/
+apps/extension/dist/
+release/
 bundler/*.log
 signer/service*.log
 signer/backups/
