@@ -2,7 +2,10 @@
 // gas caps and B-08, backup RPCs and extra bundlers. Real background worker + real WalletCore over FakeNet.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { boot, FOREIGN, PASS, RECIPIENT } from "./harness";
-import { ENTRYPOINT_V07 } from "@qms-pq/wallet-core";
+import { ACCOUNT_ABI, ENTRYPOINT_V07 } from "@qms-pq/wallet-core";
+import { encodeFunctionData } from "../../../packages/wallet-core/node_modules/viem/_esm/index.js";
+
+const STEAL = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: ["0x00000000000000000000000000000000000000bb", 5n * 10n ** 14n, "0x"] });
 
 const T = 90_000;
 type H = Awaited<ReturnType<typeof boot>>;
@@ -188,5 +191,125 @@ describe("R5 review MED: a planted on-disk watch copy cannot hide a thief's rota
     await h2.ok({ type: "unlock", passphrase: PASS });
     const u = await h2.ok<any>({ type: "checkSecurity" });
     expect(kinds(u)).toEqual(["leaf-burn"]);
+  }, T);
+});
+
+/** The core flags unbound used leaves when it first syncs a key in an unlock session (on the first send attempt). */
+async function relock(h: any) {
+  await h.ok({ type: "lock" });
+  await h.ok({ type: "unlock", passphrase: PASS });
+  await h.alerts();
+}
+
+async function backupDone(h: any) {
+  const first = await h.call({ type: "executeRotation" });
+  expect(first.code).toBe("BACKUP_REQUIRED");
+  await h.ok({ type: "exportBackup", passphrase: PASS });
+  await h.ok({ type: "confirmBackup" });
+}
+
+describe("R5-1 FOREIGN_SIGNER review: acknowledge behind an exact confirm; rotation stays available", () => {
+  it("pauses sends after a foreign key use, lists it, and resumes only after the exact list is confirmed", async () => {
+    const h = await boot(); await h.setup();
+    await h.thief(700, STEAL);
+    await relock(h);
+    const s = await h.send();
+    expect(s.code).toBe("FOREIGN_SIGNER");
+    expect(s.error).toMatch(/paused/);
+    expect(await h.ok<any>({ type: "getForeignLeafAlert" })).toEqual({ flagged: [700], acknowledged: [] });
+    // No confirm flag, a different list, or a locked wallet: nothing is acknowledged.
+    expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700] })).code).toBe("BAD_REQUEST");
+    expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700, 701], confirm: true })).code).toBe("ALERT_CHANGED");
+    expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700, 700], confirm: true })).code).toBe("BAD_REQUEST");
+    expect((await h.ok<any>({ type: "getForeignLeafAlert" })).flagged).toEqual([700]);
+    expect(await h.ok<any>({ type: "acknowledgeForeignLeaves", leaves: [700], confirm: true })).toEqual({ cleared: 1 });
+    expect(await h.ok<any>({ type: "getForeignLeafAlert" })).toEqual({ flagged: [], acknowledged: [700] });
+    expect((await h.send()).ok).toBe(true);
+    await h.ok({ type: "lock" });
+    expect((await h.call({ type: "acknowledgeForeignLeaves", leaves: [700], confirm: true })).code).toBe("LOCKED");
+  }, T);
+
+  it("a new foreign use after the review appears in the list again; key rotation works while sends are paused", async () => {
+    const h = await boot(); await h.setup();
+    await h.thief(700, STEAL);
+    await relock(h);
+    expect((await h.send()).code).toBe("FOREIGN_SIGNER");
+    await h.ok({ type: "acknowledgeForeignLeaves", leaves: (await h.ok<any>({ type: "getForeignLeafAlert" })).flagged, confirm: true });
+    await h.thief(701, STEAL);
+    await relock(h);
+    expect((await h.send()).code).toBe("FOREIGN_SIGNER");
+    expect((await h.ok<any>({ type: "getForeignLeafAlert" })).flagged).toEqual([701]);
+    expect((await h.propose()).phase).toBe("proposed");
+  }, T);
+});
+
+describe("R5-3 pending sends are reconciled by an alarm while unlocked", () => {
+  it("registers the alarm, clears a send whose leaf someone else used, and reports the last check", async () => {
+    const h = await boot(); await h.setup();
+    expect(h.alarms.get("qms-pending-reconcile")?.periodInMinutes).toBe(10);
+    h.net.dropNext = 1;
+    const sent = await h.send();
+    expect(sent.data.status).toBe("pending");
+    expect((await h.ok<any>({ type: "getPendingSends" })).items.length).toBe(1);
+    await h.thief(sent.data.leaf, STEAL);
+    for (const l of h.listeners.alarm) l({ name: "qms-pending-reconcile" });
+    await h.settle(); await h.settle();
+    const p = await h.ok<any>({ type: "getPendingSends" });
+    expect(p.items.length).toBe(0);
+    expect(p.lastCheck).toMatchObject({ cleared: 1, held: 0, foreign: true, unattributed: false, incomplete: false });
+    expect(typeof p.lastCheck.at).toBe("number");
+    // The cleared leaf was someone else's: the core flags it, which pauses sends.
+    expect((await h.ok<any>({ type: "getForeignLeafAlert" })).flagged).toEqual([sent.data.leaf]);
+  }, T);
+
+  it("does nothing while locked", async () => {
+    const h = await boot(); await h.setup();
+    h.net.dropNext = 1;
+    await h.send();
+    await h.ok({ type: "lock" });
+    const spy = vi.spyOn(h.core(), "reconcileAllPendingSends");
+    for (const l of h.listeners.alarm) l({ name: "qms-pending-reconcile" });
+    await h.settle();
+    expect(spy).not.toHaveBeenCalled();
+  }, T);
+});
+
+describe("R5 rotation screen: B-08 proposal slots, gas caps (V2.2 and V2.3), capped messages", () => {
+  it("proposeBlocked only when all 8 proposal slots are used, and executeRotation then says so", async () => {
+    const h = await boot(); await h.setup();
+    h.burn(1008, 1009, 1010, 1011, 1012, 1013, 1014);
+    expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(false);
+    h.burn(1015);
+    expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(true);
+    await backupDone(h);
+    const r = await h.call({ type: "executeRotation" });
+    expect(r.code).toBe("PROPOSE_BLOCKED");
+    expect(r.error).toMatch(/All 8 proposal slots/);
+  }, T);
+
+  it("shows the rotation cap and the highest fee a cancel / proposal fits, on V2.2 (normal cap) and V2.3 (own cap)", async () => {
+    const h = await boot(); await h.setup();
+    const v22 = (await h.ok<any>({ type: "getRotation" })).gasCaps;
+    expect(v22.onChainRotationCap).toBe(false);
+    expect(BigInt(v22.rotationCapWei)).toBe(h.acct().gasCapWei);
+    expect(BigInt(v22.cancelMaxFeePerGasWei)).toBeGreaterThan(BigInt(v22.proposeMaxFeePerGasWei));
+    h.acct().rotationFloorWei = 5n * 10n ** 16n;
+    const v23 = (await h.ok<any>({ type: "getRotation" })).gasCaps;
+    expect(v23.onChainRotationCap).toBe(true);
+    expect(BigInt(v23.rotationCapWei)).toBe(5n * 10n ** 16n);
+    expect(BigInt(v23.cancelMaxFeePerGasWei)).toBeGreaterThan(BigInt(v22.cancelMaxFeePerGasWei));
+    expect((await h.ok<any>({ type: "getRotation" })).urgency).toBe("none");
+  }, T);
+
+  it("a fee above the rotation cap refuses the proposal with ROTATION_GAS_CAPPED and signs nothing", async () => {
+    const h = await boot(); await h.setup();
+    await backupDone(h);
+    const used = (await h.ok<any>({ type: "getAccountView" })).leaf.used;
+    h.net.maxFee = 10n ** 13n;
+    const r = await h.call({ type: "executeRotation" });
+    expect(r.code).toBe("ROTATION_GAS_CAPPED");
+    expect(r.error).toMatch(/rotation gas cap/);
+    expect(r.error).not.toMatch(/wei/);
+    expect((await h.ok<any>({ type: "getAccountView" })).leaf.used).toBe(used);
   }, T);
 });

@@ -53,3 +53,56 @@ export const LOOKALIKE_WARNING = "This address starts and ends like one you've u
 export const WATCH_RESTART_HINT = "Keeps the security watch running after you restart the browser, even while the wallet is locked. Your account addresses (public, never keys or labels) are saved on this device for that.";
 
 export const NETWORK_EXTRAS_HINT = "Backup RPCs are used to check your account's transaction history when the main RPC fails. Extra bundlers receive your already signed transaction, unchanged, if the main one fails or refuses it, so no new one-time key is used. Every URL must use https (http only for this computer) and be on QMS Testnet 2.";
+
+/** "key slot 5", "key slots 5 and 9", "key slots 5, 6 and 9" (the leaf numbers the chain shows). */
+export function foreignSlotsText(slots: number[]): string {
+  const s = [...slots].sort((a, b) => a - b).map(String);
+  if (s.length <= 1) return "key slot " + (s[0] ?? "");
+  return "key slots " + s.slice(0, -1).join(", ") + " and " + s[s.length - 1];
+}
+
+export const FOREIGN_ACK_EXPLAINER = "Only if you restored this wallet's backup on another device and signed there after your last backup here. Stop using that device and wipe the wallet from it first: two devices signing with the same key can reuse a one-time key. If you can't explain every key use listed above, don't confirm. Rotate to a new key instead.";
+
+export const FOREIGN_ACK_CHECK = "I recognise every key use listed above as my own, and I've stopped using and wiped the other device.";
+
+/** Rotation status words by how many one-time keys are used: from 900 rotate soon, from 960 rotate now. */
+export function rotationUrgency(u: "none" | "soon" | "now"): { title: string; tone: "warn" | "danger" } | null {
+  if (u === "now") return { title: "ROTATE NOW", tone: "danger" };
+  if (u === "soon") return { title: "Rotate soon", tone: "warn" };
+  return null;
+}
+
+export const PROPOSE_BLOCKED_NOTICE = "All 8 proposal slots of this key are used on chain, so this key can no longer propose a new rotation. It can still cancel a pending key change. If you didn't use them, your key may be in use elsewhere: move your funds to a new account from a clean device.";
+
+/** Gas caps for the rotation screen, in gwei, with whether a cancel / a proposal fits at today's network fee. */
+export function gasCapLines(c: { rotationCapWei: string; cancelMaxFeePerGasWei: string; proposeMaxFeePerGasWei: string; onChainRotationCap: boolean; currentGasPriceWei: string | null }) {
+  const gwei = (w: string) => formatGwei(BigInt(w));
+  const now = c.currentGasPriceWei === null ? null : BigInt(c.currentGasPriceWei);
+  return {
+    cap: formatQms(BigInt(c.rotationCapWei)) + " QMS" + (c.onChainRotationCap ? "" : " (this account's normal fee cap)"),
+    cancel: gwei(c.cancelMaxFeePerGasWei) + " gwei",
+    propose: gwei(c.proposeMaxFeePerGasWei) + " gwei",
+    now: now === null ? null : formatGwei(now) + " gwei",
+    cancelFits: now === null ? null : now <= BigInt(c.cancelMaxFeePerGasWei),
+    proposeFits: now === null ? null : now <= BigInt(c.proposeMaxFeePerGasWei),
+  };
+}
+
+function formatGwei(wei: bigint): string {
+  const whole = wei / 1_000_000_000n, frac = ((wei % 1_000_000_000n) * 1000n) / 1_000_000_000n;
+  return whole.toString() + (frac > 0n ? "." + frac.toString().padStart(3, "0").replace(/0+$/, "") : "");
+}
+function formatQms(wei: bigint): string {
+  const base = 10n ** 18n, whole = wei / base, frac = ((wei % base) * 10_000n) / base;
+  return whole.toString() + (frac > 0n ? "." + frac.toString().padStart(4, "0").replace(/0+$/, "") : "");
+}
+
+/** The last automatic pending-send check, in plain words. */
+export function pendingCheckText(c: { at: number | null; cleared: number; held: number; foreign: boolean; unattributed: boolean; incomplete: boolean }): string {
+  const when = c.at === null ? "When you unlocked" : "At " + new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const cleared = c.cleared === 0 ? "no send was released" : c.cleared === 1 ? "1 send that can no longer land was released" : c.cleared + " sends that can no longer land were released";
+  return when + ", the wallet checked your pending sends against the network: " + cleared + (c.held > 0 ? ", " + c.held + " still reserved" : "") + "." +
+    (c.foreign ? " A released send's key slot was used by a transaction this wallet didn't sign: open the security review." : "") +
+    (c.unattributed ? " The network couldn't show which transaction used a released send's key slot: check your activity." : "") +
+    (c.incomplete ? " Some couldn't be checked this time; it tries again every few minutes." : "");
+}

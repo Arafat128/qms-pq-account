@@ -2,7 +2,7 @@ import { useMemo, useState, type FormEvent } from "react";
 import type { AccountView, ReviewView, SentView, StateView } from "../../../shared/messages";
 import { txUrl } from "../../../shared/constants";
 import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../shared/validate";
-import { api, errorText } from "../../api";
+import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
 import { useNow } from "../../hooks";
@@ -24,6 +24,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
   const [amount, setAmount] = useState(initialAmount);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState("");
   const addr = useMemo(() => (to.trim() ? validateAddress(to) : null), [to]);
   const wei = useMemo(() => (amount.trim() ? parseAmount(amount) : null), [amount]);
   const amountError = amount.trim() && (wei === null || wei === 0n) ? "Enter a positive amount with up to 18 decimals" : null;
@@ -51,7 +52,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
       const review = await api({ type: "reviewSend", to: addr.address, amount: amount.trim() });
       nav({ name: "review", review, to: addr.address, amount: amount.trim() });
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err)); setErrorCode(err instanceof ApiError ? err.code : "");
     } finally {
       setBusy(false);
     }
@@ -79,7 +80,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
-      {error && <p className="err" role="alert" data-testid="send-error">{error}</p>}
+      {error && <p className="err" role="alert" data-testid="send-error">{error}{errorCode === "FOREIGN_SIGNER" && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}</p>}
       <div className="grow" />
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
@@ -91,6 +92,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
   const funds = fundsNotice(review);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState("");
   const now = useNow();
   const secs = Math.max(0, Math.ceil((review.expiresAt - now) / 1000));
   const expired = secs === 0;
@@ -102,7 +104,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       const sent = await api({ type: "send", reviewId: review.reviewId });
       nav({ name: "sent", sent, review });
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err)); setErrorCode(err instanceof ApiError ? err.code : "");
       setBusy(false);
     }
   };
@@ -151,7 +153,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {error && <p className="err" role="alert" data-testid="confirm-error">{error}</p>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{errorCode === "FOREIGN_SIGNER" && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
         <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">

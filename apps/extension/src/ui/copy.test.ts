@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { RotationStepView } from "../shared/messages";
-import { fundsNotice, LOOKALIKE_WARNING, pendingSendsSummary, RELEASE_WARNING, releasedToast, stepHints, stepTitle, stepTone, WATCH_RESTART_HINT } from "./copy";
+import { urgencyOf, type RotationStepView } from "../shared/messages";
+import { foreignSlotsText, gasCapLines, pendingCheckText, PROPOSE_BLOCKED_NOTICE, rotationUrgency, FOREIGN_ACK_EXPLAINER, FOREIGN_ACK_CHECK, fundsNotice, LOOKALIKE_WARNING, pendingSendsSummary, RELEASE_WARNING, releasedToast, stepHints, stepTitle, stepTone, WATCH_RESTART_HINT } from "./copy";
 
 const step = (p: Partial<RotationStepView>): RotationStepView => ({ phase: "proposed", txHash: null, executeAfter: 100, pending: false, message: null, ...p });
 
@@ -79,5 +79,54 @@ describe("public copy", () => {
   it("never shows local paths, env names or dev details", () => {
     const all = [LOOKALIKE_WARNING, WATCH_RESTART_HINT, RELEASE_WARNING, pendingSendsSummary(2)].join(" ");
     expect(all).not.toMatch(/[A-Z]:\\|\/Users\/|\.env|localhost|127\.0\.0\.1|chrome\.storage|TODO/i);
+  });
+});
+
+describe("R5 follow-up wording", () => {
+  it("lists foreign key slots in order", () => {
+    expect(foreignSlotsText([700])).toBe("key slot 700");
+    expect(foreignSlotsText([9, 3, 1008])).toBe("key slots 3, 9 and 1008");
+  });
+
+  it("rotation urgency: soon from key 900, ROTATE NOW from 960", () => {
+    expect(urgencyOf({ warn: false, urgent: false })).toBe("none");
+    expect(urgencyOf({ warn: true, urgent: false })).toBe("soon");
+    expect(urgencyOf({ warn: true, urgent: true })).toBe("now");
+    expect(rotationUrgency("none")).toBeNull();
+    expect(rotationUrgency("soon")).toEqual({ title: "Rotate soon", tone: "warn" });
+    expect(rotationUrgency("now")).toEqual({ title: "ROTATE NOW", tone: "danger" });
+  });
+
+  it("B-08 wording says all 8 proposal slots are used", () => {
+    expect(PROPOSE_BLOCKED_NOTICE).toMatch(/All 8 proposal slots/);
+  });
+
+  it("gas caps: gwei, the cap source, and whether today's fee fits", () => {
+    const base = { rotationCapWei: "50000000000000000", cancelMaxFeePerGasWei: "100000000000", proposeMaxFeePerGasWei: "40000000000", onChainRotationCap: true };
+    const a = gasCapLines({ ...base, currentGasPriceWei: "60000000000" });
+    expect(a.cap).toBe("0.05 QMS");
+    expect(a.cancel).toBe("100 gwei");
+    expect(a.propose).toBe("40 gwei");
+    expect(a.now).toBe("60 gwei");
+    expect(a.cancelFits).toBe(true);
+    expect(a.proposeFits).toBe(false);
+    const b = gasCapLines({ ...base, onChainRotationCap: false, currentGasPriceWei: null });
+    expect(b.cap).toMatch(/normal fee cap/);
+    expect(b.now).toBeNull();
+    expect(b.cancelFits).toBeNull();
+  });
+
+  it("pending check summary", () => {
+    const c = { at: null, cleared: 0, held: 0, foreign: false, unattributed: false, incomplete: false };
+    expect(pendingCheckText(c)).toMatch(/^When you unlocked, .*no send was released\.$/);
+    expect(pendingCheckText({ ...c, cleared: 2, held: 1 })).toMatch(/2 sends that can no longer land were released, 1 still reserved\./);
+    expect(pendingCheckText({ ...c, cleared: 1, foreign: true })).toMatch(/security review/);
+    expect(pendingCheckText({ ...c, unattributed: true })).toMatch(/check your activity/);
+    expect(pendingCheckText({ ...c, incomplete: true })).toMatch(/tries again/);
+  });
+
+  it("public copy has no dev details", () => {
+    const all = [PROPOSE_BLOCKED_NOTICE, FOREIGN_ACK_EXPLAINER, FOREIGN_ACK_CHECK, pendingCheckText({ at: 0, cleared: 1, held: 1, foreign: true, unattributed: true, incomplete: true })].join(" ");
+    expect(all).not.toMatch(/\.env|[A-Z]:\\|\/Users\/|acknowledgeForeignLeaves|reconcile|localhost|wallet-core/i);
   });
 });

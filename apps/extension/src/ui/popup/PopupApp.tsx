@@ -12,6 +12,7 @@ import { Home } from "./screens/Home";
 import { NoVault } from "./screens/NoVault";
 import { Receive } from "./screens/Receive";
 import { Rotation } from "./screens/Rotation";
+import { ForeignSigner } from "./screens/ForeignSigner";
 import { Review, SendForm, Sent } from "./screens/Send";
 import { Settings } from "./screens/Settings";
 import { Unlock } from "./screens/Unlock";
@@ -20,7 +21,7 @@ import { SecurityAlerts } from "../components/SecurityAlerts";
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" };
 export type Nav = (r: Route) => void;
 
 const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
@@ -103,6 +104,7 @@ export function PopupApp() {
         {route.name === "backup" && <Backup state={state} nav={nav} />}
         {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
+        {route.name === "foreign" && <ForeignSigner nav={nav} />}
         {route.name === "security" && (
           <div className="screen stack" data-testid="security-screen">
             <SecurityAlerts locked={false} onCancelled={() => { void refresh(); void loadView(); }} />

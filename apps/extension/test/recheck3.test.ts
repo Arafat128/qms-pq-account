@@ -201,12 +201,15 @@ describe("B-06 propose labels", () => {
 });
 
 describe("B-08 leaf 1015 used", () => {
-  it("shows proposals blocked once leaf 1015 is used on chain", async () => {
+  // R5: propose leaves are picked from a fresh scan of 1008..1015, so only all 8 used blocks proposals.
+  it("doesn't block proposals when only leaf 1015 is used on chain, and blocks once all 8 slots are used", async () => {
     const h = await boot(); await h.setup();
     expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(false);
     h.burn(1015);
     const v = await h.ok<any>({ type: "getRotation" });
     expect(v.status.rotation.phase).toBe("not-proposed");
-    expect(v.proposeBlocked).toBe(true);
+    expect(v.proposeBlocked).toBe(false);
+    h.burn(1008, 1009, 1010, 1011, 1012, 1013, 1014);
+    expect((await h.ok<any>({ type: "getRotation" })).proposeBlocked).toBe(true);
   }, T);
 });

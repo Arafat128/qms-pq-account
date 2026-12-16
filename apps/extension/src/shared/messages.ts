@@ -27,7 +27,9 @@ export type Request =
   | { type: "dismissSecurityAlert"; accountId: string; kind: AlertKind }
   | { type: "cancelRotationFor"; accountId: string }
   | { type: "getPendingSends" }
-  | { type: "releasePendingSends"; confirm: true };
+  | { type: "releasePendingSends"; confirm: true }
+  | { type: "getForeignLeafAlert" }
+  | { type: "acknowledgeForeignLeaves"; leaves: number[]; confirm: true };
 
 export type RequestType = Request["type"];
 
@@ -40,7 +42,10 @@ export interface StateView {
   restoredDevice: boolean;
 }
 export interface AccountSummary { id: string; label: string; address: string; active: boolean }
-export interface LeafView { used: number; total: number; warn: boolean; remaining: number; mustRotate: boolean }
+/** warn: from key 900 (rotate soon); urgent: from key 960 (rotate now). */
+/** Rotation urgency from the core's leaf status: soon from key 900 (warn), now from key 960 (urgent). */
+export const urgencyOf = (l: { warn: boolean; urgent: boolean }): "none" | "soon" | "now" => (l.urgent ? "now" : l.warn ? "soon" : "none");
+export interface LeafView { used: number; total: number; warn: boolean; urgent: boolean; remaining: number; mustRotate: boolean }
 export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
@@ -71,9 +76,19 @@ export interface ActivityItem {
 export interface BackupView { blob: string; filename: string }
 export interface RotationView {
   leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean;
-  /** B-08: propose leaf 1015 is used on chain and nothing is pending, so this key can no longer propose a rotation. null: could not check. */
+  /** B-08: all 8 proposal slots (1008-1015) are used on chain and nothing is pending, so this key can no longer propose. null: could not check. */
   proposeBlocked?: boolean | null;
+  /** soon: from key 900; now: from key 960. */
+  urgency: "none" | "soon" | "now";
+  /** Fee caps for rotation steps (null: could not read them). */
+  gasCaps: GasCapsView | null;
 }
+/**
+ * R5 gas: the most a propose, cancel or activate may cost (rotationCapWei), and the highest fee per gas at which a cancel
+ * or a proposal still fits it. onChainRotationCap: the account has its own rotation cap (V2.3); false on V2.2, where
+ * its normal per-transaction cap applies. currentGasPriceWei: the network's fee now, if it could be read.
+ */
+export interface GasCapsView { rotationCapWei: string; cancelMaxFeePerGasWei: string; proposeMaxFeePerGasWei: string; onChainRotationCap: boolean; currentGasPriceWei: string | null }
 /**
  * pending: submitted but not yet included (never shown as success). message: what happened and what to do, when that is
  * not obvious from the phase. resent: the wallet sent its earlier signed request again unchanged, so no new one-time
@@ -84,7 +99,16 @@ export interface RotationStepView {
   pending: boolean; message: string | null; resent?: boolean;
 }
 /** Sends of the active account that may still land and are held against its funds. */
-export interface PendingSendsView { items: { userOpHash: string; leaf: number; prefundWei: string; valueWei: string; since: number }[] }
+export interface PendingSendsView {
+  items: { userOpHash: string; leaf: number; prefundWei: string; valueWei: string; since: number }[];
+  /** The last automatic check against the chain (on unlock and every few minutes while unlocked); null: none yet. */
+  lastCheck: PendingCheckView | null;
+}
+/** at: null when the check ran at unlock. incomplete: some sends could not be checked this time. */
+/** foreign: a released send's key slot was used by a transaction this wallet didn't sign; unattributed: used, but the logs couldn't say by whom. */
+export interface PendingCheckView { at: number | null; cleared: number; held: number; foreign: boolean; unattributed: boolean; incomplete: boolean }
+/** R5-1: key uses on chain this wallet can't explain. flagged pauses ordinary sends until acknowledged; rotation stays available. */
+export interface ForeignLeafView { flagged: number[]; acknowledged: number[] }
 export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded" | "leaf-unverified";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;
@@ -112,6 +136,7 @@ export interface ResponseMap {
   getSettings: SettingsView; updateSettings: SettingsView;
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
   getPendingSends: PendingSendsView; releasePendingSends: { released: number };
+  getForeignLeafAlert: ForeignLeafView; acknowledgeForeignLeaves: { cleared: number };
 }
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
@@ -130,6 +155,7 @@ const blob = str(2, 1_000_000);
 const bool: Check = (v) => typeof v === "boolean";
 /** At most this many backup RPCs and extra bundlers each. */
 export const MAX_EXTRA_URLS = 3;
+const leaves: Check = (v) => Array.isArray(v) && v.length >= 1 && v.length <= 1024 && v.every((q) => Number.isInteger(q) && q >= 0 && q < 1024) && new Set(v).size === v.length;
 const urls: Check = (v) => Array.isArray(v) && v.length <= MAX_EXTRA_URLS && v.every(url);
 const minutes: Check = (v) => typeof v === "number" && (AUTO_LOCK_OPTIONS as readonly number[]).includes(v);
 
@@ -142,6 +168,8 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   cancelRotationFor: { accountId: { check: id } },
   getPendingSends: {},
   releasePendingSends: { confirm: { check: (v) => v === true } },
+  getForeignLeafAlert: {},
+  acknowledgeForeignLeaves: { leaves: { check: leaves }, confirm: { check: (v) => v === true } },
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },

@@ -1,10 +1,11 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus } from "../core";
+import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId } from "../core/chain";
 import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  MAX_EXTRA_URLS, parseRequest, type ActivityItem, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
+  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
@@ -180,7 +181,7 @@ async function recordActivity(accountId: string, item: ActivityItem) {
   await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
 }
 
-const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, remaining: l.remaining, mustRotate: l.mustRotate });
+const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, urgent: l.urgent, remaining: l.remaining, mustRotate: l.mustRotate });
 const statusView = (s: AccountStatus): StatusView => ({
   deployed: s.deployed, dailyLimitWei: s.dailyLimitWei.toString(), remainingTodayWei: s.remainingTodayWei.toString(), keyHeld: s.keyHeld,
   rotation: { phase: s.rotation.phase, executeAfter: s.rotation.executeAfter ?? null, chainTime: s.rotation.chainTime },
@@ -199,18 +200,47 @@ async function afterVaultReady(patch: Partial<Meta>) {
 }
 
 /**
- * B-08: a used propose leaf 1015 (the last of 1008-1015) makes the current core fast-forward past the propose leaves,
- * so this key can no longer propose. Shown as its own state instead of a generic failure.
- * Core API note: if wallet-core later proposes on the lowest free propose leaf or reports this state, use that instead.
+ * B-08: the core proposes on any free proposal slot (1008-1015), even below its counter, so this key can no longer
+ * propose only once all 8 are used on chain. Shown as its own state instead of a generic failure.
  */
-const LAST_PROPOSE_LEAF = 1015;
-async function proposeBlocked(id: string, leaf: LeafStatus, status: AccountStatus): Promise<boolean | null> {
+const PROPOSE_LEAVES = Array.from({ length: 8 }, (_, i) => 1008 + i);
+async function proposeBlocked(id: string, status: AccountStatus): Promise<boolean | null> {
   if (!status.deployed || status.rotation.phase !== "not-proposed") return false;
-  if (leaf.used > LAST_PROPOSE_LEAF) return true;
   try {
-    const [used] = await watchChain.readLeafUsage(core.getAddress(id), status.epoch, [LAST_PROPOSE_LEAF]);
-    return !!used;
+    const used = await watchChain.readLeafUsage(core.getAddress(id), status.epoch, PROPOSE_LEAVES);
+    return used.length === PROPOSE_LEAVES.length && used.every(Boolean);
   } catch { return null; }
+}
+const PROPOSE_BLOCKED_TEXT = "All 8 proposal slots of this key are used, so it can't propose a new key rotation. Nothing was signed. It can still cancel a pending key change. If you didn't use them, your key may be in use elsewhere: move your funds to a new account from a clean device.";
+
+/** R5 gas: what the rotation screen shows about fee caps. Read-only; null when the chain can't be read. */
+async function gasCapsView(id: string): Promise<GasCapsView | null> {
+  try {
+    const [c, price] = await Promise.all([core.getGasCaps(id), Promise.resolve().then(() => chain.getGasPrice()).catch(() => null)]);
+    return {
+      rotationCapWei: c.rotationCapWei.toString(), cancelMaxFeePerGasWei: c.cancelMaxFeePerGas.toString(), proposeMaxFeePerGasWei: c.proposeMaxFeePerGas.toString(),
+      onChainRotationCap: c.onChainRotationCap, currentGasPriceWei: price === null ? null : price.toString(),
+    };
+  } catch { return null; }
+}
+
+// ---- R5-3 pending-send reconcile ------------------------------------------------
+// While unlocked, the held pending-send charges are checked against the chain every few minutes (and by the core right
+// after unlock); the ones that provably can no longer land are cleared. Never on age alone.
+const RECONCILE_ALARM = "qms-pending-reconcile";
+const RECONCILE_PERIOD_MIN = 10;
+let lastReconcile: { at: number; reports: PendingReconcileReport[] } | null = null;
+async function reconcilePending(): Promise<void> {
+  if (core.isLocked()) return;
+  try { lastReconcile = { at: Date.now(), reports: await core.reconcileAllPendingSends() }; } catch { /* locked meanwhile or chain unreachable */ }
+}
+function pendingCheckView(accountId: string): PendingCheckView | null {
+  const src = lastReconcile ?? (core.lastPendingReconcile() ? { at: null, reports: core.lastPendingReconcile()! } : null);
+  if (!src) return null;
+  const r = src.reports.find((x) => x.accountId === accountId);
+  const foreign = !!r?.cleared.some((c) => c.reason === "foreign");
+  const unattributed = !!r?.cleared.some((c) => c.reason === "unattributed");
+  return { at: src.at, cleared: r?.cleared.length ?? 0, held: r?.held ?? 0, foreign, unattributed, incomplete: !!r?.warning && !foreign && !unattributed };
 }
 /**
  * R5: backup RPCs and extra bundlers. Each must be https (http only for this computer), allowed by the browser, and
@@ -271,6 +301,7 @@ const handlers: Handlers = {
     }
     await ext.remove("unlockGuard");
     touch();
+    lastReconcile = null;
     void runWatch();
     return stateView();
   },
@@ -440,7 +471,11 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const [leaf, status] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id)]);
     const info = core.listAccounts().find((a) => a.id === id)!;
-    return { leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale, proposeBlocked: await proposeBlocked(id, leaf, status) };
+    const [blocked, gasCaps] = await Promise.all([proposeBlocked(id, status), gasCapsView(id)]);
+    return {
+      leaf: leafView(leaf), status: statusView(status), pendingKeyPrepared: info.pendingRotation, backupStale: info.backupStale, proposeBlocked: blocked,
+      urgency: urgencyOf(leaf), gasCaps,
+    };
   },
 
   async executeRotation() {
@@ -451,6 +486,10 @@ const handlers: Handlers = {
     const r = await exclusive(async () => {
       await core.planRotation(id);
       return core.executeRotation(id);
+    }).catch((e) => {
+      // B-08: with nothing pending, the only key slots a proposal can use are the 8 proposal slots.
+      if (e instanceof CoreError && e.code === "KEYS_EXHAUSTED" && status.rotation.phase === "not-proposed") throw new UserError("PROPOSE_BLOCKED", PROPOSE_BLOCKED_TEXT);
+      throw e;
     });
     touch();
     void runWatch([id]);
@@ -537,7 +576,32 @@ const handlers: Handlers = {
     requireUnlocked();
     const id = await activeAccountId();
     const list = await exclusive(() => core.pendingSends(id));
-    return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })) };
+    return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })), lastCheck: pendingCheckView(id) };
+  },
+
+  /** R5-1: the active account's key uses on chain that this wallet can't explain (they pause ordinary sends). */
+  async getForeignLeafAlert() {
+    requireUnlocked();
+    const a = await core.getForeignLeafAlert(await activeAccountId());
+    return { flagged: [...a.flagged], acknowledged: [...a.acknowledged] };
+  },
+
+  /**
+   * R5-1: the owner confirms the flagged key uses were their own other device (now wiped). Only the exact list the owner
+   * reviewed is acknowledged: if another use appeared meanwhile, nothing is cleared and the list must be reviewed again.
+   */
+  async acknowledgeForeignLeaves({ leaves }) {
+    requireUnlocked();
+    const id = await activeAccountId();
+    const cleared = await exclusive(async () => {
+      const now = (await core.getForeignLeafAlert(id)).flagged;
+      const want = [...leaves].sort((x, y) => x - y);
+      if (now.length !== want.length || now.some((q, i) => q !== want[i])) throw new UserError("ALERT_CHANGED", "The list of unexplained key uses changed. Review it again before confirming.");
+      return core.acknowledgeForeignLeaves(id, want);
+    });
+    touch();
+    void runWatch([id]);
+    return { cleared };
   },
 
   /** Stops holding every pending send of the active account against its funds. Only for sends that can no longer land. */
@@ -884,11 +948,18 @@ function scheduleWatch(delayInMinutes = WATCH_PERIOD_MIN) {
   void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes });
 }
 /** Every service-worker start: re-arm the alarm if the browser dropped it, and show the badge for alerts on record. */
+function scheduleReconcile() {
+  void chrome.alarms.create(RECONCILE_ALARM, { periodInMinutes: RECONCILE_PERIOD_MIN, delayInMinutes: RECONCILE_PERIOD_MIN });
+}
 async function onWake() {
   try {
     const a = await chrome.alarms.get(WATCH_ALARM);
     if (!a || a.periodInMinutes !== WATCH_PERIOD_MIN) scheduleWatch(1);
   } catch { scheduleWatch(1); }
+  try {
+    const r = await chrome.alarms.get(RECONCILE_ALARM);
+    if (!r || r.periodInMinutes !== RECONCILE_PERIOD_MIN) scheduleReconcile();
+  } catch { scheduleReconcile(); }
   const snap = await readSnapshot().catch(() => null);
   if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
 }
@@ -896,7 +967,11 @@ void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
 // Browser start: alarms may not survive a restart, so re-arm, and check right away from the restart copy (locked).
 chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); });
-chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === WATCH_ALARM) void runWatch(); });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === WATCH_ALARM) void runWatch();
+  // Runs only while unlocked; never counts as activity for the auto-lock.
+  else if (alarm.name === RECONCILE_ALARM) void reconcilePending();
+});
 
 async function openWallet(accountId: string, action: "cancel" | "review") {
   await session().set({ watchIntent: { accountId, action } });
@@ -917,7 +992,7 @@ chrome.notifications.onClicked.addListener((nid) => {
 });
 
 // Passive reads (polling) never count as activity for the auto-lock.
-const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity"]);
+const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity", "getPendingSends", "getForeignLeafAlert"]);
 
 async function handle(req: Request): Promise<unknown> {
   await ready;

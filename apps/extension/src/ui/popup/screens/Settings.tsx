@@ -6,7 +6,7 @@ import { api, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { Button, Row, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
-import { NETWORK_EXTRAS_HINT, pendingSendsSummary, RELEASE_WARNING, releasedToast, WATCH_RESTART_HINT } from "../../copy";
+import { NETWORK_EXTRAS_HINT, pendingCheckText, pendingSendsSummary, RELEASE_WARNING, releasedToast, WATCH_RESTART_HINT } from "../../copy";
 
 export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => void; onLock: () => void }) {
   const [s, setS] = useState<SettingsView | null>(null);
@@ -109,10 +109,17 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
         <p className="micro">{NETWORK_EXTRAS_HINT}</p>
         <Button variant="soft" busy={busy} onClick={saveUrls} disabled={unchanged} data-testid="save-network">Save network</Button>
       </section>
+      {pending && pending.items.length === 0 && pending.lastCheck && pending.lastCheck.cleared > 0 && (
+        <section className="card tight stack-sm" data-testid="pending-check">
+          <span className="eyebrow">Pending sends</span>
+          <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>
+        </section>
+      )}
       {pending && pending.items.length > 0 && (
         <section className="card tight stack-sm" data-testid="pending-sends">
           <span className="eyebrow">Pending sends</span>
           <p className="micro">{pendingSendsSummary(pending.items.length)}</p>
+          {pending.lastCheck && <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>}
           {releasing === "confirm" ? (
             <>
               <p className="micro" data-testid="release-warning">{RELEASE_WARNING}</p>
