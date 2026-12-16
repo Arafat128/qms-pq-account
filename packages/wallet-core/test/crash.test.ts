@@ -75,7 +75,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     expect((await w2.getForeignLeafAlert(a.id)).flagged).toEqual([1, 2, 3, 4]);
     expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(4);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
-    expect(r.leaf).toBe(5 + 16);
+    expect(r.leaf).toBe(5 + 32);
     expect(net.reuse).toEqual([]);
   });
 
@@ -90,7 +90,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     expect(net.sent.length).toBe(before);
     expect(await w.acknowledgeForeignLeaves(a.id)).toBe(1);
     const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
-    expect(r.leaf).toBe(4 + 16);
+    expect(r.leaf).toBe(4 + 32);
     expect(net.reuse).toEqual([]);
   });
 
@@ -112,7 +112,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
     expect(await w2.acknowledgeForeignLeaves(a.id)).toBe(3);
     const r = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
-    expect(r.leaf).toBe(3 + 16);
+    expect(r.leaf).toBe(4 + 32);
     const root = [...storage.inner.data.keys()].find((k) => k.endsWith("/a"))!;
     const rec = JSON.parse(storage.inner.data.get(root)!);
     rec.next = 0;
@@ -123,7 +123,7 @@ describe("one-time leaves across crashes, restores and concurrency", () => {
     expect(await code(w3.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("LEAF_STATE");
     await w3.recoverLeafState(a.id, { keepUnprovenProposeLeaves: true });
     const r3 = await w3.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
-    expect(r3.leaf).toBe(20 + 16);
+    expect(r3.leaf).toBe(36 + 1 + 32);
     expect(net.reuse).toEqual([]);
   });
 

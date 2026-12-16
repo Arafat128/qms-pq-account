@@ -11,7 +11,7 @@ import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJ
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
@@ -219,7 +219,7 @@ export interface RotationResult {
 }
 
 export interface ImportResult {
-  imported: { id: string; label: string; address: Address; epoch: number; nextLeaf: number; onchainMaxUsed: number; backupNext: number }[];
+  imported: { id: string; label: string; address: Address; epoch: number; nextLeaf: number; onchainMaxUsed: number; backupNext: number; skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }[];
   skipped: { address: Address; reason: string }[];
   warning: string;
 }
@@ -256,6 +256,8 @@ export interface ForeignLeafAlert {
   accountId: string; address: Address; epoch: number; flagged: number[]; acknowledged: number[];
   /** R5 review: used leaves whose user could not be confirmed; they pause ordinary sends (LEAF_UNVERIFIED) until rechecked or acknowledged. */
   unverified: number[];
+  /** Outside review: ways the configured RPCs disagreed during the cross-checked scans; non-empty pauses ordinary sends. */
+  rpcDisagreement?: string[];
 }
 
 /** Result of the prefund check estimate() runs; send refuses with code and message when ok is false. */
@@ -728,7 +730,14 @@ export class WalletCore {
     if (deployed && signed && usedOnChain.some((q) => signed[q] !== undefined)) {
       if (!this.chain.landedUserOps) { landed = null; landedError = "this chain reader cannot read transaction logs"; }
       else {
-        try { landed = await this.chain.landedUserOps(address); } catch (e) {
+        try {
+          if (this.chain.crossCheckedLandedUserOps) {
+            const x = await this.chain.crossCheckedLandedUserOps(address);
+            landed = x.logs;
+            // Endpoints that disagree cannot prove who used a leaf: attribution runs as if the logs were unreadable.
+            if (x.disagreements.length) { landed = null; landedError = "RPCs disagree: " + x.disagreements.join("; "); }
+          } else landed = await this.chain.landedUserOps(address);
+        } catch (e) {
           landed = null;
           landedError = e instanceof LogScanError || e instanceof CoreError ? e.message : "log read failed";
         }
@@ -737,9 +746,30 @@ export class WalletCore {
     return attributeLeaves({ epoch, usedOnChain, signed, landed, landedError, leavesUsed, subset });
   }
 
+  /** Outside review: RPC disagreements seen by the cross-checked scans, per account and epoch (this session only). */
+  private readonly rpcDisagreements = new Map<string, string[]>();
+
+  private noteDisagreement(address: Address, epoch: number, why: string[]): void {
+    if (!why.length) return;
+    const k = address.toLowerCase() + ":" + epoch;
+    this.rpcDisagreements.set(k, [...new Set([...(this.rpcDisagreements.get(k) ?? []), ...why])]);
+  }
+
+  /**
+   * Outside review: leaf usage for scans that decide which leaves may be signed (sync, recovery, restore, rollback,
+   * propose and cancel slot picks). With fallback RPCs configured, every endpoint is read and a leaf counts as used if
+   * any says so; any disagreement is remembered and pauses ordinary sends as unverified.
+   */
+  private async scanUsageOf(address: Address, epoch: number, leaves: number[]): Promise<boolean[]> {
+    if (!this.chain.crossCheckedLeafUsage) return this.chain.leafUsage(address, BigInt(epoch), leaves);
+    const r = await this.chain.crossCheckedLeafUsage(address, BigInt(epoch), leaves);
+    this.noteDisagreement(address, epoch, r.disagreements);
+    return r.used;
+  }
+
   private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
     const all = Array.from({ length: TOTAL_LEAVES }, (_, q) => q);
-    const used = await this.chain.leafUsage(address, BigInt(epoch), all);
+    const used = await this.scanUsageOf(address, epoch, all);
     if (used.length !== TOTAL_LEAVES) fail("CHAIN", "incomplete leaf usage scan");
     return used;
   }
@@ -782,7 +812,9 @@ export class WalletCore {
     // cancel leaves are picked by their own chain scan (pickProposeLeaf, pickCancelLeaf), not by the counter.
     const maxUsed = normalMaxUsed(usage);
     let target: number | null = null;
-    if (maxUsed >= l.state!.next) target = maxUsed + 1 + this.margin;
+    // Unmined-signature gap: a rollback means local records were lost or replaced, so ops signed but not mined may be
+    // invisible; skip RECOVERY_LEAF_GAP past the highest ordinary leaf seen.
+    if (maxUsed >= l.state!.next) target = Math.max(maxUsed + 1 + this.margin, this.highestOrdinarySeen(usage, l.state!.next, await this.storedBindings(root, k.epoch, a.address)) + 1 + RECOVERY_LEAF_GAP);
     if (target !== null) target = this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage);
     // R5 review: every stored signed or write-ahead op binds its leaf, even if the journal lost that binding.
     const extra = this.unboundStored(await this.storedBindings(root, k.epoch, a.address), l.state!.signed);
@@ -801,6 +833,32 @@ export class WalletCore {
     return out;
   }
 
+  /**
+   * Highest ordinary leaf (0-1007) with evidence of use: used on chain, or bound in a leaf record, stored op or backup.
+   * Counters are not evidence: a counter already moved by an earlier recovery's gap or margin, so counting it would
+   * add the gap again on every repeated recovery.
+   */
+  private highestOrdinarySeen(usage: boolean[] | null, _next: number, bindings: Record<number, unknown> | Record<string, unknown>): number {
+    let hi = usage ? normalMaxUsed(usage) : -1;
+    for (const k of Object.keys(bindings)) { const q = Number(k); if (q < NORMAL_LEAVES) hi = Math.max(hi, q); }
+    return hi;
+  }
+
+  /**
+   * Unmined-signature gap for propose and cancel-only slots: after a recovery, a slot that is unused on chain and not
+   * bound by any surviving record may still carry an op this or another device signed that never landed. It is blocked
+   * (CONFLICT, never signable). A stored op keeps its slot, so it can still be resent unchanged.
+   */
+  private blockUnprovenSpecial(merge: Record<string, string>, usage: boolean[] | null, prior: Record<number, string>): number[] {
+    const blocked: number[] = [];
+    for (let q = NORMAL_LEAVES; q < TOTAL_LEAVES; q++) {
+      if (usage?.[q] || merge[q] !== undefined || prior[q] !== undefined) continue;
+      merge[q] = CONFLICT;
+      blocked.push(q);
+    }
+    return blocked;
+  }
+
   /** Bindings in extra that the journal lacks or contradicts (fastForward turns a contradiction into CONFLICT). */
   private unboundStored(extra: Record<number, string>, signed: Record<number, string>): Record<string, string> {
     const out: Record<string, string> = {};
@@ -817,12 +875,12 @@ export class WalletCore {
    * them free (then a proposal may reuse such a leaf). Cancel-only leaves stay usable so a thief's proposal can always be
    * cancelled; they are picked in the per-install order and a collision there could only ever carry a cancel.
    */
-  async recoverLeafState(id: string, opts: { keepUnprovenProposeLeaves?: boolean } = {}): Promise<{ accountId: string; keys: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[] }[]; warning?: string }> {
+  async recoverLeafState(id: string, opts: { keepUnprovenProposeLeaves?: boolean } = {}): Promise<{ accountId: string; keys: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[]; blockedCancelLeaves: number[]; skippedLeaves: number }[]; warning?: string }> {
     const a = this.acct(id);
     const s = this.session();
     return withLock("account:" + a.address, async () => {
       await this.checkChain();
-      const out: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[] }[] = [];
+      const out: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[]; blockedCancelLeaves: number[]; skippedLeaves: number }[] = [];
       for (const k of a.keys) {
         if (!k.seed || k.status === "retired") continue;
         const root = rootKey(k);
@@ -831,21 +889,26 @@ export class WalletCore {
         const usage = await this.scanUsage(a.address, k.epoch);
         const stored = await this.storedBindings(root, k.epoch, a.address);
         const merge: Record<string, string> = { ...this.unboundStored(stored, l.state?.signed ?? {}) };
-        const blocked: number[] = [];
-        if (!opts.keepUnprovenProposeLeaves) {
-          for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) {
-            if (!usage[q] && stored[q] === undefined && l.state?.signed[q] === undefined) { merge[q] = CONFLICT; blocked.push(q); }
-          }
-        }
-        const base = Math.max(l.state?.next ?? 0, normalMaxUsed(usage) + 1) + this.margin;
+        let blocked: number[] = [];
+        if (!opts.keepUnprovenProposeLeaves) blocked = this.blockUnprovenSpecial(merge, usage, { ...(l.state?.signed ?? {}), ...stored });
+        else blocked = this.blockUnprovenSpecial(merge, usage, { ...(l.state?.signed ?? {}), ...stored }).filter((q) => q >= CANCEL_ONLY_LEAVES_START);
+        const hi = this.highestOrdinarySeen(usage, l.state?.next ?? 0, { ...(l.state?.signed ?? {}), ...stored });
+        const base = Math.max(l.state?.next ?? 0, hi + 1 + RECOVERY_LEAF_GAP, normalMaxUsed(usage) + 1 + this.margin);
         const target = this.keepCancelLeaves(base + randomSkip(this.resyncJitterSpan, base), usage);
         const st = await s.leaves.fastForward(root, k.epoch, target, merge);
         await this.flagForeign(a.address, k.epoch, usage, st.signed);
         s.synced.add(root);
-        out.push({ epoch: k.epoch, next: st.next, rebound: Object.keys(stored).map(Number).sort((x, y) => x - y), blockedProposeLeaves: blocked });
+        out.push({ epoch: k.epoch, next: st.next, rebound: Object.keys(stored).map(Number).sort((x, y) => x - y),
+          blockedProposeLeaves: blocked.filter((q) => q < CANCEL_ONLY_LEAVES_START), blockedCancelLeaves: blocked.filter((q) => q >= CANCEL_ONLY_LEAVES_START),
+          skippedLeaves: Math.max(0, Math.min(st.next, NORMAL_LEAVES) - (hi + 1)) });
       }
-      const blockedAny = out.some((x) => x.blockedProposeLeaves.length);
-      return { accountId: a.id, keys: out, ...(blockedAny ? { warning: "Proposal key slots that this device may have signed before its records were lost are blocked, so they can never be signed twice. Cancelling stays available. If no proposal slot is left, move funds to a new account while ordinary sends remain." } : {}) };
+      const skipped = out.reduce((n, x) => n + x.skippedLeaves, 0);
+      const bp = out.reduce((n, x) => n + x.blockedProposeLeaves.length, 0), bc = out.reduce((n, x) => n + x.blockedCancelLeaves.length, 0);
+      const parts = [skipped + " ordinary key slot(s) were skipped and will never be signed with, in case an operation signed before the records were lost never reached the chain."];
+      if (bp || bc) parts.push(bp + " proposal slot(s) and " + bc + " cancel-only slot(s) that may have been signed before the records were lost are blocked, so they can never be signed twice.");
+      if (bc) parts.push("Cancels then use the ordinary slots that remain; if none remain either, move funds to a new account with the ordinary sends left, because a pending proposal could no longer be cancelled from this device.");
+      if (bp) parts.push("If no proposal slot is left, move funds to a new account while ordinary sends remain.");
+      return { accountId: a.id, keys: out, ...(out.length ? { warning: parts.join(" ") } : {}) };
     });
   }
 
@@ -928,8 +991,9 @@ export class WalletCore {
     const a = this.acct(id);
     const { key, cs } = await this.reconcile(a);
     await this.recheckUnverified(a, key, cs.deployed).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; });
+    const rpcWhy = await this.rpcDisagreementNow(a, key).catch((e) => { if (e instanceof CoreError && e.code === "LOCKED") throw e; return ["cross-check failed"]; });
     const rec = await this.readForeign(a.address, key.epoch);
-    return { accountId: a.id, address: a.address, epoch: key.epoch, flagged: rec.flagged.filter((q) => !rec.acked.includes(q)), acknowledged: rec.acked, unverified: rec.unverified.filter((q) => !rec.acked.includes(q)) };
+    return { accountId: a.id, address: a.address, epoch: key.epoch, rpcDisagreement: rpcWhy, flagged: rec.flagged.filter((q) => !rec.acked.includes(q)), acknowledged: rec.acked, unverified: rec.unverified.filter((q) => !rec.acked.includes(q)) };
   }
 
   /**
@@ -938,6 +1002,11 @@ export class WalletCore {
    * leaves limits the acknowledgement to those leaves; returns how many flags were cleared.
    */
   async acknowledgeForeignLeaves(id: string, leaves?: number[]): Promise<number> {
+    {
+      const a0 = this.acct(id);
+      const { key } = await this.reconcile(a0);
+      this.rpcDisagreements.delete(a0.address.toLowerCase() + ":" + key.epoch);
+    }
     const a = this.acct(id);
     const { key } = await this.reconcile(a);
     return withLock("foreign:" + a.address + ":" + key.epoch, async () => {
@@ -951,7 +1020,36 @@ export class WalletCore {
   }
 
   /** Ordinary sends refuse while an unexplained leaf use is flagged: another signer may be about to use the same leaf. */
+  /**
+   * Outside review: re-runs the cross-checked scans for this key. Returns the disagreements still present; an empty
+   * list clears the ones remembered earlier. Without fallback RPCs there is nothing to cross-check.
+   */
+  private async rpcDisagreementNow(a: AccountRecord, key: KeyRecord): Promise<string[]> {
+    const k = a.address.toLowerCase() + ":" + key.epoch;
+    if (!this.chain.crossCheckedLeafUsage) { this.rpcDisagreements.delete(k); return []; }
+    const why: string[] = [];
+    try {
+      const u = await this.chain.crossCheckedLeafUsage(a.address, BigInt(key.epoch), Array.from({ length: TOTAL_LEAVES }, (_, q) => q));
+      why.push(...u.disagreements);
+      if (this.chain.crossCheckedLandedUserOps) why.push(...(await this.chain.crossCheckedLandedUserOps(a.address)).disagreements);
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      why.push("the RPCs could not be cross-checked (" + (e instanceof Error ? e.message : String(e)) + ")");
+    }
+    if (why.length) this.rpcDisagreements.set(k, [...new Set(why)]); else this.rpcDisagreements.delete(k);
+    return [...new Set(why)];
+  }
+
+  private rpcDisagreementFor(a: AccountRecord, epoch: number): string[] {
+    return this.rpcDisagreements.get(a.address.toLowerCase() + ":" + epoch) ?? [];
+  }
+
   private async assertNoForeign(a: AccountRecord, epoch: number): Promise<void> {
+    const acctRec = this.acct(a.id);
+    const keyRec = acctRec.keys.find((x) => x.epoch === epoch);
+    if (keyRec && (await this.rpcDisagreementNow(acctRec, keyRec)).length) {
+      fail("LEAF_UNVERIFIED", "The RPCs disagree about this account's key use (" + this.rpcDisagreementFor(acctRec, epoch).join("; ") + "). One of them may be dropping logs or lagging, so ordinary sends are paused and nothing was signed. Try again later, or acknowledge it with acknowledgeForeignLeaves if you checked it yourself.");
+    }
     const rec = await this.readForeign(a.address, epoch);
     const open = rec.flagged.filter((q) => !rec.acked.includes(q));
     if (open.length) {
@@ -973,7 +1071,7 @@ export class WalletCore {
    */
   private async pickCancelLeaf(address: Address, epoch: number, st: LeafState): Promise<number> {
     const qs = Array.from({ length: CANCEL_ONLY_LEAVES }, (_, i) => CANCEL_ONLY_LEAVES_START + i);
-    const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
+    const used = await this.scanUsageOf(address, epoch, qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
     const stored = await this.storedBindings(st.root, epoch, address);
     const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined && stored[x] === undefined);
@@ -1005,7 +1103,7 @@ export class WalletCore {
    */
   private async pickProposeLeaf(address: Address, epoch: number, st: LeafState): Promise<number> {
     const qs = Array.from({ length: PROPOSE_LEAVES }, (_, i) => NORMAL_LEAVES + i);
-    const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
+    const used = await this.scanUsageOf(address, epoch, qs);
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
     const stored = await this.storedBindings(st.root, epoch, address);
     const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined && stored[x] === undefined);
@@ -1564,7 +1662,8 @@ export class WalletCore {
         if (used.some(Boolean)) {
           const usage = await this.scanUsage(a.address, key.epoch);
           const maxUsed = normalMaxUsed(usage);
-          const target = maxUsed + 1 + this.margin;
+          const seen = this.highestOrdinarySeen(usage, st.next, await this.storedBindings(root, key.epoch, a.address));
+          const target = Math.max(maxUsed + 1 + this.margin, seen + 1 + RECOVERY_LEAF_GAP);
           const ff = await s.leaves.fastForward(root, key.epoch, this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage));
           // R5-1: a used leaf at or above our own counter was not signed here: another signer is active right now.
           const flagged = await this.flagForeign(a.address, key.epoch, usage, ff.signed);
@@ -2241,6 +2340,7 @@ export class WalletCore {
       // QMS-02: every seeded key (active and pending alike) moves to max(backup, local, chain + 1) + margin + random
       // skip, keeping the backup's leaf bindings. Only a key with no history anywhere starts at 0.
       let st: LeafState | null = null;
+      let gapInfo = { skippedLeaves: 0, blockedProposeLeaves: [] as number[], blockedCancelLeaves: [] as number[] };
       const signedByEpoch = new Map<number, Record<number, string>>();
       for (const k of rec.keys) {
         if (!k.seed || k.status === "retired") continue;
@@ -2264,6 +2364,13 @@ export class WalletCore {
         const bindOp = (q: number, h: string) => { merge[q] = merge[q] === undefined || merge[q] === h ? h : CONFLICT; };
         for (const o of [...theirRot, ...theirPend]) bindOp(o.leaf, o.hash.slice(2));
         for (const [q, h] of Object.entries(await this.storedBindings(root, k.epoch, rec.address))) bindOp(Number(q), h);
+        // Unmined-signature gap: ops signed after this backup was made, never mined, are invisible once storage is
+        // gone. Skip RECOVERY_LEAF_GAP ordinary leaves past the highest one seen anywhere, and block every propose or
+        // cancel-only slot that no surviving record binds.
+        const hi = this.highestOrdinarySeen(chainUsage, Math.max(snap?.next ?? 0, local.state?.next ?? 0), merge);
+        want = Math.max(want, hi + 1 + RECOVERY_LEAF_GAP);
+        const priorLocal = local.state?.signed ?? {};
+        const blockedHere = this.blockUnprovenSpecial(merge, chainUsage, priorLocal);
         const ff = await s.leaves.fastForward(root, k.epoch, want, merge);
         signedByEpoch.set(k.epoch, ff.signed);
         // R5 integration: the backup's unsettled ordinary ops, only those the merged journal binds.
@@ -2275,7 +2382,10 @@ export class WalletCore {
         const usage = p.usages.get(k.root);
         if (usage) await this.flagForeign(rec.address, k.epoch, usage, ff.signed);
         s.synced.add(root);
-        if (k.root === p.active.root) st = ff;
+        if (k.root === p.active.root) {
+          st = ff;
+          gapInfo = { skippedLeaves: Math.max(0, Math.min(ff.next, NORMAL_LEAVES) - (hi + 1)), blockedProposeLeaves: blockedHere.filter((q) => q < CANCEL_ONLY_LEAVES_START), blockedCancelLeaves: blockedHere.filter((q) => q >= CANCEL_ONLY_LEAVES_START) };
+        }
       }
       if (!st) fail("LEAF_STATE", "the active key's leaf state was not restored");
       // R5 integration: the backup's held charges come back if the merged journal binds their leaf to their hash, so the
@@ -2289,7 +2399,7 @@ export class WalletCore {
           if (add.length) await this.writePending(rec.address, [...mine, ...add]);
         });
       }
-      imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext });
+      imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext, ...gapInfo });
     }
     if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
     const own = await this.installId();
@@ -2299,7 +2409,8 @@ export class WalletCore {
     for (const a of backup.accounts) if (!plans.some((p) => p.a === a)) for (const k of a.keys) zeroize(k.seed);
     return {
       imported, skipped,
-      warning: "Never keep signing from another device that holds the same backup: two signers sharing one LMS key can reuse a one-time leaf.",
+      warning: "Never keep signing from another device that holds the same backup: two signers sharing one LMS key can reuse a one-time leaf."
+        + imported.map((x) => " " + x.label + ": " + x.skippedLeaves + " ordinary key slot(s) skipped and never signed with; " + x.blockedProposeLeaves.length + " proposal and " + x.blockedCancelLeaves.length + " cancel-only slot(s) blocked because nothing proves they were never signed.").join(""),
     };
   }
 }

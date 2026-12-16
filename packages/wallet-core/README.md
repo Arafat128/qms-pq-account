@@ -202,6 +202,16 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   ceiling; if an estimate itself is above a ceiling, or the EIP-7623 floor fit would push verification above 600,000,
   it is refused with `GAS_LIMIT` before signing. A proposal for an undeployed account (which would bundle the ~4.5M
   deployment verification gas) is refused with `INVALID_INPUT`: deploy the account first.
+- **Unmined-signature gap.** Every recovery (backup restore or merge, `recoverLeafState`, rollback detection) moves the
+  ordinary counter to at least `RECOVERY_LEAF_GAP` (32) past the highest ordinary leaf with evidence of use (chain,
+  stored ops, backup bindings), and blocks every propose or cancel-only slot that no surviving record binds. The
+  results report how many leaves were skipped (`skippedLeaves`) and which slots were blocked. Cost: a restore can leave
+  a key unable to propose or, once ordinary leaves are gone, to cancel from that device; funds can still be moved with
+  ordinary sends. More than 32 unmined ordinary ops signed after the last backup would not be covered.
+- **RPC cross-check.** With `rpcFallbackUrls`, the scans behind sync, recovery, restore and rotation slot picks read
+  every endpoint. Any disagreement (logs missing on one side, heads differing, an endpoint unreachable) pauses ordinary
+  sends with `LEAF_UNVERIFIED` until the RPCs agree or the owner acknowledges. Without a fallback RPC a dropped-log
+  reply is only caught when a used leaf has no matching event.
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.

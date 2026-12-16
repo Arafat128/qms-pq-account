@@ -22,7 +22,7 @@ describe("encrypted backup (the only recovery path)", () => {
     const w2 = newWallet(new MemoryStorage(), net);
     const res = await w2.importBackup(blob, PASS2);
     expect(res.skipped).toEqual([]);
-    expect(res.imported[0]).toMatchObject({ address: a.address, backupNext: 3, onchainMaxUsed: 9, nextLeaf: 10 + 16 });
+    expect(res.imported[0]).toMatchObject({ address: a.address, backupNext: 3, onchainMaxUsed: 9, nextLeaf: 10 + 32 });
     expect(w2.isLocked()).toBe(false);
     // R5-1: leaves 3..9 were signed after this backup by another holder of the key (here, the old device): flagged.
     const id2 = res.imported[0].id;
@@ -30,7 +30,7 @@ describe("encrypted backup (the only recovery path)", () => {
     expect((await w2.getForeignLeafAlert(id2)).flagged).toEqual([3, 4, 5, 6, 7, 8, 9]);
     expect(await w2.acknowledgeForeignLeaves(id2)).toBe(7);
     const r = await w2.buildAndSend({ accountId: res.imported[0].id, to: RECIPIENT, valueWei: v() });
-    expect(r.leaf).toBe(26);
+    expect(r.leaf).toBe(42);
     expect(r.txHash).toMatch(/^0x[0-9a-f]{64}$/);
     expect(w2.listAccounts()[0].label).toBe("Main");
     expect(blob).not.toContain("Main");
@@ -53,7 +53,7 @@ describe("encrypted backup (the only recovery path)", () => {
     const blob = await w.exportBackup(PASS2);
     const w2 = newWallet(new MemoryStorage(), net);
     const res = await w2.importBackup(blob, PASS2);
-    expect(res.imported[0]).toMatchObject({ backupNext: 3, onchainMaxUsed: 0, nextLeaf: 3 + 16 });
+    expect(res.imported[0]).toMatchObject({ backupNext: 3, onchainMaxUsed: 0, nextLeaf: 3 + 32 });
     await w2.buildAndSend({ accountId: res.imported[0].id, to: RECIPIENT, valueWei: v() });
     expect(net.reuse).toEqual([]);
   });
@@ -96,10 +96,10 @@ describe("encrypted backup (the only recovery path)", () => {
     await w2.unlock(PASS);
     const res = await w2.importBackup(blob, PASS2);
     expect(w2.listAccounts().map((x) => x.address).sort()).toEqual([a.address, b.address].sort());
-    expect(res.imported[0].nextLeaf).toBe(1 + 16);
+    expect(res.imported[0].nextLeaf).toBe(1 + 32);
     expect(w2.listAccounts().every((x) => x.backupStale)).toBe(true);
     const again = await w2.importBackup(blob, PASS2);
-    expect(again.imported[0].nextLeaf).toBe(17 + 16);
+    expect(again.imported[0].nextLeaf).toBe(17 + 32);
     expect(w2.listAccounts().length).toBe(2);
   });
 

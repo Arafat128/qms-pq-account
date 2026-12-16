@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NORMAL_LEAVES, RESTORE_SKIP_SPAN } from "../src/constants.ts";
+import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, RESTORE_SKIP_SPAN } from "../src/constants.ts";
 import { MemoryStorage } from "../src/storage.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
@@ -61,6 +61,7 @@ describe("restores from one backup get separate random leaf ranges", () => {
     const imp = (await d.importBackup(blob, PASS2)).imported[0];
     const base = NORMAL_LEAVES - 21 + 1 + 16;
     expect(imp.nextLeaf).toBeGreaterThanOrEqual(base);
-    expect(imp.nextLeaf).toBeLessThanOrEqual(NORMAL_LEAVES);
+    // Unmined-signature gap: 32 past the highest used leaf lands past the ordinary leaves here; ordinary sends stop.
+    expect(imp.nextLeaf).toBeLessThanOrEqual(CANCEL_ONLY_LEAVES_START + 8);
   }, 60_000);
 });
