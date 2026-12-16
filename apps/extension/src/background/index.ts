@@ -64,7 +64,8 @@ function exclusive<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // ---- auto-lock ---------------------------------------------------------------
-let lastActivity = 0;
+// Starts "now": a worker that restarted with the vault locked must not treat the first unlock as idle since epoch.
+let lastActivity = Date.now();
 let lockTimer: ReturnType<typeof setTimeout> | undefined;
 const idleLimitMs = () => settings.autoLockMinutes * 60_000;
 
@@ -170,6 +171,7 @@ const handlers: Handlers = {
     if (!isAcceptablePassphrase(passphrase)) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger passphrase");
     await exclusive(async () => {
       await core.createVault(passphrase);
+      touch();
       await core.createAccount(FIRST_ACCOUNT_LABEL);
     });
     await afterVaultReady({});
@@ -181,7 +183,7 @@ const handlers: Handlers = {
     const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
     if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
     try {
-      await exclusive(() => core.unlock(passphrase));
+      await exclusive(async () => { await core.unlock(passphrase); touch(); });
     } catch (e) {
       if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
         const fails = guard.fails + 1;
