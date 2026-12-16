@@ -90,7 +90,7 @@ contract R5RotationGasCapTest is V2TestBase {
         submit(signedOp(1008, proposeCall(B_I, B_ROOT)));
         submit(lowerCapOp(0));
         vm.warp(block.timestamp + 48 hours + 1);
-        submit(gasOp(KEY_B, 1, 0, abi.encodeCall(PQAccountV2.finalizeKeyRotation, (B_ROOT)), 450_000, 300_000, 100_000, 50 gwei));
+        submit(gasOp(KEY_B, 1, 0, abi.encodeCall(PQAccountV2.finalizeKeyRotation, (B_ROOT)), 450_000, 150_000, 100_000, 50 gwei));
         assertEq(account.keyEpoch(), 1);
         assertEq(account.lmsRoot(), B_ROOT);
     }
@@ -152,6 +152,12 @@ contract R5RotationGasCapFuzzTest is V2TestBase {
         return fee != 0 && gas <= (capGwei * 1 gwei) / fee;
     }
 
+    /// @dev Rotation ops validate only within the per-field ceilings and the rotation cost cap.
+    function rotFits(uint64 vgl, uint64 cgl, uint64 pvg, uint64 fee, uint256 rot) internal view returns (bool) {
+        return vgl <= account.ROTATION_MAX_VERIFICATION_GAS() && cgl <= account.ROTATION_MAX_CALL_GAS()
+            && pvg <= account.ROTATION_MAX_PRE_VERIFICATION_GAS() && fits(uint256(vgl) + cgl + pvg, fee, rot);
+    }
+
     /// forge-config: default.fuzz.runs = 1000
     function testFuzz_normalVsRotationCap(uint64 vgl, uint64 cgl, uint64 pvg, uint64 fee, uint48 capSel) public {
         uint48 cap = uint48(bound(capSel, 1_000_000, 10_000_000));
@@ -162,12 +168,12 @@ contract R5RotationGasCapFuzzTest is V2TestBase {
         bytes memory propose = abi.encodeCall(PQAccountV2.proposeKeyRotation, (B_I, B_ROOT));
 
         uint256 snap = vm.snapshotState();
-        assertEq(validate(withGas(1008, propose, sigP, vgl, cgl, pvg, fee), HP), fits(gas, fee, rot) ? 0 : 1, "propose");
+        assertEq(validate(withGas(1008, propose, sigP, vgl, cgl, pvg, fee), HP), rotFits(vgl, cgl, pvg, fee, rot) ? 0 : 1, "propose");
         vm.revertToState(snap);
 
         assertEq(validate(withGas(1008, propose, sigP, 400_000, 100_000, 70_000, 1 gwei), HP), 0);
         assertEq(validate(withGas(1016, abi.encodeCall(PQAccountV2.cancelKeyRotation, ()), sigC, vgl, cgl, pvg, fee), HC),
-            fits(gas, fee, rot) ? 0 : 1, "cancel");
+            rotFits(vgl, cgl, pvg, fee, rot) ? 0 : 1, "cancel");
         assertEq(validate(withGas(9, transferCall(recipient, 1), sigN, vgl, cgl, pvg, fee), HN), fits(gas, fee, cap) ? 0 : 1, "normal");
     }
 }
@@ -251,7 +257,7 @@ contract R5Handler is Test {
         hi %= 2;
         uint8 c = cls(li);
         if (!hasLeaf(c)) return;
-        uint256 gas = bound(gasSel, 400_000, 1_500_000);
+        uint256 gas = bound(gasSel, 400_000, 760_000); // verification <= 600k, within the rotation ceilings
         uint256 fee = bound(feeSel, 0.1 gwei, 200 gwei);
         bool expectOk = c == 1 && !mPending && fits(gas, fee, rotCap());
         uint256 vd = account.validateUserOp(mkOp(li, hi, abi.encodeCall(PQAccountV2.proposeKeyRotation, (newI, newRoot)), gas, fee), hashes[hi], 0);
@@ -272,7 +278,7 @@ contract R5Handler is Test {
         hi %= 2;
         uint8 c = cls(li);
         if (!hasLeaf(c)) return;
-        uint256 gas = bound(gasSel, 400_000, 1_500_000);
+        uint256 gas = bound(gasSel, 400_000, 760_000); // verification <= 600k, within the rotation ceilings
         uint256 fee = bound(feeSel, 0.1 gwei, 200 gwei);
         bool expectOk = mPending && fits(gas, fee, rotCap());
         uint256 vd = account.validateUserOp(mkOp(li, hi, abi.encodeCall(PQAccountV2.cancelKeyRotation, ()), gas, fee), hashes[hi], 0);
