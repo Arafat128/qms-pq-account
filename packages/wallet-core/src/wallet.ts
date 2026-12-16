@@ -608,7 +608,7 @@ export class WalletCore {
       let chosen = margined;
       if (!fits(margined)) {
         const rawGas = bundlerTxGasBound({ ...draft, ...base }, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
-        if (rawGas > MAX_GAS_PER_OP) fail("GAS_CAP", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit; nothing was signed");
+        if (rawGas > MAX_GAS_PER_OP) fail("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit; nothing was signed");
         let lo = 0n, hi = 1000n;
         const at = (t: bigint) => ({
           callGasLimit: base.callGasLimit + ((margined.callGasLimit - base.callGasLimit) * t) / 1000n,
@@ -628,7 +628,7 @@ export class WalletCore {
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
     if (mode === "cancel") {
       const g = bundlerTxGasBound(draft, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
-      if (g > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit");
+      if (g > MAX_GAS_PER_OP) fail("GAS_LIMIT", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit");
     }
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
