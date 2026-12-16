@@ -167,8 +167,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     /// @notice Withdraw from the EntryPoint deposit. Counts against the daily limit like any other outflow.
     function withdrawDepositTo(address payable to, uint256 amount) external onlySelfOrEntryPoint {
         _chargeOutflow(to, amount);
-        _entryPoint.withdrawTo(to, amount);
         emit DepositWithdrawn(to, amount);
+        _entryPoint.withdrawTo(to, amount);
     }
 
     // ---------------------------------------------------------------- key rotation
