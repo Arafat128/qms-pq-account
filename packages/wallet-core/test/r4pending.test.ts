@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type Address, type Hex } from "viem";
 import { RpcBundlerClient } from "../src/chain.ts";
-import { BundlerRejection, CoreError } from "../src/errors.ts";
+import { BundlerRejection, BundlerUncertain, CoreError } from "../src/errors.ts";
 import { MemoryStorage, STORAGE_KEYS } from "../src/storage.ts";
 import { type UserOperationV07 } from "../src/userop.ts";
 import { pendingLedgerName } from "../src/wallet.ts";
@@ -39,6 +39,7 @@ describe("R4-06: RpcBundlerClient only reports an HTTP 200 ERC-4337 rejection as
       const e = await sendError(reply);
       expect(e).toBeInstanceOf(CoreError);
       expect(e).not.toBeInstanceOf(BundlerRejection);
+      expect(e).toBeInstanceOf(BundlerUncertain);
       expect(e!.message).toMatch(/may still land/);
     });
   }
@@ -87,6 +88,16 @@ describe("R4-06 through WalletCore: gateway errors after signing never invite a 
       expect(net.sent.length).toBe(before);
     });
   }
+  it("another BundlerClient: an error with an AAxx reason is a rejection (no charge); one without is pending", async () => {
+    const { net, w, a } = await setup();
+    net.send = async () => { throw new CoreError("BUNDLER", "AA25 invalid account nonce"); };
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("BUNDLER");
+    expect(await w.pendingSends(a.id)).toEqual([]);
+    net.send = async () => { throw new Error("socket hang up"); };
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("pending");
+    expect(await w.pendingSends(a.id)).toHaveLength(1);
+  });
+
   it("a definite rejection is rethrown and holds no charge", async () => {
     const { net, w, a } = await setup();
     const err = await sendError(REJECTED[0][1]);

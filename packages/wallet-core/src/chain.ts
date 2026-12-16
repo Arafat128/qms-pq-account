@@ -1,6 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, getAddress, isHex, type Address, type Hex } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { BundlerRejection, WalletError } from "./errors.ts";
+import { BundlerRejection, BundlerUncertain, WalletError } from "./errors.ts";
 import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
 /** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
@@ -135,16 +135,17 @@ export class JsonRpc {
     if (res.status === 429) throw new RateLimited();
     const send = method === "eth_sendUserOperation";
     const after = send ? "; " + this.outcome(method) : "";
-    if (res.notJson) throw new WalletError(this.kind, method + ": HTTP " + res.status + " with a reply that is not JSON" + (send ? after : "; " + this.outcome(method)));
+    const err = (m: string) => (send ? new BundlerUncertain(m + after) : new WalletError(this.kind, m));
+    if (res.notJson) throw err(method + ": HTTP " + res.status + " with a reply that is not JSON" + (send ? "" : "; " + this.outcome(method)));
     const j = res.json as { result?: T; error?: { message?: unknown; code?: unknown } };
     if (j?.error) {
       const m = String(j.error.message ?? "error");
       if (RATE_LIMITED.test(m)) throw new RateLimited();
       // R4-06: only an HTTP 200 JSON-RPC error that is an ERC-4337 rejection proves the bundler refused the op.
       if (send && res.status === 200 && definiteRejection(j.error.code, m)) throw new BundlerRejection(method + ": " + m, typeof j.error.code === "number" ? j.error.code : undefined);
-      throw new WalletError(this.kind, method + ": " + (res.ok ? "" : "HTTP " + res.status + ", ") + m + after);
+      throw err(method + ": " + (res.ok ? "" : "HTTP " + res.status + ", ") + m);
     }
-    if (!res.ok) throw new WalletError(this.kind, method + ": HTTP " + res.status + after);
+    if (!res.ok) throw err(method + ": HTTP " + res.status);
     return j.result as T;
   }
 
@@ -327,7 +328,7 @@ export class RpcBundlerClient implements BundlerClient {
 
   async send(op: UserOperationV07): Promise<Hex> {
     const h = await this.rpc.call<unknown>("eth_sendUserOperation", [toRpcUserOp(op), this.entryPoint]);
-    if (typeof h !== "string") throw new WalletError("BUNDLER", "eth_sendUserOperation: the bundler returned no userOpHash; the UserOp was already signed and may still land; check its status before retrying");
+    if (typeof h !== "string") throw new BundlerUncertain("eth_sendUserOperation: the bundler returned no userOpHash; the UserOp was already signed and may still land; check its status before retrying");
     return h.toLowerCase() as Hex;
   }
 

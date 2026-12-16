@@ -10,7 +10,7 @@ import {
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
-import { BundlerRejection, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
+import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
 import { LeafStore, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
 import { withLock } from "./lock.ts";
@@ -235,13 +235,14 @@ type SendMode = "normal" | "propose" | "cancel" | "finalize";
 
 /**
  * D-05 / R4-06: a submit error proves the bundler refused the op only when it is a BundlerRejection (RpcBundlerClient:
- * an HTTP 200 ERC-4337 rejection), or, from another BundlerClient, a plain error carrying an AAxx validation reason.
+ * an HTTP 200 ERC-4337 rejection), or, from another BundlerClient, an error carrying an AAxx validation reason that is
+ * not marked BundlerUncertain.
  * Everything else (timeouts, transport errors, gateway 5xx or HTML pages, -32603, a different userOpHash) may have
  * been delivered, so the op is reported pending and stays charged.
  */
 function submitRejected(e: unknown): boolean {
   if (e instanceof BundlerRejection) return true;
-  return e instanceof Error && !(e instanceof CoreError) && AA_REASON.test(e.message);
+  return e instanceof Error && !(e instanceof BundlerUncertain) && AA_REASON.test(e.message);
 }
 
 const fee = (v: unknown, what: string): bigint => {

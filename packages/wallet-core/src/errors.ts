@@ -32,6 +32,12 @@ export class BundlerRejection extends CoreError {
   }
 }
 
+/** R4-06: a send failure after which the op may still land (RpcBundlerClient), even if its text carries an AAxx reason. */
+export class BundlerUncertain extends CoreError {
+  readonly uncertain = true;
+  constructor(message: string) { super("BUNDLER", message); }
+}
+
 /** @deprecated use CoreError */
 export const WalletError = CoreError;
 export type WalletError = CoreError;

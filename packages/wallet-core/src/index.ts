@@ -2,7 +2,7 @@ export { WalletCore, pendingLedgerName } from "./wallet.ts";
 export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport, PendingSend, PrefundStatus } from "./wallet.ts";
 export { MemoryStorage, chromeStorageAdapter, STORAGE_KEYS } from "./storage.ts";
 export type { StorageAdapter, ChromeStorageArea } from "./storage.ts";
-export { BundlerRejection, CoreError, WalletError } from "./errors.ts";
+export { BundlerRejection, BundlerUncertain, CoreError, WalletError } from "./errors.ts";
 export type { CoreErrorCode, WalletErrorCode } from "./errors.ts";
 export { checkPassphrase, MIN_PASSPHRASE_BITS, MIN_PASSPHRASE_CHARS } from "./passphrase.ts";
 export type { PassphraseCheck } from "./passphrase.ts";
