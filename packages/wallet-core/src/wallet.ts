@@ -1,4 +1,4 @@
-import { encodeFunctionData, getAddress, isAddress, isHex, toHex, type Address, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, getAddress, isAddress, isHex, toHex, type Address, type Hex } from "viem";
 import { bytesToHex, ctEqual, hexToBytes, randomBytes, zeroize } from "./bytes.ts";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { hmac } from "@noble/hashes/hmac.js";
@@ -1594,6 +1594,60 @@ export class WalletCore {
       if (proven.size !== targets.length) return stillPossible();
       await this.writePending(a.address, list.filter((p) => !proven.has(p.hash)));
       return proven.size;
+    });
+  }
+
+  /**
+   * Rebuilds a pending-send record that fails authentication (CORRUPTED), from this wallet's stored signed ops and the
+   * chain, with the same rule as releasePendingSends: a hold is dropped only when the chain proves the op can no longer
+   * land (the chain trusts a newer key epoch, or the op's leaf nonce is used on chain). Otherwise the hold is rebuilt
+   * from the stored op (its maximum prefund and value), so the funds stay counted. A bound leaf whose stored op is gone
+   * and that the chain does not prove settled cannot be priced, so nothing is changed and the record stays CORRUPTED.
+   * Never touches leaf records or stored ops: every leaf stays as it was. Signs nothing. A healthy record is left alone
+   * (returns rebuilt: false).
+   */
+  async recoverPendingLedger(accountId: string): Promise<{ accountId: string; rebuilt: boolean; held: number; cleared: number }> {
+    const a = this.acct(accountId);
+    return withLock("account:" + a.address, async () => {
+      const n = pendingLedgerName(a.address);
+      const raw = await this.storage.get(STORAGE_KEYS.app(n));
+      if (!raw) return { accountId: a.id, rebuilt: false, held: 0, cleared: 0 };
+      try { const l = await this.readPending(a.address); return { accountId: a.id, rebuilt: false, held: l.length, cleared: 0 }; }
+      catch (e) { if (!(e instanceof CoreError && e.code === "CORRUPTED")) throw e; }
+      await this.checkChain();
+      const cs = await this.chain.accountState(a.address);
+      const chainEpoch = cs.deployed ? cs.epoch : undefined;
+      const held: PendingCharge[] = [];
+      let cleared = 0;
+      const stuck = (why: string): never => fail("CORRUPTED", "the pending-send record of " + a.address + " could not be rebuilt: " + why + "; it stays blocked and nothing was changed");
+      for (const k of a.keys) {
+        const root = rootKey(k);
+        const l = await this.session().leaves.load(root);
+        const pops = (await loadPendingOps(this.storage, root)).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, a.address));
+        const rops = (await loadRotationOps(this.storage, root)).filter((o) => o.epoch === k.epoch && eqHex(o.op.sender, a.address) && !isUnsigned(o));
+        const stored = new Map<number, StoredPendingOp>();
+        for (const o of [...pops, ...rops]) if (!stored.has(o.leaf)) stored.set(o.leaf, o);
+        const leaves = new Set<number>(stored.keys());
+        if (l.status === "ok") for (const q of Object.keys(l.state!.signed)) leaves.add(Number(q));
+        else stuck("the key records of epoch " + k.epoch + " are " + l.status + ", so its signed key slots can't be listed; recover the key records first");
+        for (const q of [...leaves].sort((x, y) => x - y)) {
+          if (chainEpoch !== undefined && BigInt(k.epoch) < chainEpoch) { cleared++; continue; }
+          const [used] = await this.chain.leafUsage(a.address, BigInt(k.epoch), [q]);
+          if (used) { cleared++; continue; }
+          const o = stored.get(q);
+          if (!o) stuck("key slot " + q + " of epoch " + k.epoch + " was signed here, its stored transaction is gone, and the chain does not show it settled");
+          if (l.status === "ok" && !this.storedOpValid(k, l.state!.signed, a.address, o!)) stuck("the stored transaction for key slot " + q + " of epoch " + k.epoch + " does not match this wallet's key records");
+          let value = 0n;
+          try {
+            const d = decodeFunctionData({ abi: ACCOUNT_ABI, data: o!.op.callData });
+            if (d.functionName === "execute") value = (d.args as readonly unknown[])[1] as bigint;
+          } catch { /* rotation ops move no value */ }
+          const prefund = (o!.op.callGasLimit + o!.op.verificationGasLimit + o!.op.preVerificationGas) * o!.op.maxFeePerGas;
+          if (!held.some((p) => p.hash === o!.hash)) held.push({ hash: o!.hash, epoch: BigInt(k.epoch), leaf: q, prefund, value, at: o!.at });
+        }
+      }
+      await this.writePending(a.address, held);
+      return { accountId: a.id, rebuilt: true, held: held.length, cleared };
     });
   }
 
