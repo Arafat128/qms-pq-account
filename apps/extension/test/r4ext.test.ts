@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { boot, FOREIGN, PASS } from "./harness";
 import { nonceKey } from "../../../packages/wallet-core/src/userop.ts";
+type Hex = `0x${string}`;
 
 const T = 90_000;
 type H = Awaited<ReturnType<typeof boot>>;
@@ -32,6 +33,18 @@ function landFinalize(h: H) {
   const a = h.acct(); const p = a.pending;
   a.retired.add(a.root.toLowerCase()); a.epoch += 1n; a.I = p.I; a.root = p.root; a.leavesUsed = 1; a.pending = null;
   h.net.nonces.set(h.addr() + ":" + nonceKey(a.epoch, 0), 1n);
+  // R4-03: the landed UserOperationEvent carries the userOpHash this wallet bound to leaf 0 of the new key.
+  const hash = boundHash(h, p.root, 0);
+  h.net.block += 1n;
+  h.net.landed.push({ sender: h.addr(), userOpHash: ("0x" + hash) as Hex, nonce: nonceKey(a.epoch, 0) << 64n, success: true, blockNumber: h.net.block });
+}
+function boundHash(h: H, root: string, q: number): string {
+  for (const c of ["a", "b"]) {
+    const v = h.local.m.get("core:qms-pq/leaf/" + root.slice(2).toLowerCase() + "/" + c);
+    const m = typeof v === "string" ? JSON.parse(v).signed?.[q] : undefined;
+    if (typeof m === "string") return m.replace(/^0x/, "").toLowerCase();
+  }
+  throw new Error("no bound hash for leaf " + q);
 }
 async function finalizePending(h: H) {
   await toReady(h);

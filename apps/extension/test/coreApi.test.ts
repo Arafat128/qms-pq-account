@@ -39,7 +39,7 @@ describe("core getLeafUsage in the unlocked watch", () => {
 });
 
 describe("a cancel on a cancel-only leaf below the counter is ours", () => {
-  it("does not flag the owner's own cancel (leaf 1016 below the counter) as foreign, unlocked or locked", async () => {
+  it("does not flag the owner's own cancel (a cancel-only leaf below the counter) as foreign, unlocked or locked", async () => {
     const h = await boot(); await h.setup();
     // D-01 attack: the thief proposes, cancels on 1023 and proposes again; the owner's resync jumps the counter past 1024.
     await h.thiefPropose(1008);
@@ -50,13 +50,15 @@ describe("a cancel on a cancel-only leaf below the counter is ours", () => {
     const c = await h.ok<any>({ type: "cancelRotationFor", accountId: h.account().id });
     expect(c.phase).toBe("cancelled");
     const root = h.account().keys.find((k: any) => k.epoch === 0).root as string;
-    const signed = h.storedSigned(root);
-    expect(signed).toContain(1016);
+    // R4-09: below the counter the cancel-only leaf is picked at random among the free ones (1016-1022).
+    const mine = [...h.storedSigned(root)].filter((q) => q >= 1016 && q <= 1022);
+    expect(mine).toHaveLength(1);
+    const q = mine[0];
     const usage = await h.core().getLeafUsage(h.account().id);
-    expect(usage.localNext).toBeGreaterThan(1016);
-    expect(usage.usedOnChain).toContain(1016);
-    expect(usage.signedHere).toContain(1016);
-    expect(usage.foreign).not.toContain(1016);
+    expect(usage.localNext).toBeGreaterThan(q);
+    expect(usage.usedOnChain).toContain(q);
+    expect(usage.signedHere).toContain(q);
+    expect(usage.foreign).not.toContain(q);
     await h.settle();
     // Whatever the thief burned is reported; our own cancel leaf is never counted among it.
     const burn = (await h.alerts()).alerts.find((a: any) => a.kind === "leaf-burn");
