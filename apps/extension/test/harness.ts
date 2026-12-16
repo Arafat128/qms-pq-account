@@ -2,6 +2,9 @@
 // (EntryPoint + PQAccountV2.2 + bundler) from packages/wallet-core/test/helpers. Only chrome.* and the network are faked.
 import { vi } from "vitest";
 import { FakeNet } from "../../../packages/wallet-core/test/helpers/fakenet.ts";
+import { encodeFunctionData, hexToBytes, toHex } from "../../../packages/wallet-core/node_modules/viem/_esm/index.js";
+import { ACCOUNT_ABI, nonceForLeaf, userOpHash } from "../../../packages/wallet-core/src/userop.ts";
+import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../../../packages/wallet-core/src/lms.ts";
 import type { WalletCore } from "@qms-pq/wallet-core";
 import { getAddress, type Address, type Hex } from "../../../packages/wallet-core/node_modules/viem/_esm/index.js";
 
@@ -120,6 +123,31 @@ export async function boot(opts: { jitter?: boolean } = {}) {
     const r = await ok<any>({ type: "reviewSend", to: RECIPIENT, amount: "0.000001" });
     return call<any>({ type: "send", reviewId: r.reviewId });
   };
+  /** Someone holding a copy of the current key signs leaf q of epoch 0 and submits it directly (as the core tests do). */
+  const thief = async (q: number, callData: Hex) => {
+    const k = account().keys.find((x: any) => x.epoch === 0);
+    const I = hexToBytes(k.I); const seed = new Uint8Array(k.seed);
+    const op: any = {
+      sender: addr(), nonce: nonceForLeaf(0n, q), callData, signature: "0x",
+      callGasLimit: 60_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n,
+      maxFeePerGas: net.maxFee, maxPriorityFeePerGas: net.maxFee,
+    };
+    const hash = userOpHash(op, 19480);
+    op.signature = toHex(lmsSignAt(I, seed, buildTree(I, seed, WALLET_LMS, WALLET_LMOTS), q, hexToBytes(hash), WALLET_LMS, WALLET_LMOTS, 4));
+    return net.send(op);
+  };
+  const thiefPropose = (q: number, key = FOREIGN) => thief(q, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [key.I, key.root] }));
+  const thiefCancel = (q: number) => thief(q, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }));
+  /** Leaf indices this wallet bound for the key with this root, read straight from the stored core leaf records. */
+  const storedSigned = (root: string) => {
+    const r = root.slice(2).toLowerCase();
+    const s = new Set<number>();
+    for (const c of ["a", "b"]) {
+      const v = local.m.get("core:qms-pq/leaf/" + r + "/" + c);
+      if (typeof v === "string") for (const q of Object.keys(JSON.parse(v).signed ?? {})) s.add(Number(q));
+    }
+    return [...s].sort((x, y) => x - y);
+  };
   const settle = () => new Promise((r) => setTimeout(r, 30));
   const alerts = async () => (await ok<any>({ type: "checkSecurity" }));
   const fireAlarm = async () => { for (const l of listeners.alarm) l({ name: "qms-security-watch" }); await settle(); await ok({ type: "getSecurityAlerts" }); };
@@ -139,5 +167,5 @@ export async function boot(opts: { jitter?: boolean } = {}) {
     await ok({ type: "confirmBackup" });
     return ok<any>({ type: "executeRotation" });
   };
-  return { net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
+  return { thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
 }
