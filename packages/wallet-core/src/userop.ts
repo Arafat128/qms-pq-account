@@ -1,7 +1,7 @@
 import {
   concat, encodeAbiParameters, encodeFunctionData, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
-import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
+import { ENTRYPOINT_V07, MAX_GAS_PER_OP, PQ_ACCOUNT_FACTORY } from "./constants.ts";
 import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
 import { WALLET_SIG_LEN } from "./lms.ts";
 
@@ -121,7 +121,18 @@ export function bundlerTxGasBound(op: UserOperationV07, executorGasMultiplier: b
   const data = encodeFunctionData({ abi: HANDLE_OPS_ABI, functionName: "handleOps", args: [[packUserOp(op)], "0xffffffffffffffffffffffffffffffffffffffff"] });
   const calldataCost = BigInt(((data.length - 2) / 2) * 16);
   const floor = ((op.callGasLimit + 10_000n) * 64n) / 63n + op.verificationGasLimit + 30_000n + calldataCost;
-  return (floor * executorGasMultiplier) / 100n;
+  const alto = (floor * executorGasMultiplier) / 100n;
+  // D-04: on a chain with EIP-7623 (Prague) a transaction needs gasLimit >= 21000 + 10 x tokens, with tokens =
+  // zero bytes + 4 x non-zero bytes of its calldata. Alto sets the bundle gas limit from its AA95 floor, so when the
+  // 7623 floor is higher the bundle transaction fails ("GasFloorMoreThanGasLimit") after the op was signed. Count the
+  // floor, over calldata encoded with the all-0xff beneficiary (every beneficiary byte non-zero, so never fewer
+  // tokens than the real one), and never report less than it.
+  let tokens = 0;
+  for (let i = 2; i < data.length; i += 2) tokens += data[i] === "0" && data[i + 1] === "0" ? 1 : 4;
+  const eip7623 = 21_000n + 10n * BigInt(tokens);
+  // Above Alto's own limit the bundle cannot carry the floor: report more than MAX_GAS_PER_OP so the op is refused.
+  if (eip7623 > alto) return eip7623 > MAX_GAS_PER_OP ? eip7623 : MAX_GAS_PER_OP + 1n;
+  return alto;
 }
 
 /** PQAccountV2 binds the leaf to the 2D nonce: key = keyEpoch << 32 | q, sequence 0. */

@@ -30,11 +30,14 @@ export interface ChainReader {
   /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
   spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
   /**
-   * Optional. QMS the account can pay gas and value from: its native balance plus its EntryPoint deposit.
-   * When absent, the core skips its prefund check.
+   * The account's native balance and its EntryPoint deposit, separately. Required in practice: when a reader does not
+   * provide it, the core refuses to sign (PREFUND_UNAVAILABLE) instead of skipping the prefund check.
    */
-  accountFunds?(account: Address): Promise<bigint>;
+  accountFunds?(account: Address): Promise<AccountFunds>;
 }
+
+/** A-02: kept apart because the EntryPoint takes the prefund from the deposit first, but value only ever comes from the balance. */
+export interface AccountFunds { balance: bigint; deposit: bigint }
 
 export interface GasPrice { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
 export interface GasEstimate { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }
@@ -88,12 +91,19 @@ export class JsonRpc {
     };
   }
 
+  private outcome(what: string, rate = false) {
+    // D-05: eth_sendUserOperation runs after the UserOp is signed, so a missing answer does not mean it was not delivered.
+    return what === "eth_sendUserOperation"
+      ? "the UserOp was already signed and may still land; check its status before retrying"
+      : "nothing was signed, try again" + (rate ? " in a minute" : "") + " or set your own RPC";
+  }
+
   private timedOut(what: string) {
-    return new WalletError(this.kind, what + ": the RPC endpoint did not answer before the timeout; nothing was signed, try again or set your own RPC");
+    return new WalletError(this.kind, what + ": the RPC endpoint did not answer before the timeout; " + this.outcome(what));
   }
 
   private rateLimited(what: string) {
-    return new WalletError(this.kind, what + ": the RPC endpoint is rate limiting requests; nothing was signed, try again in a minute or set your own RPC");
+    return new WalletError(this.kind, what + ": the RPC endpoint is rate limiting requests; " + (what === "eth_sendUserOperation" ? this.outcome(what, true) : "nothing was signed, try again in a minute or set your own RPC"));
   }
 
   /** Sends the request and parses the JSON reply, failing with a clear error if either does not settle within ms. */
@@ -262,12 +272,12 @@ export class RpcChainReader implements ChainReader {
     };
   }
 
-  async accountFunds(account: Address): Promise<bigint> {
+  async accountFunds(account: Address): Promise<AccountFunds> {
     const [bal, dep] = await Promise.all([
       this.rpc.call<Hex>("eth_getBalance", [account, "latest"]),
       this.rpc.call<Hex>("eth_call", [{ to: this.entryPoint, data: encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", args: [account] }) }, "latest"]),
     ]);
-    return BigInt(bal) + (decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint);
+    return { balance: BigInt(bal), deposit: decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "balanceOf", data: dep }) as bigint };
   }
 
   async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {

@@ -28,6 +28,7 @@ await core.importBackup(blob, backupPass);    // chain-checked leaf skip; create
 await core.planRotation(a.id);                // { used, total, remaining, recommended, summary, phase, executeAfter, newRoot, ... }
 await core.executeRotation(a.id);             // propose -> { phase: "proposed", txHash, executeAfter }; before then { phase: "waiting" };
                                               // after executeAfter the new key finalizes -> { phase: "finalized", txHash, newEpoch }
+                                              // a finalize sent but not yet included -> { phase: "finalize-pending" }
 await core.cancelRotation(a.id);              // cancel a pending rotation (e.g. one the wallet did not propose)
 await core.getPendingRotation(a.id);         // read-only pending rotation: { pending, halfPending, isOurs, phase, ... }
 ```
@@ -39,7 +40,7 @@ plus `WEAK_PASSPHRASE`, `ROLLBACK_DETECTED` (nothing signed, retry), `BACKUP_REQ
 (the bundler quoted `maxFeePerGas` 0, which PQAccountV2.2 rejects; nothing signed), `CANCEL_GAS_CAPPED`
 (a cancel with tight limits would still exceed the gas cost cap; nothing signed),
 `ROTATION_PENDING_FOREIGN`, `CHAIN`, `BUNDLER`,
-`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes.
+`INVALID_INPUT`, `NOT_FOUND`. `buildAndSend` returns `status: "pending"` without `txHash` if no receipt arrives in 3 minutes. If submitting fails with a timeout, a rate limit or a network error, the signed op may already be with the bundler: the result is `pending` with a `warning` that it may still land (or the receipt, if it appears), and the leaf stays used. An explicit bundler rejection is still raised as an error.
 Account labels are stored only inside the encrypted vault and backups.
 
 Argon2id is the pure-JS `@noble/hashes` implementation (no WASM), so the extension CSP needs no `'wasm-unsafe-eval'`.
@@ -88,13 +89,18 @@ PQAccountV2.2 leaf classes (the contract enforces them):
 
 Propose and cancel are whole-callData UserOps and take effect during validation, so one that would do nothing
 fails validation and spends no leaf. A propose uses the next unused propose leaf (1008 or later). A cancel uses the
-next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf, otherwise a
-cancel-only leaf. It never skips ahead to the cancel-only leaves. Because at most 7 cancels can happen while a
-rotation is pending, at least one cancel-only leaf is always left, so a pending rotation can always be cancelled.
-When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf.
+next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf. It never
+skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses the lowest cancel-only leaf
+that is unused on chain and not signed by this wallet, even one below the counter (a resync or restore can jump the
+counter past a leaf a thief left free). Because at most 7 cancels can happen while a rotation is pending, at least
+one cancel-only leaf is always left on chain, so a pending rotation can always be cancelled.
+When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf above
+every used leaf.
 If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
 it cannot be finalized, and cancel + propose again recovers. `getPendingRotation(id)` reads the on-chain pending
 rotation without writing, and flags a proposal to a key this wallet does not hold (`foreign-pending`, `foreign-half-pending`).
+`getLeafUsage(id)` compares the leaves used on chain with the leaves this wallet bound and returns `foreign`: leaves
+someone else signed. A resync moving the counter past them does not make them this wallet's own.
 `executeRotation` refuses while the newest backup predates the new key (an older backup cannot control the account
 afterwards). There is no emergency rotation: PQAccountV2.1 removed `rotateKeyEmergency` (QMS-01), so every key
 change waits the security delay; passing the old `{ emergency }` option fails with `INVALID_INPUT`. Step 1: the current key signs `proposeKeyRotation(I, root)`. Step 2, once `executeAfter` (48 h by default)
@@ -131,12 +137,18 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
   account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
 - **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
+- **B-08: a resync can block proposing.** When local leaf state is resynced after a leaf above the counter was used on
+  chain (for example a thief spent leaf 1015, or leaf 1023), the counter moves to the highest used leaf + 1 + margin,
+  capped at the first unused cancel-only leaf above every used leaf. If that lands on 1016 or later, or past 1024,
+  `executeRotation` can no longer propose (KEYS_EXHAUSTED), even though propose leaves may be free. Cancelling still works
+  (D-01). Signing skipped propose or normal leaves below the counter is not done, because a lost local binding could
+  make such a leaf reusable; changing that policy is a separate decision.
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.
 - **The RPC is trusted** for chain reads. It cannot choose what gets signed (the hash is computed locally), and its answers
   only move the leaf counter forward. A lying RPC could still hide used leaves during a restore.
-- **Deployment** costs about 5.1M verification gas on PQAccountV2.2. The per-UserOp gas check mirrors the local Alto bundler's 7M `max-gas-per-user-op`, which applies to the bundle transaction gas limit (AA95 floor x 105%), not to the sum of the UserOp gas limits; a first send with initCode fits with its full margins. If only the margins would push an op over that limit, they are reduced (never below the estimate); `GAS_LIMIT` is raised only when the unmargined estimate itself does not fit. `GAS_CAP` means something else: the maximum fee (gas limits x `maxFeePerGas`) is above the account's fee cap. Before signing, the account's balance plus its EntryPoint deposit must cover the prefund (all gas limits x `maxFeePerGas`) plus any value sent.
+- **Deployment** costs about 5.1M verification gas on PQAccountV2.2. The per-UserOp gas check mirrors the local Alto bundler's 7M `max-gas-per-user-op`, which applies to the bundle transaction gas limit (AA95 floor x 105%), not to the sum of the UserOp gas limits; a first send with initCode fits with its full margins. If only the margins would push an op over that limit, they are reduced (never below the estimate); `GAS_LIMIT` is raised only when the unmargined estimate itself does not fit. QMS Testnet 2 block headers carry `requestsHash`, a Prague field, so EIP-7623 is treated as active: the gas bound is never below the bundle transaction's EIP-7623 calldata floor (21000 + 10 x tokens), and an op whose floor is above the bundle gas limit Alto would set is refused with `GAS_LIMIT` before signing. `GAS_CAP` means something else: the maximum fee (gas limits x `maxFeePerGas`) is above the account's fee cap. Before signing, the account's balance must cover any value sent plus whatever part of the prefund (all gas limits x `maxFeePerGas`) its EntryPoint deposit does not cover; the deposit never pays value. `ChainReader.accountFunds` returns `{ balance, deposit }`. The check runs for every UserOp, cancels included; a chain reader without `accountFunds` makes every send fail with `PREFUND_UNAVAILABLE` before signing.
   As a fallback, `deploymentCall` returns the permissionless factory call for any EOA (the address commits to the key
   and daily limit, so this cannot be front-run into a different account).
 - `executeRotation` in the `waiting` phase sends nothing and has no `txHash`.

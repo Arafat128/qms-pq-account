@@ -74,6 +74,8 @@ export class FakeNet implements ChainReader, BundlerClient {
     const x = this.accounts.get(getAddress(a))!;
     return { remainingToday: x.dailyLimit > x.spent ? x.dailyLimit - x.spent : 0n, allowlisted: false };
   }
+  /** Test funds: generous by default, so the prefund check passes unless a test overrides them. */
+  async accountFunds(_a: Address) { this.up(); return { balance: 10n ** 21n, deposit: 0n }; }
   async spendInfo(a: Address) {
     this.up();
     const x = this.accounts.get(getAddress(a))!;

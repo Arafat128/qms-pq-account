@@ -57,7 +57,7 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
   it("refuses before signing when the balance cannot cover the prefund, and passes when it can", async () => {
     const { net, w, a } = await fresh();
     let funds = 0n;
-    (net as any).accountFunds = async () => funds;
+    (net as any).accountFunds = async () => ({ balance: funds, deposit: 0n });
     const err = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }).catch((e) => e);
     expect(err.code).toBe("CHAIN");
     expect(err.message).toMatch(/insufficient funds/);
@@ -66,7 +66,7 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     funds = 6_290_012n * 1_000_000_000n + 1n; // exactly the prefund at the fake 1 gwei fee, plus the 1 wei value
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
     const { w: w2, a: a2, net: net2 } = await fresh();
-    (net2 as any).accountFunds = async () => 6_290_012n * 1_000_000_000n; // one wei short of prefund + value
+    (net2 as any).accountFunds = async () => ({ balance: 6_290_012n * 1_000_000_000n, deposit: 0n }); // one wei short of prefund + value
     expect(await code(w2.buildAndSend({ accountId: a2.id, to: RECIPIENT, valueWei: 1n }))).toBe("CHAIN");
     expect(net2.sent.length).toBe(0);
   });
