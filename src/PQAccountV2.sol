@@ -426,7 +426,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     }
 
     /// @dev Bounds what one UserOp can pay in gas, so a stolen key plus a hostile bundler cannot drain the account
-    ///      through fees. A cost above the stored cap but within a pending raise is valid only from that raise's
+    ///      through fees. Without a paymaster maxFeePerGas must be non-zero, so no operation (and no leaf) is free
+    ///      to the account's key holder; any real bundler prices above zero. A cost above the stored cap but within a pending raise is valid only from that raise's
     ///      executeAfter on (returned as validAfter, enforced by the EntryPoint).
     function _checkGasCost(PackedUserOperation calldata userOp) internal view returns (bool ok, uint48 validAfter) {
         if (userOp.paymasterAndData.length != 0) return (true, 0);
@@ -435,7 +436,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         if (pvg > type(uint128).max) return (false, 0);
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
         uint256 maxFee = uint128(uint256(userOp.gasFees));
-        if (maxFee == 0 || gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
+        if (maxFee == 0) return (false, 0);
+        if (gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
         uint48 pendingAfter = _pendingGasCapAfter;
         if (pendingAfter != 0 && gasLimit <= (uint256(_pendingGasCapGwei) * 1 gwei) / maxFee) return (true, pendingAfter);
         return (false, 0);

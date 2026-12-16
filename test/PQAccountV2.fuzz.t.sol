@@ -58,7 +58,7 @@ contract PQAccountV2FuzzTest is V2TestBase {
         op.accountGasLimits = bytes32((uint256(vgl) << 128) | uint256(cgl));
         op.preVerificationGas = pvg;
         op.gasFees = bytes32((uint256(1) << 128) | uint256(maxFee));
-        bool ok = (uint256(vgl) + cgl + pvg) * maxFee <= 0.01 ether;
+        bool ok = maxFee != 0 && (uint256(vgl) + cgl + pvg) * maxFee <= 0.01 ether;
         assertEq(validate(op, HF), ok ? 0 : 1);
     }
 

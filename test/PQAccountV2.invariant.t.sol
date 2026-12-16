@@ -206,6 +206,19 @@ contract V2Handler is Test {
         if (ok) violate("immediate rotation accepted");
     }
 
+    /// @dev QMS-01: without a paymaster a zero maxFeePerGas never validates, so no leaf is spent for free.
+    function zeroFeeOp(uint256 li, uint256 hi, uint256 sel) external {
+        li %= 2;
+        hi %= 2;
+        uint256 q = li == 0 ? NORMAL_LEAF : RESERVED_LEAF;
+        bytes memory callData = sel % 2 == 0 && li == 0
+            ? abi.encodeCall(PQAccountV2.execute, (recipients[0], 1, ""))
+            : abi.encodeCall(PQAccountV2.cancelKeyRotation, ());
+        PackedUserOperation memory o = op(account.nonceFor(mEpoch, q), callData, sigs[keccak256(abi.encode(uint256(mActive), li, hi))]);
+        o.gasFees = bytes32(uint256(1 gwei) << 128);
+        if (account.validateUserOp(o, hashes[hi], 0) != 1) violate("zero-fee op validated");
+    }
+
     /// @dev Signature from key k at a normal or reserved leaf over hash hi, presented with hash hUsed, at an epoch
     ///      offset from the model, for one of three call types, optionally tampered.
     function validateOp(uint256 ks, uint256 li, uint256 hi, uint256 hUsed, uint256 epochOff, uint256 sel, uint256 m)
@@ -268,7 +281,7 @@ contract PQAccountV2InvariantTest is V2TestBase {
                 for (uint256 hi = 0; hi < 2; hi++) handler.setSig(k, li, hi, lmsSignDir(dirs[k], leaves[li], h[hi]));
             }
         }
-        bytes4[] memory selectors = new bytes4[](13);
+        bytes4[] memory selectors = new bytes4[](14);
         selectors[0] = V2Handler.warp.selector;
         selectors[1] = V2Handler.spend.selector;
         selectors[2] = V2Handler.setLimit.selector;
@@ -282,6 +295,7 @@ contract PQAccountV2InvariantTest is V2TestBase {
         selectors[10] = V2Handler.validateOp.selector;
         selectors[11] = V2Handler.validateOp.selector;
         selectors[12] = V2Handler.validateOp.selector;
+        selectors[13] = V2Handler.zeroFeeOp.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
