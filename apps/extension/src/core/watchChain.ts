@@ -11,6 +11,7 @@
 // locked (alarm checks against the session snapshot), when the core has no session and cannot answer. Whether a
 // pending key is ours (isOurs) comes from the core while unlocked; see localAccounts() in background/index.ts.
 import { RpcChainReader, TOTAL_LEAVES } from "@qms-pq/wallet-core";
+import type { LandedUserOp } from "@qms-pq/wallet-core";
 import type { WatchAccountState, WatchChain, WatchChainState } from "../background/watch";
 import type { CoreNetwork } from "./types";
 
@@ -40,6 +41,27 @@ const readOnlyFetch = (url: string, init: FetchInit) =>
 export interface WatchChainExt extends WatchChain {
   /** Whether specific leaves of an epoch are used on chain (small reads, e.g. leaf 1015 for B-08). */
   readLeafUsage(address: string, epoch: number, leaves: number[]): Promise<boolean[]>;
+  /** R4-03: included UserOps of the account (EntryPoint UserOperationEvent logs). */
+  readLandedUserOps(address: string): Promise<LandedUserOp[]>;
+}
+
+/** R4-03 (locked watch): same rule as core getLeafUsage. A used leaf is foreign if this wallet never bound it, or if the
+ *  UserOp that landed on it does not carry exactly the userOpHash this wallet bound (hex, no 0x). Fails closed. */
+export function foreignByHash(usedLeaves: number[], signed: { leaves: number[]; hashes?: Record<number, string> }, landed: LandedUserOp[], epoch: number): number[] {
+  const own = new Set(signed.leaves);
+  const byLeaf = new Map<number, Set<string>>();
+  for (const e of landed) {
+    if (e.nonce >> 96n !== BigInt(epoch)) continue;
+    const q = Number((e.nonce >> 64n) & 0xffffffffn);
+    const set = byLeaf.get(q) ?? new Set<string>();
+    set.add(e.userOpHash.toLowerCase().replace(/^0x/, ""));
+    byLeaf.set(q, set);
+  }
+  return usedLeaves.filter((q) => {
+    if (!own.has(q)) return true;
+    const l = byLeaf.get(q), bound = signed.hashes?.[q];
+    return !l || l.size !== 1 || !bound || !/^[0-9a-f]{64}$/.test(bound) || !l.has(bound);
+  }).sort((a, b) => a - b);
 }
 
 export function createWatchChain(network: () => CoreNetwork): WatchChainExt {
@@ -58,6 +80,9 @@ export function createWatchChain(network: () => CoreNetwork): WatchChainExt {
       const used = await r().leafUsage(address as never, BigInt(epoch), all);
       if (used.length !== TOTAL_LEAVES) throw new Error("incomplete leaf usage scan");
       return used.flatMap((u, q) => (u ? [q] : []));
+    },
+    async readLandedUserOps(address) {
+      return r().landedUserOps(address as never);
     },
     async readLeafUsage(address, epoch, leaves) {
       const used = await r().leafUsage(address as never, BigInt(epoch), leaves);

@@ -155,7 +155,7 @@ describe("signed leaf records", () => {
   const rec = (signedMap: Record<string, string>, r = root) => JSON.stringify({ kind: "qms-pq-leaf", v: 1, root: r, epoch: 0, next: 3, seq: 1, signed: signedMap, writer: "x", mac: "y" });
   it("unions both copies and ignores other keys' records", () => {
     const s = signedFromRecords("0x" + root, [rec({ 0: "a", 2: "b" }), rec({ 2: "b", 1008: "c" }), rec({ 5: "d" }, "cd".repeat(32))]);
-    expect(s).toEqual({ known: true, leaves: [0, 2, 1008], epoch: 0 });
+    expect(s).toEqual({ known: true, leaves: [0, 2, 1008], epoch: 0, hashes: { 0: "a", 2: "b", 1008: "c" } });
   });
   it("is unknown when no record is readable", () => {
     expect(signedFromRecords(root, [undefined, "not json"]).known).toBe(false);
