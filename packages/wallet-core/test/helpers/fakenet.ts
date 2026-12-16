@@ -36,6 +36,8 @@ export class FakeNet implements ChainReader, BundlerClient {
   maxFee = 1_000_000_000n;
   /** Next propose UserOp is included but its execution reverts: the proposal stays half-pending (executeAfter 0). */
   failNextProposeExecution = false;
+  /** Next finalize UserOp is included but reverts (e.g. a cancel in the same bundle cleared the proposal): pending cleared, new-key leaf spent. */
+  failNextFinalizeExecution = false;
   events: { name: string; I?: Hex; root?: Hex; executeAfter?: number }[] = [];
 
   private up() { if (this.offline) throw new CoreError("CHAIN", "network down"); }
@@ -168,7 +170,8 @@ export class FakeNet implements ChainReader, BundlerClient {
     } else if (call.functionName === "cancelKeyRotation") {
       // validation already cleared it
     } else if (call.functionName === "finalizeKeyRotation") {
-      activate(acct.pending!.I, acct.pending!.root, 1);
+      if (this.failNextFinalizeExecution) { this.failNextFinalizeExecution = false; success = false; reason = "NoPendingRotation"; acct.pending = null; }
+      else activate(acct.pending!.I, acct.pending!.root, 1);
     } else { success = false; reason = "unsupported in fake"; }
     this.block += 1n;
     this.receipts.set(hash, { userOpHash: hash, success, reason, actualGasUsed: 280_000n, actualGasCost: 280_000n * op.maxFeePerGas, txHash: hash, blockNumber: this.block });

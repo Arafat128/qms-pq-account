@@ -120,8 +120,13 @@ export interface RotationPlan {
 export interface RotationResult {
   /** proposed: proposeKeyRotation landed, call again after executeAfter. waiting: delay not over, nothing sent.
    *  finalized: the new key is active (finalizeKeyRotation). half-pending: the proposal was recorded but its
-   *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again. */
-  phase: "proposed" | "waiting" | "finalized" | "half-pending";
+   *  execution did not start the delay (executeAfter 0); cancel it with cancelRotation, then propose again.
+   *  finalize-failed: the finalize was included but the new key is not active; a leaf of the new key was used. */
+  phase: "proposed" | "waiting" | "finalized" | "half-pending" | "finalize-failed";
+  /** finalize-failed only: true, because an included finalize spends its leaf of the new key even when it reverts. */
+  newKeyLeafUsed?: boolean;
+  /** finalize-failed only: what happened and what to do next. */
+  message?: string;
   txHash?: Hex; userOpHash?: Hex; executeAfter?: number; newEpoch: number; newRoot: Hex; send?: SendResult;
 }
 
@@ -783,7 +788,29 @@ export class WalletCore {
     }
     if (plan.phase === "proposed") return out("waiting", undefined, plan.executeAfter);
     const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "finalizeKeyRotation", args: [plan.newRoot] });
-    return out("finalized", await settle(await this.sendCall(a, data, "finalize"), "finalized"), plan.executeAfter);
+    // N-01: a finalize is always sent alone, as its own single-op submission; this core never batches UserOps.
+    // A cancel by the current key anywhere in the same bundle clears the proposal before the finalize executes,
+    // so the finalize reverts and its leaf of the new key is spent.
+    const sent = await this.sendCall(a, data, "finalize");
+    if (sent.status === "pending") return out("finalized", sent, plan.executeAfter);
+    // Check the receipt and the chain: keyEpoch(), lmsRoot() and pendingKeyRotation() must show the new key.
+    const cs = await this.chain.accountState(a.address);
+    const active = cs.deployed && cs.epoch === BigInt(plan.nextEpoch) && !!cs.root && eqHex(cs.root, plan.newRoot) && !cs.pending;
+    if (sent.status === "included" && active) {
+      await this.reconcile(a);
+      return out("finalized", sent, plan.executeAfter);
+    }
+    const why = sent.status === "reverted"
+      ? "the finalize was included but reverted" + (sent.reason ? " (" + sent.reason + ")" : "")
+      : "the finalize was included but the chain does not show the new key as active";
+    const state = active ? "the new key is active now"
+      : cs.pending ? (cs.pending.executeAfter === 0 ? "the proposal is still recorded but its delay never started; cancel it and propose again" : "the rotation is still pending")
+      : "nothing is pending any more (it was cancelled, or another key is active); if it was cancelled, propose again";
+    return {
+      ...out("finalize-failed", sent, plan.executeAfter),
+      newKeyLeafUsed: true,
+      message: why + "; a leaf of the new key (epoch " + plan.nextEpoch + ", leaf " + sent.leaf + ") was used. " + state + ".",
+    };
   }
 
   /**

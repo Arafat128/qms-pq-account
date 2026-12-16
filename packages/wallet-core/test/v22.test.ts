@@ -272,3 +272,39 @@ describe("PQAccountV2.2 cancel under a low gas cost cap (N-02)", () => {
   });
 
 });
+
+describe("PQAccountV2.2 finalize sent alone and checked (N-01)", () => {
+  async function ready() {
+    const t = await setup(5);
+    const prop = await t.w.executeRotation(t.a.id);
+    expect(prop.phase).toBe("proposed");
+    t.net.now += 172800;
+    return t;
+  }
+
+  it("a successful finalize is one UserOp and is confirmed against keyEpoch, lmsRoot and pendingKeyRotation", async () => {
+    const { net, w, a, acct } = await ready();
+    const before = net.sent.length;
+    const plan = await w.planRotation(a.id);
+    const fin = await w.executeRotation(a.id);
+    expect(fin).toMatchObject({ phase: "finalized", newEpoch: 1 });
+    expect(fin.send).toMatchObject({ status: "included", leaf: 0, epoch: 1 });
+    expect(net.sent.length).toBe(before + 1);
+    expect(acct).toMatchObject({ epoch: 1n, root: plan.newRoot, pending: null });
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("a finalize that is included but reverts returns finalize-failed and says a new-key leaf was used", async () => {
+    const { net, w, a, acct } = await ready();
+    const before = net.sent.length;
+    net.failNextFinalizeExecution = true;
+    const fin = await w.executeRotation(a.id);
+    expect(fin.phase).toBe("finalize-failed");
+    expect(fin.newKeyLeafUsed).toBe(true);
+    expect(fin.send).toMatchObject({ status: "reverted", leaf: 0, epoch: 1 });
+    expect(fin.message).toMatch(/leaf of the new key .* was used/);
+    expect(fin.message).toMatch(/nothing is pending/);
+    expect(net.sent.length).toBe(before + 1);
+    expect(acct).toMatchObject({ epoch: 0n, pending: null });
+  });
+});
