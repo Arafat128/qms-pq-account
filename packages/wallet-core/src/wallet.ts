@@ -661,23 +661,32 @@ export class WalletCore {
       };
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
+      // A-01: shrink the verificationGasLimit margin first and keep the callGasLimit and preVerificationGas margins,
+      // which the bundler's estimate does not pad; only if the full margins there still do not fit are they shrunk too.
       const fits = (g: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }) =>
         bundlerTxGasBound({ ...draft, ...g }, BUNDLER_EXECUTOR_GAS_MULTIPLIER) <= MAX_GAS_PER_OP;
       let chosen = margined;
       if (!fits(margined)) {
         const rawGas = bundlerTxGasBound({ ...draft, ...base }, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
         if (rawGas > MAX_GAS_PER_OP) fail("GAS_LIMIT", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit; nothing was signed");
-        let lo = 0n, hi = 1000n;
-        const at = (t: bigint) => ({
-          callGasLimit: base.callGasLimit + ((margined.callGasLimit - base.callGasLimit) * t) / 1000n,
-          preVerificationGas: base.preVerificationGas + ((margined.preVerificationGas - base.preVerificationGas) * t) / 1000n,
-          verificationGasLimit: base.verificationGasLimit + ((margined.verificationGasLimit - base.verificationGasLimit) * t) / 1000n,
-        });
-        while (lo < hi) {
-          const mid = (lo + hi + 1n) / 2n;
-          if (fits(at(mid))) lo = mid; else hi = mid - 1n;
+        const search = (at: (t: bigint) => typeof margined) => {
+          let lo = 0n, hi = 1000n;
+          while (lo < hi) {
+            const mid = (lo + hi + 1n) / 2n;
+            if (fits(at(mid))) lo = mid; else hi = mid - 1n;
+          }
+          return at(lo);
+        };
+        const keepCall = { callGasLimit: margined.callGasLimit, preVerificationGas: margined.preVerificationGas };
+        if (fits({ ...keepCall, verificationGasLimit: base.verificationGasLimit })) {
+          chosen = search((t) => ({ ...keepCall, verificationGasLimit: base.verificationGasLimit + ((margined.verificationGasLimit - base.verificationGasLimit) * t) / 1000n }));
+        } else {
+          chosen = search((t) => ({
+            callGasLimit: base.callGasLimit + ((margined.callGasLimit - base.callGasLimit) * t) / 1000n,
+            preVerificationGas: base.preVerificationGas + ((margined.preVerificationGas - base.preVerificationGas) * t) / 1000n,
+            verificationGasLimit: base.verificationGasLimit,
+          }));
         }
-        chosen = at(lo);
       }
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;

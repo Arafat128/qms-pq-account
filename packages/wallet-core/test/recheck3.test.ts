@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { encodeFunctionData, getAddress, hexToBytes, toHex, type Address, type Hex } from "viem";
 import { MemoryStorage } from "../src/storage.ts";
-import { ACCOUNT_ABI, nonceForLeaf, userOpHash, type UserOperationV07 } from "../src/userop.ts";
+import { ACCOUNT_ABI, bundlerTxGasBound, nonceForLeaf, userOpHash, type UserOperationV07 } from "../src/userop.ts";
 import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
-import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES } from "../src/constants.ts";
+import { BUNDLER_EXECUTOR_GAS_MULTIPLIER, CANCEL_ONLY_LEAVES_START, MAX_GAS_PER_OP, NORMAL_LEAVES } from "../src/constants.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
 
@@ -278,5 +278,42 @@ describe("A-03: the prefund check counts this wallet's sends that are still pend
       Date.now = () => realNow() + 31 * 60_000;
       expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
     } finally { Date.now = realNow; }
+  });
+});
+
+describe("A-01: the margin clamp shrinks the verification margin first", () => {
+  const bound = (op: any) => bundlerTxGasBound(op, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
+  async function fresh(est: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }) {
+    const net = new FakeNet();
+    net.estimate = async () => ({ ...est });
+    const w = newWallet(new MemoryStorage(), net);
+    await w.createVault(PASS);
+    const a = await w.createAccount("Main");
+    return { net, w, a };
+  }
+
+  it("keeps the full callGasLimit and preVerificationGas margins when shrinking verificationGasLimit is enough", async () => {
+    const est = { callGasLimit: 23_647n, verificationGasLimit: 6_000_000n, preVerificationGas: 92_686n };
+    const { net, w, a } = await fresh(est);
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(q.verificationGasLimit < (est.verificationGasLimit * 12n) / 10n).toBe(true);
+    expect(q.verificationGasLimit >= est.verificationGasLimit).toBe(true);
+    expect(q.callGasLimit).toBe((est.callGasLimit * 12n) / 10n + 10_000n);
+    expect(q.preVerificationGas).toBe((est.preVerificationGas * 11n) / 10n);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+    expect(bound(net.sent.at(-1)!) <= MAX_GAS_PER_OP).toBe(true);
+  });
+
+  it("shrinks the call and preVerification margins only when verificationGasLimit at its estimate still does not fit", async () => {
+    // The review's worst case: even with verificationGasLimit at the estimate, the full call/PVG margins do not fit.
+    const est = { callGasLimit: 366_579n, verificationGasLimit: 6_198_210n, preVerificationGas: 92_686n };
+    const { net, w, a } = await fresh(est);
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(q.verificationGasLimit).toBe(est.verificationGasLimit);
+    expect(q.callGasLimit >= est.callGasLimit).toBe(true);
+    expect(q.callGasLimit < (est.callGasLimit * 12n) / 10n + 10_000n).toBe(true);
+    expect(q.preVerificationGas >= est.preVerificationGas).toBe(true);
+    expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
+    expect(bound(net.sent.at(-1)!) <= MAX_GAS_PER_OP).toBe(true);
   });
 });
