@@ -16,6 +16,11 @@ npm run e2e          # headless end-to-end run against the real core, writes scr
 `npm run e2e` uses Playwright's Chromium by default. Set `EXT_BROWSER` to `msedge`, `chrome` or a browser executable path to
 pick another browser. Branded Chrome 137+ ignores `--load-extension`, so use Edge, Chromium or Chrome for Testing.
 
+**Stale service-worker cache.** A saved browser profile (for example the live run with `--resume`) can keep running an
+older build of `background.js` from its cached service-worker scripts, even after `npm run build`. If a rebuilt extension
+still behaves like the previous build, close the browser and delete the profile's `Default\Service Worker\ScriptCache`
+folder, or bump `version` in `public/manifest.json` and rebuild, so the browser loads the new service worker.
+
 ## Architecture
 
 ```
@@ -172,4 +177,5 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 
 ## Screenshots
 
-`docs/extension/` holds one screenshot per screen from the end-to-end run, plus `e2e-results.json`.
+`docs/extension/` holds `e2e-results.json` from the headless end-to-end run. `docs/extension/real/` holds one
+screenshot per screen from the live run of the real extension on QMS Testnet 2, plus `live-run-summary.json`.

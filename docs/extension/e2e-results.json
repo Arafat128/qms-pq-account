@@ -1,7 +1,7 @@
 {
   "core": "real",
   "browser": "msedge",
-  "seconds": 91,
+  "seconds": 90,
   "passed": 38,
   "failed": 0,
   "results": [
@@ -18,12 +18,12 @@
     {
       "name": "Argon2id vault creation reports progress",
       "ok": true,
-      "detail": "1.9s incl. key generation"
+      "detail": "1.4s incl. key generation"
     },
     {
       "name": "real core account: checksummed address, fresh key",
       "ok": true,
-      "detail": "0x82E63Ff4FDC87c64950d0091A2855978Cf983358 used=0, remaining=1008"
+      "detail": "0x2a1650310970AE530af28C96B811A9b80c638eD4 used=0, remaining=1008"
     },
     {
       "name": "daily limit shown with today's remainder",
@@ -51,9 +51,9 @@
       "detail": ""
     },
     {
-      "name": "permissions are storage + RPC/bundler hosts only",
+      "name": "permissions are storage, alarms, notifications + RPC/bundler hosts only",
       "ok": true,
-      "detail": "{\"origins\":[\"http://127.0.0.1:4337/*\",\"https://rpc.testnet.qms.finance/*\"],\"permissions\":[\"storage\"]}"
+      "detail": "{\"origins\":[\"http://127.0.0.1:4337/*\",\"https://rpc.testnet.qms.finance/*\"],\"permissions\":[\"alarms\",\"notifications\",\"storage\"]}"
     },
     {
       "name": "nothing exposed to web pages (no injected provider)",
@@ -68,7 +68,7 @@
     {
       "name": "vault is an Argon2id (64 MiB) AES-GCM envelope",
       "ok": true,
-      "detail": "core:qms-pq/leaf/a05f27437da071b8baa384b095f042d3541e3736438efcb59f1f61c98c14db98/a,core:qms-pq/leaf/a05f27437da071b8baa384b095f042d3541e3736438efcb59f1f61c98c14db98/b,core:qms-pq/vault,ext:meta"
+      "detail": "core:qms-pq/leaf/bab3f9b07ed495de8fb3b54f5fc8f60df1c88fa711b445eebffb63d89651bf0c/a,core:qms-pq/leaf/bab3f9b07ed495de8fb3b54f5fc8f60df1c88fa711b445eebffb63d89651bf0c/b,core:qms-pq/vault,ext:meta"
     },
     {
       "name": "backup file is an encrypted Argon2id envelope",
@@ -188,7 +188,7 @@
     {
       "name": "restored copy starts past the margin with a random skip",
       "ok": true,
-      "detail": "used=133"
+      "detail": "used=129"
     },
     {
       "name": "restored wallet counts as backed up and flags the one-device rule",

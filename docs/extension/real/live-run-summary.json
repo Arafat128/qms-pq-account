@@ -1,0 +1,80 @@
+{
+  "title": "QMS Quantum Wallet live run on QMS Testnet 2 (chain 19480), real Edge extension against the v2_2 factory",
+  "date": "2026-12-16",
+  "factory": "0xc0e3F6e65979466694C74e10A09019a3279ded21",
+  "account": "0x364E68FEd839EB1C3EFFCb684AB1B3A54c6d9897",
+  "recipient": "deployer EOA 0xf20070114b7ae0CbCE976A07924e746200D6492f",
+  "funding": "0.01 QMS from the deployer (budget cap 0.01 QMS, no extra funding)",
+  "transfer": "0.001 QMS",
+  "steps": [
+    {
+      "name": "fresh wallet created in the real extension, backed up, funded with 0.01 QMS",
+      "ok": true
+    },
+    {
+      "name": "resume: saved wallet unlocked, same account as the first run",
+      "ok": true,
+      "detail": "undeployed, used=0, balance 10000000000000000 wei, no security alerts"
+    },
+    {
+      "name": "review shows the deploy note",
+      "ok": true
+    },
+    {
+      "name": "first send confirmed on chain (deploys the account and transfers 0.001 QMS)",
+      "ok": true,
+      "tx": "0x1d4476cebad47709bcc6e9b09a1f718614156c09b5beb8e0f70bf66f0ed43b79",
+      "userOpHash": "0x80db42c4db8318ced1d9c7560ea3a435a50e14e9c07b1717cce922e49ef51a25",
+      "block": 141174,
+      "explorer": "https://testnet.qmsscan.io/tx/0x1d4476cebad47709bcc6e9b09a1f718614156c09b5beb8e0f70bf66f0ed43b79"
+    },
+    {
+      "name": "account deployed by the first send",
+      "ok": true,
+      "detail": "receipt status 1, AccountDeployed from the v2_2 factory, 17685 bytes of code"
+    },
+    {
+      "name": "home shows a deployed account with one key used",
+      "ok": true,
+      "detail": "deployed=true used=1"
+    },
+    {
+      "name": "security watch quiet after our own send",
+      "ok": true,
+      "detail": "no alerts"
+    },
+    {
+      "name": "security watch alarm scheduled",
+      "ok": true,
+      "detail": "every 5 minutes, persistent"
+    },
+    {
+      "name": "rotation screen: deployed, nothing pending",
+      "ok": true,
+      "detail": "used 1, left 1007"
+    },
+    {
+      "name": "locked check stays quiet",
+      "ok": true
+    }
+  ],
+  "note": "The resumed run's script stopped after the confirmed send with a bookkeeping error (a variable only set on the fresh-wallet path); the on-chain result was unaffected, the error is fixed in 5cd247d, and the remaining checks were completed read-only afterwards.",
+  "screenshots": [
+    "01-onboarding-welcome.png",
+    "02-onboarding-create.png",
+    "03-onboarding-backup.png",
+    "04-onboarding-done.png",
+    "05-popup-home-unfunded.png",
+    "06-popup-receive.png",
+    "07-popup-home-funded.png",
+    "08-popup-send.png",
+    "09-popup-home-resumed.png",
+    "10-popup-review-first-send.png",
+    "11-popup-sent.png",
+    "12-popup-home-deployed.png",
+    "13-popup-activity.png",
+    "14-popup-rotation.png",
+    "15-popup-settings.png",
+    "16-popup-unlock.png"
+  ]
+}
