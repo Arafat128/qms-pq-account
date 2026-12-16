@@ -1,5 +1,5 @@
 import {
-  concat, encodeAbiParameters, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
+  concat, encodeAbiParameters, encodeFunctionData, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
 import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
 import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
@@ -105,6 +105,23 @@ export function toRpcUserOp(op: UserOperationV07): Record<string, Hex> {
   };
   if (op.factory) { o.factory = op.factory; o.factoryData = op.factoryData ?? "0x"; }
   return o;
+}
+
+const HANDLE_OPS_ABI = [{
+  type: "function", name: "handleOps", stateMutability: "nonpayable", inputs: [{ ...PACKED_TUPLE, name: "ops", type: "tuple[]" }, { name: "beneficiary", type: "address" }], outputs: [],
+}] as const satisfies Abi;
+
+/**
+ * Upper bound on the bundle transaction gas the Alto bundler checks a single UserOp against (its AA95 gas floor,
+ * scaled by the executor multiplier, default 105%). Alto rejects the UserOp when this exceeds max-gas-per-user-op.
+ * The handleOps calldata cost depends on the bundler's beneficiary address, so every calldata byte is counted at
+ * 16 gas; the bound is therefore never below Alto's own figure (by at most 12 gas per beneficiary byte).
+ */
+export function bundlerTxGasBound(op: UserOperationV07, executorGasMultiplier: bigint): bigint {
+  const data = encodeFunctionData({ abi: HANDLE_OPS_ABI, functionName: "handleOps", args: [[packUserOp(op)], "0xffffffffffffffffffffffffffffffffffffffff"] });
+  const calldataCost = BigInt(((data.length - 2) / 2) * 16);
+  const floor = ((op.callGasLimit + 10_000n) * 64n) / 63n + op.verificationGasLimit + 30_000n + calldataCost;
+  return (floor * executorGasMultiplier) / 100n;
 }
 
 /** PQAccountV2 binds the leaf to the 2D nonce: key = keyEpoch << 32 | q, sequence 0. */

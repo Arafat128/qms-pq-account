@@ -36,7 +36,14 @@ export const CANCEL_CALL_GAS = 60_000n;
 export const CANCEL_PREVERIFICATION_GAS = 60_000n;
 /** First UserOp with initCode: account deployment is ~3.7M gas on top of validation. */
 export const VERIFICATION_GAS_WITH_DEPLOY = 4_500_000n;
-export const MAX_GAS_PER_OP = 6_000_000n;
+/**
+ * The local Alto bundler's max-gas-per-user-op (7M since the bundler was raised so a first send can deploy the
+ * account). Alto applies it to the bundle transaction gas limit (AA95 floor x executor multiplier), not to the sum
+ * of the UserOp's gas limits; the core mirrors that check with bundlerTxGasBound.
+ */
+export const MAX_GAS_PER_OP = 7_000_000n;
+/** Alto's default executor-gas-multiplier (percent) applied to the bundle gas limit. */
+export const BUNDLER_EXECUTOR_GAS_MULTIPLIER = 105n;
 /** PQAccountV2.DEFAULT_GAS_COST_CAP_GWEI (0.01 QMS); the on-chain cap applies too when it is lower. */
 export const DEFAULT_MAX_GAS_COST_WEI = 10_000_000_000_000_000n;
 export const DEFAULT_DAILY_LIMIT_WEI = 100_000_000_000_000_000n;

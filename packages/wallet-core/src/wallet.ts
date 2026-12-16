@@ -7,7 +7,7 @@ import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerC
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { CoreError, WalletError, fail } from "./errors.ts";
@@ -17,7 +17,7 @@ import { withLock } from "./lock.ts";
 import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
 import { checkPassphrase } from "./passphrase.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
-import { ACCOUNT_ABI, FACTORY_ABI, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type UserOperationV07 } from "./userop.ts";
+import { ACCOUNT_ABI, FACTORY_ABI, bundlerTxGasBound, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type UserOperationV07 } from "./userop.ts";
 import { decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
 
 export interface WalletCoreOptions {
@@ -588,19 +588,48 @@ export class WalletCore {
       draft.callGasLimit = CANCEL_CALL_GAS;
       draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
     } else {
-    const est = await this.bundler.estimate(draft);
-    draft.callGasLimit = (est.callGasLimit * 12n) / 10n + 10_000n;
-    draft.preVerificationGas = (est.preVerificationGas * 11n) / 10n;
-    if (deploy) {
-      const v = (est.verificationGasLimit * 12n) / 10n;
-      draft.verificationGasLimit = v > VERIFICATION_GAS_WITH_DEPLOY ? v : VERIFICATION_GAS_WITH_DEPLOY;
-    } else if (mode === "propose") {
-      const v = (est.verificationGasLimit * 12n) / 10n;
-      draft.verificationGasLimit = v > VERIFICATION_GAS_PROPOSE ? v : VERIFICATION_GAS_PROPOSE;
-    }
+      const est = await this.bundler.estimate(draft);
+      const base = {
+        callGasLimit: est.callGasLimit,
+        preVerificationGas: est.preVerificationGas,
+        verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
+          : mode === "propose" ? (est.verificationGasLimit > VERIFICATION_GAS_PROPOSE ? est.verificationGasLimit : VERIFICATION_GAS_PROPOSE)
+          : draft.verificationGasLimit,
+      };
+      const margined = {
+        callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
+        preVerificationGas: (est.preVerificationGas * 11n) / 10n,
+        verificationGasLimit: deploy || mode === "propose" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
+      };
+      // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
+      // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
+      const fits = (g: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint }) =>
+        bundlerTxGasBound({ ...draft, ...g }, BUNDLER_EXECUTOR_GAS_MULTIPLIER) <= MAX_GAS_PER_OP;
+      let chosen = margined;
+      if (!fits(margined)) {
+        const rawGas = bundlerTxGasBound({ ...draft, ...base }, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
+        if (rawGas > MAX_GAS_PER_OP) fail("GAS_CAP", "the bundler's gas estimate needs a bundle gas limit of " + rawGas + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit; nothing was signed");
+        let lo = 0n, hi = 1000n;
+        const at = (t: bigint) => ({
+          callGasLimit: base.callGasLimit + ((margined.callGasLimit - base.callGasLimit) * t) / 1000n,
+          preVerificationGas: base.preVerificationGas + ((margined.preVerificationGas - base.preVerificationGas) * t) / 1000n,
+          verificationGasLimit: base.verificationGasLimit + ((margined.verificationGasLimit - base.verificationGasLimit) * t) / 1000n,
+        });
+        while (lo < hi) {
+          const mid = (lo + hi + 1n) / 2n;
+          if (fits(at(mid))) lo = mid; else hi = mid - 1n;
+        }
+        chosen = at(lo);
+      }
+      draft.callGasLimit = chosen.callGasLimit;
+      draft.preVerificationGas = chosen.preVerificationGas;
+      draft.verificationGasLimit = chosen.verificationGasLimit;
     }
     const totalGas = draft.callGasLimit + draft.verificationGasLimit + draft.preVerificationGas;
-    if (totalGas > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs " + totalGas + " gas, above the " + MAX_GAS_PER_OP + " cap");
+    if (mode === "cancel") {
+      const g = bundlerTxGasBound(draft, BUNDLER_EXECUTOR_GAS_MULTIPLIER);
+      if (g > MAX_GAS_PER_OP) fail("GAS_CAP", "UserOp needs a bundle gas limit of " + g + ", above the bundler's " + MAX_GAS_PER_OP + " per-UserOp limit");
+    }
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     const capWei = cs.gasCostCapWei !== null && cs.gasCostCapWei < this.maxGasCostWei ? cs.gasCostCapWei : this.maxGasCostWei;
     if (mode === "cancel" && totalGas > capWei / draft.maxFeePerGas) {
@@ -610,7 +639,23 @@ export class WalletCore {
     const leaf = mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next;
     draft.nonce = nonceForLeaf(epoch, leaf);
     draft.signature = dummySignature(leaf);
-    return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf };
+    return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf, spend };
+  }
+
+  /**
+   * Prefund check: the account pays the EntryPoint up to totalGas x maxFeePerGas (plus any value it sends) from its
+   * balance and EntryPoint deposit. Refuses before signing when that is not covered, so no leaf is spent on an op the
+   * EntryPoint would reject with AA21. Skipped when the chain reader cannot report funds.
+   */
+  private async checkPrefund(account: Address, totalGas: bigint, maxFeePerGas: bigint, value: bigint): Promise<void> {
+    if (typeof this.chain.accountFunds !== "function") return;
+    const prefund = totalGas * maxFeePerGas;
+    const needed = prefund + value;
+    const funds = await this.chain.accountFunds(account);
+    if (funds < needed) {
+      fail("CHAIN", "insufficient funds: the account holds " + funds + " wei, but this UserOp needs up to " + needed + " wei ("
+        + prefund + " wei prefund for " + totalGas + " gas at " + maxFeePerGas + " wei" + (value > 0n ? " plus " + value + " wei value" : "") + "); nothing was signed");
+    }
   }
 
   private validateCall(req: SendRequest): { a: AccountRecord; callData: Hex; to: Address; value: bigint } {
@@ -648,7 +693,8 @@ export class WalletCore {
   private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
-      const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf } = await this.prepare(a, callData, mode, spend);
+      const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf, totalGas } = await this.prepare(a, callData, mode, spend);
+      await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n);
       const root = rootKey(key);
       let warning: string | undefined;
       if (mode === "normal" && st.next + 1 >= WARN_AT) {
