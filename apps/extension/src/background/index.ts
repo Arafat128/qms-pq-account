@@ -8,6 +8,8 @@ import {
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { ChromeStorageAdapter } from "./storageAdapter";
+import { createWatchChain } from "../core/watchChain";
+import { alertKey, evaluateAccount, isHalfPending, evaluateLocked, formatDuration, timeLeft, type AccountWatch, type LocalAccount, type SecurityAlert, type WatchState } from "./watch";
 
 class UserError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
@@ -48,6 +50,7 @@ const kdfProgress = () => (kdf.fraction < 1 && Date.now() - kdf.at < 3000 ? Math
 const deps = { storage: new ChromeStorageAdapter(chrome.storage.local, "core:"), network, onKdfProgress };
 const core = createWalletCore(deps);
 const chain = createChainReader(deps);
+const watchChain = createWatchChain(network);
 const reviews = new Map<string, PendingReview>();
 
 const ready = (async () => {
@@ -195,6 +198,7 @@ const handlers: Handlers = {
     }
     await ext.remove("unlockGuard");
     touch();
+    void runWatch();
     return stateView();
   },
 
@@ -297,6 +301,7 @@ const handlers: Handlers = {
       const known = await knownRecipients();
       if (!known.includes(to)) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500)));
     }
+    void runWatch([id]);
     await recordActivity(id, { kind: "send", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount };
   },
@@ -360,6 +365,7 @@ const handlers: Handlers = {
       return core.executeRotation(id);
     });
     touch();
+    void runWatch([id]);
     if (r.phase !== "waiting") {
       await recordActivity(id, { kind: r.phase === "proposed" ? "rotation-proposed" : "rotation", status: r.send?.status, txHash: r.txHash ?? null, userOpHash: r.userOpHash ?? null, to: null, valueWei: "0", leaf: r.send?.leaf ?? null, at: Date.now() });
     }
@@ -370,7 +376,38 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const res = await exclusive(() => core.cancelRotation(id));
     touch();
+    void runWatch([id]);
     await recordActivity(id, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
+    return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null };
+  },
+
+  getSecurityAlerts: () => securityAlertsView(),
+
+  async checkSecurity() {
+    await runWatch();
+    return securityAlertsView();
+  },
+
+  async dismissSecurityAlert({ accountId, kind }) {
+    requireUnlocked();
+    const drop = (st: WatchState) => { const w = st[accountId]; if (w) st[accountId] = { ...w, alerts: w.alerts.filter((a) => a.kind !== kind) }; return st; };
+    await exclusive(async () => {
+      await core.putAppData("watch", JSON.stringify(drop(await readSealed<WatchState>("watch", {}))));
+      const snap = await readSnapshot();
+      if (snap) { drop(snap.state); await session().set({ [SNAPSHOT_KEY]: snap }); }
+    });
+    await clearWatchNotification(accountId, kind);
+    return securityAlertsView();
+  },
+
+  /** One-click cancel from an alert or notification: same flow as cancelRotation, for the alerted account. */
+  async cancelRotationFor({ accountId }) {
+    requireUnlocked();
+    if (!core.listAccounts().some((a) => a.id === accountId)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
+    const res = await exclusive(() => core.cancelRotation(accountId));
+    touch();
+    void runWatch([accountId]);
+    await recordActivity(accountId, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     return { phase: "cancelled", txHash: res.txHash ?? null, executeAfter: null };
   },
 
@@ -401,8 +438,146 @@ const handlers: Handlers = {
   },
 };
 
+
+// ---- R-01 security watch ------------------------------------------------------
+// While unlocked, the per-account baseline and alerts live in the encrypted sidecar ("watch"). For checks while locked,
+// a snapshot (addresses, counters, prepared-key public values, alerts) is kept only in chrome.storage.session: memory
+// only, cleared when the browser closes, never written to disk. Nothing about accounts goes into plaintext local storage.
+const WATCH_ALARM = "qms-security-watch";
+const WATCH_PERIOD_MIN = 5;
+const SNAPSHOT_KEY = "watchSnapshot";
+interface WatchSnapshot { state: WatchState; accounts: { id: string; label: string; address: string; pendingKey: LocalAccount["pendingKey"] }[]; notified: string[]; checkedAt: number }
+const session = () => chrome.storage.session;
+const watchChainReader = watchChain;
+
+async function localAccounts(): Promise<LocalAccount[]> {
+  const out: LocalAccount[] = [];
+  for (const a of core.listAccounts()) {
+    const [leaf, status] = await Promise.all([core.getLeafStatus(a.id), core.getAccountStatus(a.id)]);
+    let pendingKey: LocalAccount["pendingKey"] = null;
+    if (a.pendingRotation) {
+      // planRotation returns the prepared key's public (I, root) and never writes; it is only called once a key exists.
+      const plan = await core.planRotation(a.id).catch(() => null);
+      if (plan) pendingKey = { I: plan.newI, root: plan.newRoot };
+    } else if (status.rotation.phase === "proposed" || status.rotation.phase === "ready") {
+      // Proposed elsewhere by a holder of this wallet's prepared key (e.g. another device with the same backup).
+      const cs = await watchChainReader.read(a.address, leaf.epoch).catch(() => null);
+      if (cs?.pending) pendingKey = { I: cs.pending.I, root: cs.pending.root };
+    }
+    out.push({ id: a.id, label: a.label, address: a.address, epoch: leaf.epoch, localNext: leaf.used, pendingKey });
+  }
+  return out;
+}
+
+async function readSnapshot(): Promise<WatchSnapshot | null> {
+  return ((await session().get(SNAPSHOT_KEY))[SNAPSHOT_KEY] as WatchSnapshot | undefined) ?? null;
+}
+
+async function saveWatch(state: WatchState, accounts: LocalAccount[], notified: string[]) {
+  await core.putAppData("watch", JSON.stringify(state));
+  const snap: WatchSnapshot = { state, accounts: accounts.map(({ id, label, address, pendingKey }) => ({ id, label, address, pendingKey })), notified, checkedAt: Date.now() };
+  await session().set({ [SNAPSHOT_KEY]: snap });
+}
+
+async function notifyNew(alerts: SecurityAlert[], notified: string[]): Promise<string[]> {
+  const live = new Set(alerts.map(alertKey));
+  const keep = notified.filter((k) => live.has(k));
+  for (const a of alerts) {
+    const k = alertKey(a);
+    if (keep.includes(k)) continue;
+    keep.push(k);
+    const left = timeLeft(a.executeAfter, a.chainTime, Date.now(), Date.now());
+    const title = a.kind === "foreign-rotation" ? "Key change you didn't start" : a.kind === "leaf-burn" ? "Your key may be in use elsewhere" : "Your account's signing key changed";
+    const message = a.kind === "foreign-rotation"
+      ? a.label + ": someone proposed a new signing key. " + (isHalfPending(a) ? "It is recorded but its delay has not started; cancel it and propose your own key." : "Cancel it before it activates" + (left !== null ? " (in " + formatDuration(left) + ")" : "") + ".")
+      : a.kind === "leaf-burn"
+        ? a.label + ": the chain shows " + a.extraUses + " more key use(s) than this device signed. Cancel any pending rotation and rotate to a fresh key from a clean device."
+        : a.label + ": a key this wallet does not hold is now active. Move funds from a clean device if you can.";
+    try {
+      await chrome.notifications.create("qms-watch:" + a.accountId + ":" + a.kind, {
+        type: "basic", iconUrl: chrome.runtime.getURL("icons/icon-128.png"), title, message, priority: 2, requireInteraction: true,
+        ...(a.kind === "foreign-rotation" ? { buttons: [{ title: "Cancel this rotation" }] } : {}),
+      });
+    } catch { /* notifications disabled by the OS */ }
+  }
+  return keep;
+}
+
+let watchRun: Promise<void> | null = null;
+/** rebaseIds: accounts this device just signed with; their own progress is folded into the baseline. */
+function runWatch(rebaseIds: string[] = []): Promise<void> {
+  const run = async () => {
+    await ready;
+    if (!core.isLocked()) {
+      const accounts = await localAccounts();
+      const state = await readSealed<WatchState>("watch", {});
+      const snap = await readSnapshot();
+      // Carry over alerts raised while locked.
+      if (snap) for (const [id, w] of Object.entries(snap.state)) if (state[id] && w.alerts.length) state[id] = { ...state[id]!, alerts: w.alerts };
+      for (const local of accounts) {
+        const chainState = await watchChainReader.read(local.address, local.epoch).catch((e) => { console.warn("watch read failed", String(e?.message ?? e)); return undefined; });
+        if (chainState === undefined) continue;
+        state[local.id] = evaluateAccount({ local, chain: chainState, prev: state[local.id], now: Date.now(), rebase: rebaseIds.includes(local.id) });
+      }
+      const alerts = Object.values(state).flatMap((w) => w.alerts);
+      const notified = await notifyNew(alerts, snap?.notified ?? []);
+      await exclusive(() => saveWatch(state, accounts, notified));
+      return;
+    }
+    const snap = await readSnapshot();
+    if (!snap) return;
+    for (const a of snap.accounts) {
+      const chainState = await watchChainReader.read(a.address, snap.state[a.id]?.baseline?.epoch ?? 0).catch(() => undefined);
+      if (chainState === undefined) continue;
+      snap.state[a.id] = evaluateLocked(snap.state[a.id], chainState, a, Date.now());
+    }
+    snap.notified = await notifyNew(Object.values(snap.state).flatMap((w) => w.alerts), snap.notified);
+    snap.checkedAt = Date.now();
+    await session().set({ [SNAPSHOT_KEY]: snap });
+  };
+  watchRun = (watchRun ?? Promise.resolve()).then(run, run).catch((e) => { console.warn("watch run failed", String(e?.message ?? e)); });
+  return watchRun;
+}
+
+async function securityAlertsView() {
+  const locked = core.isLocked();
+  const snap = await readSnapshot();
+  const state = locked ? snap?.state ?? {} : { ...(await readSealed<WatchState>("watch", {})), ...(snap?.state ?? {}) };
+  const alerts = Object.values(state).flatMap((w: AccountWatch) => w.alerts);
+  return { alerts, checkedAt: snap?.checkedAt ?? null, locked, watching: !!snap };
+}
+
+async function clearWatchNotification(accountId: string, kind: string) {
+  try { await chrome.notifications.clear("qms-watch:" + accountId + ":" + kind); } catch { /* none */ }
+}
+
+function scheduleWatch() {
+  void chrome.alarms.create(WATCH_ALARM, { periodInMinutes: WATCH_PERIOD_MIN, delayInMinutes: WATCH_PERIOD_MIN });
+}
+chrome.runtime.onInstalled.addListener(() => scheduleWatch());
+chrome.runtime.onStartup.addListener(() => scheduleWatch());
+chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === WATCH_ALARM) void runWatch(); });
+
+async function openWallet(accountId: string, action: "cancel" | "review") {
+  await session().set({ watchIntent: { accountId, action } });
+  const url = chrome.runtime.getURL("popup.html");
+  try { await chrome.action.openPopup(); } catch { await chrome.tabs.create({ url }); }
+}
+chrome.notifications.onButtonClicked.addListener((nid, btn) => {
+  const [, accountId, kind] = nid.split(":");
+  if (!nid.startsWith("qms-watch:") || !accountId) return;
+  void clearWatchNotification(accountId, kind ?? "");
+  void openWallet(accountId, btn === 0 && kind === "foreign-rotation" ? "cancel" : "review");
+});
+chrome.notifications.onClicked.addListener((nid) => {
+  const [, accountId, kind] = nid.split(":");
+  if (!nid.startsWith("qms-watch:") || !accountId) return;
+  void clearWatchNotification(accountId, kind ?? "");
+  void openWallet(accountId, "review");
+});
+
 // Passive reads (polling) never count as activity for the auto-lock.
-const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation"]);
+const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity"]);
 
 async function handle(req: Request): Promise<unknown> {
   await ready;

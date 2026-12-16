@@ -49,16 +49,44 @@ background.js  (MV3 service worker, the only place secrets live)
 ## Permissions
 
 ```json
-"permissions": ["storage"],
+"permissions": ["storage", "alarms", "notifications"],
 "host_permissions": ["https://rpc.testnet.qms.finance/*", "http://127.0.0.1:4337/*"],
 "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
 "externally_connectable": { "ids": [], "matches": [] }
 ```
 
-* No `tabs`, `scripting`, `activeTab`, `clipboardRead`, `downloads`, `alarms` or `<all_urls>`.
+* No `tabs`, `scripting`, `activeTab`, `clipboardRead`, `downloads` or `<all_urls>`.
 * Host access is just the default RPC and the local bundler. A custom RPC or bundler URL must be https (or http on
   127.0.0.1/localhost); the popup asks for that one origin with `chrome.permissions.request`, and the worker re-checks
   `chrome.permissions.contains` before saving. A custom RPC must also report chain id 19480.
+* `alarms` lets the security watch (below) re-check the chain every 5 minutes, including while the wallet is locked.
+  It only schedules wake-ups; it grants no network or data access.
+* `notifications` lets the wallet show an operating-system notification when the watch finds a key rotation this
+  wallet did not propose, or key use this device did not sign. Notifications show the account label and never contain
+  keys or addresses.
+
+## Security watch (R-01)
+
+A thief who holds the signing key can propose their own key and then use up the remaining one-time keys, so the owner
+can no longer cancel; after the security delay the thief takes over. The contract limits this, and the wallet warns
+early:
+
+* **When it checks.** After every unlock, after this device signs, and every 5 minutes through `chrome.alarms`. Checks
+  are read-only RPC calls (`pendingKeyRotation()`, account state, EntryPoint nonces) with rate-limit backoff.
+* **Foreign proposal.** A pending rotation is foreign unless it names exactly the key this wallet prepared. The alert
+  shows the time left before it can activate and a **Cancel this rotation** action, which uses the normal cancel flow
+  after one confirmation. A recorded proposal whose delay has not started (`executeAfter == 0`, "half-pending") is
+  alerted too, with advice to cancel it and propose your own key.
+* **Key use elsewhere.** The watch remembers, per account, the chain's leaf usage and this device's own counter. If the
+  chain advances further than this device's counter explains, it alerts "Your key may be in use elsewhere" with advice
+  to cancel any pending rotation and rotate to a fresh key from a clean device. A key change on chain that this wallet
+  did not make is alerted too.
+* **While locked.** The vault is unreadable, so the watch compares the chain with a snapshot of the last unlocked
+  check kept in `chrome.storage.session`: memory only, cleared when the browser closes, never written to disk. After a
+  browser restart, locked checks resume once the wallet is unlocked again. While locked, the watch cannot see this
+  device's own later signatures, so leaf-burn detection is conservative.
+* Alerts appear on the unlock screen and on Home. Burn alerts stay until dismissed or the key rotates.
+
 * `externally_connectable` is empty and there's no `onMessageExternal` listener, so no web page or other extension can
   message the wallet.
 

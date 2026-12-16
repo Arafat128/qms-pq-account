@@ -15,11 +15,12 @@ import { Rotation } from "./screens/Rotation";
 import { Review, SendForm, Sent } from "./screens/Send";
 import { Settings } from "./screens/Settings";
 import { Unlock } from "./screens/Unlock";
+import { SecurityAlerts } from "../components/SecurityAlerts";
 
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean };
 export type Nav = (r: Route) => void;
 
 const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
@@ -42,6 +43,19 @@ export function PopupApp() {
     const t = setInterval(refresh, 1500);
     return () => clearInterval(t);
   }, [refresh]);
+
+  // Opened from a security notification: go to that account's alert (after unlocking if needed).
+  useEffect(() => {
+    if (!state || !state.hasVault || state.locked) return;
+    void chrome.storage.session.get("watchIntent").then(async (got) => {
+      const intent = got.watchIntent as { accountId: string; action: "cancel" | "review" } | undefined;
+      if (!intent) return;
+      await chrome.storage.session.remove("watchIntent");
+      await api({ type: "switchAccount", id: intent.accountId }).catch(() => undefined);
+      setRoute({ name: "security", accountId: intent.accountId, cancel: intent.action === "cancel" });
+      void refresh();
+    });
+  }, [state?.locked, state?.hasVault, refresh]);
 
   const unlocked = !!state && state.hasVault && !state.locked;
   useActivityPing(unlocked);
@@ -89,6 +103,13 @@ export function PopupApp() {
         {route.name === "backup" && <Backup state={state} nav={nav} />}
         {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
+        {route.name === "security" && (
+          <div className="screen stack" data-testid="security-screen">
+            <SecurityAlerts locked={false} onCancelled={() => { void refresh(); void loadView(); }} />
+            {route.cancel && <p className="micro">Review the alert above, then confirm "Cancel this rotation".</p>}
+            <button className="link" onClick={() => nav({ name: "home" })}>Back to home</button>
+          </div>
+        )}
       </main>
       <nav className="tabbar">
         {TABS.map((t) => (

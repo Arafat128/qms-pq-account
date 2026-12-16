@@ -3,6 +3,7 @@ import type { StateView } from "../../../shared/messages";
 import { api, errorText, openFullPage } from "../../api";
 import { Logo } from "../../components/Logo";
 import { Button, KdfBar, PassInput } from "../../components/ui";
+import { SecurityAlerts } from "../../components/SecurityAlerts";
 import { useNow } from "../../hooks";
 
 export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s: StateView) => void }) {
@@ -31,6 +32,7 @@ export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s
   return (
     <form className="app center unlock screen" onSubmit={submit}>
       <div className="glow" />
+      <div className="w100"><SecurityAlerts locked /></div>
       <Logo size={76} spin />
       <h1 className="title">Welcome back</h1>
       <p className="lead">Unlock to sign with your post-quantum key.</p>

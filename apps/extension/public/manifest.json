@@ -12,7 +12,7 @@
     "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png" }
   },
   "background": { "service_worker": "background.js", "type": "module" },
-  "permissions": ["storage"],
+  "permissions": ["storage", "alarms", "notifications"],
   "host_permissions": ["https://rpc.testnet.qms.finance/*", "http://127.0.0.1:4337/*"],
   "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
   "externally_connectable": { "ids": [], "matches": [] },

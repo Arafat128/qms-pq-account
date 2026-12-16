@@ -3,6 +3,7 @@ import { formatUnits, shortAddress } from "../../../shared/validate";
 import { Icon } from "../../components/Icon";
 import { Countdown, CopyButton, LeafRing, Notice } from "../../components/ui";
 import type { Nav } from "../PopupApp";
+import { SecurityAlerts } from "../../components/SecurityAlerts";
 
 export function Home({ view, state, nav }: { view: AccountView | null; state: StateView; nav: Nav }) {
   const leaf = view?.leaf;
@@ -10,6 +11,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   const phase = status?.rotation.phase;
   return (
     <div className="screen stack">
+      <SecurityAlerts locked={false} />
       {phase === "foreign-pending" && (
         <Notice tone="danger" title="Key change you didn't start" icon="alert" action={<button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="foreign-cta">Review and cancel it →</button>}>
           Someone proposed a new signing key for this account. If it wasn't you, your key may be exposed. Cancel it before{" "}

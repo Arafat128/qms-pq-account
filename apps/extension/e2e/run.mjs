@@ -108,7 +108,7 @@ try {
   const manifest = await pop.evaluate(() => chrome.runtime.getManifest());
   check("manifest CSP has no wasm-unsafe-eval or unsafe-eval", !/unsafe-eval/.test(JSON.stringify(manifest.content_security_policy ?? {})));
   const perms = await pop.evaluate(async () => ({ all: await chrome.permissions.getAll(), other: await chrome.permissions.contains({ origins: ["https://example.com/*"] }) }));
-  check("permissions are storage + RPC/bundler hosts only", perms.all.permissions.join() === "storage" && !perms.other, JSON.stringify(perms.all));
+  check("permissions are storage, alarms, notifications + RPC/bundler hosts only", [...perms.all.permissions].sort().join() === "alarms,notifications,storage" && !perms.other, JSON.stringify(perms.all));
   const web = await A.ctx.newPage();
   await web.setContent("<p>web page</p>");
   const exposed = await web.evaluate(() => ({ runtime: typeof globalThis.chrome?.runtime?.sendMessage, eth: typeof globalThis.ethereum, qms: Object.keys(window).filter((k) => /qms|ethereum|wallet/i.test(k)) }));

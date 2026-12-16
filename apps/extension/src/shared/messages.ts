@@ -21,7 +21,11 @@ export type Request =
   | { type: "executeRotation" }
   | { type: "cancelRotation" }
   | { type: "getSettings" }
-  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string };
+  | { type: "updateSettings"; autoLockMinutes?: number; rpcUrl?: string; bundlerUrl?: string }
+  | { type: "getSecurityAlerts" }
+  | { type: "checkSecurity" }
+  | { type: "dismissSecurityAlert"; accountId: string; kind: AlertKind }
+  | { type: "cancelRotationFor"; accountId: string };
 
 export type RequestType = Request["type"];
 
@@ -56,6 +60,14 @@ export interface ActivityItem {
 export interface BackupView { blob: string; filename: string }
 export interface RotationView { leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean }
 export interface RotationStepView { phase: "proposed" | "waiting" | "finalized" | "cancelled"; txHash: string | null; executeAfter: number | null }
+export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed";
+export interface SecurityAlertView {
+  accountId: string; label: string; kind: AlertKind; since: number;
+  /** 0: half-pending (recorded, delay not started). */
+  executeAfter: number | null; chainTime: number | null; extraUses: number;
+}
+/** locked: the wallet is locked, so alerts come from the in-memory snapshot of the last unlocked check. */
+export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: number | null; locked: boolean; watching: boolean }
 export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string }
 
 export interface ResponseMap {
@@ -65,6 +77,7 @@ export interface ResponseMap {
   exportBackup: BackupView; confirmBackup: StateView; importBackup: StateView;
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView;
   getSettings: SettingsView; updateSettings: SettingsView;
+  getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
 }
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
@@ -87,6 +100,9 @@ type Field = { check: Check; optional?: true };
 const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getState: {}, lock: {}, activity: {}, listAccounts: {}, getAccountView: {}, getActivity: {}, confirmBackup: {},
   getRotation: {}, executeRotation: {}, cancelRotation: {}, getSettings: {},
+  getSecurityAlerts: {}, checkSecurity: {},
+  dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" } },
+  cancelRotationFor: { accountId: { check: id } },
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },
