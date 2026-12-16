@@ -90,10 +90,17 @@ PQAccountV2.2 leaf classes (the contract enforces them):
 Propose and cancel are whole-callData UserOps and take effect during validation, so one that would do nothing
 fails validation and spends no leaf. A propose uses the next unused propose leaf (1008 or later). A cancel uses the
 next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf. It never
-skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses the lowest cancel-only leaf
-that is unused on chain and not signed by this wallet, even one below the counter (a resync or restore can jump the
-counter past a leaf a thief left free). Because at most 7 cancels can happen while a rotation is pending, at least
-one cancel-only leaf is always left on chain, so a pending rotation can always be cancelled.
+skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses a cancel-only leaf that is
+unused on chain and not signed by this wallet: the next one at or above the counter, otherwise a random one below it
+(a resync or restore can jump the counter past a leaf a thief left free). Because at most 7 cancels can happen while a
+rotation is pending, at least one cancel-only leaf is always left on chain.
+
+Every signed propose, cancel and finalize is stored. Before signing a new one, the wallet resends its stored op of the
+same kind, unchanged, while that op's leaf is still unused on chain. A cancel that lost a race (a thief cancelled and
+proposed again first) or whose submit was uncertain is therefore resent rather than replaced, and costs no further
+leaf; each such round costs the thief a proposal leaf. A new cancel is signed only when the stored one cannot be
+accepted any more (for example it pays less than the current gas price). The owner can cancel as long as the bundler
+accepts the cancel and the wallet keeps its stored state; see the residual risks below.
 When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf above
 every used leaf.
 If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
@@ -137,12 +144,18 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   leaf, and it could be signed again. The send path waits for the receipt (up to 3 minutes) before releasing the
   account, which keeps this window small. It cannot be closed without a rollback-proof monotonic counter.
 - **Two devices with the same backup** signing at the same time can reuse a leaf. Only one device may sign at a time.
+  This includes cancel-only leaves below the counter: a device restored from an older backup does not know a cancel
+  another device signed but that has not landed. It picks such a leaf at random among the free ones, which makes a
+  collision unlikely but not impossible; a collision there can only ever carry a cancel.
+- **Stored rotation ops live in local storage.** If that storage is lost, a cancel that is still unconfirmed cannot be
+  resent and the next cancel uses another leaf. A bundler that censors cancels can still block them.
 - **B-08: a resync can block proposing.** When local leaf state is resynced after a leaf above the counter was used on
   chain (for example a thief spent leaf 1015, or leaf 1023), the counter moves to the highest used leaf + 1 + margin,
   capped at the first unused cancel-only leaf above every used leaf. If that lands on 1016 or later, or past 1024,
   `executeRotation` can no longer propose (KEYS_EXHAUSTED), even though propose leaves may be free. Cancelling still works
   (D-01). Signing skipped propose or normal leaves below the counter is not done, because a lost local binding could
-  make such a leaf reusable; changing that policy is a separate decision.
+  make such a leaf reusable; changing that policy is a separate decision. Skipped cancel-only leaves are the exception
+  (see the multi-device note above).
 - **Concurrency needs Web Locks** (or a single context). Every write is read back, but storage has no compare-and-set.
 - **JS memory**: wiping is best effort (no control over GC copies, JIT or swap). The passphrase string stays in memory
   until it is garbage collected.
