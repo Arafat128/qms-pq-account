@@ -281,5 +281,74 @@
       },
       "recommendedVerificationGasLimit": 320000
     }
+  },
+  "v2_1": {
+    "fixes": [
+      "QMS-01: rotateKeyEmergency removed; every key change waits securityDelay",
+      "QMS-01: UserOps with maxFeePerGas = 0 and no paymaster are rejected"
+    ],
+    "sourceCommit": "3441b7d",
+    "chainId": 19480,
+    "entryPoint": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    "factory": {
+      "address": "0xE20D32B19767642988a5994EC2c72aC6C98d5D8a",
+      "tx": "0xaa17a08d871533d1fc317d7fa16c174314359ac8a895bec8513ba5376cbc628b",
+      "block": 140154,
+      "gasUsed": 4149361,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "accountCreationCode": {
+      "file": "deployments/v2_1-pqaccount-creation-code.json",
+      "keccak256": "0x05a718f1f4a80676138aae711c444f56d65dc3bd5e6a1ec48e91081ca75690c2",
+      "checkedAgainstFactory": true
+    },
+    "account": {
+      "address": "0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a",
+      "factory": "0xE20D32B19767642988a5994EC2c72aC6C98d5D8a",
+      "salt": "0",
+      "dailyLimitWei": "50000000000000000",
+      "deployTx": "0x448e7c0f91f5f0bbcc9de62f37205341f2cb75647825a8180a80ebafe49ddb2a",
+      "block": 140156,
+      "gasUsed": 3623637,
+      "verified": "Blockscout, full match (solc 0.8.28, 1,000,000 runs, cancun)"
+    },
+    "lmsPublicKey": {
+      "I": "0xe7c552e2ebf9d50169fd481bf0ae9d35",
+      "root": "0x64ed38cee56adb46d543ead474f10f0420ea36d9d0b1161863adeeaaa8d79456",
+      "publicKey": "0x0000000600000003e7c552e2ebf9d50169fd481bf0ae9d3564ed38cee56adb46d543ead474f10f0420ea36d9d0b1161863adeeaaa8d79456"
+    },
+    "keyDir": "signer/keys/qms-testnet-v2_1 (gitignored)",
+    "funding": {
+      "tx": "0x079d4c3ef521cccdb083bc89ed9edae1012e84792afba8dfafe543f16400b28a",
+      "amount": "0.01"
+    },
+    "userOps": [
+      {
+        "label": "transfer 0.001 QMS to the deployer",
+        "via": "bundler",
+        "leaf": 0,
+        "epoch": 0,
+        "nonce": "0x0",
+        "userOpHash": "0xb428164f96696475914393adce6f7032dc1f83342e0bcab5094b8a818c806b61",
+        "tx": "0x16d642033d1d86a39b43fadffa853937e59992ed53dde5c64c7cfaa3ce9fe6f6",
+        "block": 140160,
+        "receiptGasUsed": 315574,
+        "userOpActualGasUsed": 332827,
+        "actualGasCostWei": "33282702662616",
+        "success": true,
+        "verificationGasLimit": 320000,
+        "at": "2026-12-16T11:29:23.776Z"
+      }
+    ],
+    "state": {
+      "keyEpoch": 0,
+      "leavesUsed": 1,
+      "spentTodayWei": "1000000000000000",
+      "dailyLimitWei": "50000000000000000",
+      "securityDelaySeconds": 172800,
+      "gasCostCapGwei": 10000000,
+      "balanceWei": "8954283195885488",
+      "at": "2026-12-16T11:29:23.896Z"
+    }
   }
 }

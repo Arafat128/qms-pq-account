@@ -26,6 +26,11 @@ All contracts are verified on the explorer. Full record: `deployments/qms-testne
   runs, `paris`); the compiler input is in `deployments/canonical/`.
 * **PQAccount** uses a dedicated LMS key generated for testnet (public key in the deployment record). Its keystore is
   kept outside version control.
+* **V1 is deprecated.** New accounts must use PQAccountV2 (see `docs/pqaccount-v2.md` and the `v2_1` record in
+  `deployments/qms-testnet.json`). V1's `rotateKey` has no zero check, no retired-root check and no proof of
+  possession (QMS-06), so a typo can brick the account and a used key can be re-armed. Do not deploy new V1 accounts
+  and do not rotate a live V1 key; migrate funds to a V2 account instead. The V1 contracts on this branch are left
+  unchanged for the existing testnet deployment.
 
 ### Live UserOperations
 
