@@ -58,13 +58,17 @@ export interface ActivityItem {
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
 }
 export interface BackupView { blob: string; filename: string }
-export interface RotationView { leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean }
+export interface RotationView {
+  leaf: LeafView; status: StatusView; pendingKeyPrepared: boolean; backupStale: boolean;
+  /** B-08: propose leaf 1015 is used on chain and nothing is pending, so this key can no longer propose a rotation. null: could not check. */
+  proposeBlocked?: boolean | null;
+}
 /** pending: submitted but not yet included (never shown as success). message: finalize-failed only, what happened and what to do. */
 export interface RotationStepView {
-  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed"; txHash: string | null; executeAfter: number | null;
+  phase: "proposed" | "waiting" | "finalized" | "cancelled" | "half-pending" | "finalize-failed" | "propose-cleared" | "cancelled-but-repending"; txHash: string | null; executeAfter: number | null;
   pending: boolean; message: string | null;
 }
-export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed";
+export type AlertKind = "foreign-rotation" | "leaf-burn" | "key-changed" | "watch-degraded";
 export interface SecurityAlertView {
   accountId: string; label: string; kind: AlertKind; since: number;
   /** 0: half-pending (recorded, delay not started). */
@@ -105,7 +109,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getState: {}, lock: {}, activity: {}, listAccounts: {}, getAccountView: {}, getActivity: {}, confirmBackup: {},
   getRotation: {}, executeRotation: {}, cancelRotation: {}, getSettings: {},
   getSecurityAlerts: {}, checkSecurity: {},
-  dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" } },
+  dismissSecurityAlert: { accountId: { check: id }, kind: { check: (v) => v === "foreign-rotation" || v === "leaf-burn" || v === "key-changed" || v === "watch-degraded" } },
   cancelRotationFor: { accountId: { check: id } },
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
