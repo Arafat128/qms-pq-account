@@ -33,17 +33,17 @@ describe("UserOperation v0.7 hashing", () => {
 });
 
 describe("counterfactual address", () => {
-  it("pins the PQAccountV2.1 factory and its creation code", () => {
-    expect(PQ_ACCOUNT_FACTORY).toBe("0xE20D32B19767642988a5994EC2c72aC6C98d5D8a");
-    expect(PQ_ACCOUNT_CREATION_CODE_HASH).toBe("0x05a718f1f4a80676138aae711c444f56d65dc3bd5e6a1ec48e91081ca75690c2");
+  it("pins the PQAccountV2.2 factory and its creation code", () => {
+    expect(PQ_ACCOUNT_FACTORY).toBe("0xc0e3F6e65979466694C74e10A09019a3279ded21");
+    expect(PQ_ACCOUNT_CREATION_CODE_HASH).toBe("0xf9f3511dba164e5359da55ee8dc544c101c19981470e4b448aa5ef597a947a38");
     expect(keccak256(PQ_ACCOUNT_CREATION_CODE)).toBe(PQ_ACCOUNT_CREATION_CODE_HASH);
   });
 
-  it("embedded creation code reproduces the live PQAccountV2.1 test account on QMS Testnet 2", () => {
-    expect(predictAccountAddress("0xe7c552e2ebf9d50169fd481bf0ae9d35", "0x64ed38cee56adb46d543ead474f10f0420ea36d9d0b1161863adeeaaa8d79456", 50_000_000_000_000_000n, 0n))
-      .toBe("0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a");
-    expect(predictAccountAddress("0xe7c552e2ebf9d50169fd481bf0ae9d35", "0x64ed38cee56adb46d543ead474f10f0420ea36d9d0b1161863adeeaaa8d79456", 50_000_000_000_000_001n, 0n))
-      .not.toBe("0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a");
+  it("embedded creation code reproduces the live PQAccountV2.2 test account on QMS Testnet 2", () => {
+    expect(predictAccountAddress("0xab7b74b65fc8c0e5b67cb1904996ec14", "0xae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365", 50_000_000_000_000_000n, 0n))
+      .toBe("0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E");
+    expect(predictAccountAddress("0xab7b74b65fc8c0e5b67cb1904996ec14", "0xae1bd118d5002a4689f00c14354aa1cd9da8dfcb4485d981c2d24a269626e365", 50_000_000_000_000_001n, 0n))
+      .not.toBe("0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E");
   });
 });
 

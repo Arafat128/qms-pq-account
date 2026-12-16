@@ -3,6 +3,7 @@ import { ENTRYPOINT_V07, PQ_ACCOUNT_FACTORY } from "./constants.ts";
 import { WalletError } from "./errors.ts";
 import { ACCOUNT_ABI, ENTRYPOINT_ABI, FACTORY_ABI, nonceKey, toRpcUserOp, type PackedUserOperation, type UserOperationV07 } from "./userop.ts";
 
+/** executeAfter 0 means the proposal was recorded in validation but its execution never started the delay (half-pending). */
 export interface PendingRotation { I: Hex; root: Hex; executeAfter: number }
 
 export interface AccountChainState {
@@ -213,7 +214,9 @@ export class RpcChainReader implements ChainReader {
       root: (dec("lmsRoot", r) as Hex).toLowerCase() as Hex,
       I: (dec("lmsI", i) as Hex).toLowerCase() as Hex,
       leavesUsed: Number(dec("leavesUsed", u)),
-      pending: Number(pAfter) === 0 ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
+      // V2.2 records a proposal in validation with executeAfter 0 until the execution call starts the delay
+      // (half-pending). Such a rotation is pending: detect it by the pending root, not by executeAfter.
+      pending: /^0x0*$/.test(pRoot) ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
       gasCostCapWei: BigInt(dec("gasCostCapGwei", g)) * 1_000_000_000n,
     };
   }

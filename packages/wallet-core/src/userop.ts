@@ -19,6 +19,16 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "remainingToday", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
   { type: "function", name: "dailyLimit", stateMutability: "view", inputs: [], outputs: [{ type: "uint128" }] },
   { type: "function", name: "isAllowlisted", stateMutability: "view", inputs: [{ name: "target", type: "address" }], outputs: [{ type: "bool" }] },
+  // V2.2: a proposal is recorded in validation (KeyRotationRecorded) and its delay starts in execution (KeyRotationProposed).
+  { type: "event", name: "KeyRotationRecorded", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "event", name: "KeyRotationProposed", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }, { name: "executeAfter", type: "uint48", indexed: false }] },
+  { type: "event", name: "KeyRotationCancelled", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "event", name: "KeyRotated", inputs: [{ name: "epoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },
+  { type: "error", name: "RotationNotRecorded", inputs: [] },
+  { type: "error", name: "NoPendingRotation", inputs: [] },
+  { type: "error", name: "RotationNotReady", inputs: [{ name: "executeAfter", type: "uint48" }] },
+  { type: "error", name: "RootMismatch", inputs: [] },
+  { type: "error", name: "InvalidKey", inputs: [] },
 ] as const satisfies Abi;
 
 export const FACTORY_ABI = [

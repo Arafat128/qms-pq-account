@@ -1,0 +1,242 @@
+import { describe, expect, it } from "vitest";
+import { encodeFunctionData, getAddress, hexToBytes, toHex, type Address, type Hex } from "viem";
+import { MemoryStorage } from "../src/storage.ts";
+import { ACCOUNT_ABI, nonceForLeaf, userOpHash, type UserOperationV07 } from "../src/userop.ts";
+import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
+import { CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PROPOSE_LEAVES } from "../src/constants.ts";
+import { FakeNet } from "./helpers/fakenet.ts";
+import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+
+const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? String(e); } };
+const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
+const proposeData = (k = FOREIGN) => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [k.I, k.root] });
+const cancelData = () => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" });
+
+async function setup(used?: number) {
+  const net = new FakeNet(), storage = new MemoryStorage();
+  const w = newWallet(storage, net);
+  await w.createVault(PASS);
+  const a = await w.createAccount("Main", { dailyLimitWei: 10n ** 17n });
+  await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+  await w.planRotation(a.id);
+  await w.exportBackup(PASS2);
+  const root = rootOf(w, a.id);
+  if (used !== undefined) await (w as any).s.leaves.fastForward(root, 0, used);
+  return { net, storage, w, a, root, acct: net.accounts.get(getAddress(a.address) as Address)! };
+}
+const rootOf = (w: any, id: string) => w.s.data.accounts.find((x: any) => x.id === id).keys.find((k: any) => k.status === "active").root.slice(2);
+const nextOf = async (w: any, root: string) => (await w.s.leaves.load(root)).state.next as number;
+
+/** Someone else holding a copy of the current key signs leaf q (unauthorized signer), from the key's I and seed alone. */
+async function thief(net: FakeNet, w: any, a: any, q: number, callData: Hex, over: Partial<UserOperationV07> = {}) {
+  const k = w.s.data.accounts.find((x: any) => x.id === a.id).keys.find((x: any) => x.status === "active");
+  const I = hexToBytes(k.I as Hex);
+  const base = net.sent[0];
+  const op: UserOperationV07 = {
+    sender: a.address, nonce: nonceForLeaf(0n, q), callData, signature: "0x",
+    callGasLimit: 100_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n,
+    maxFeePerGas: base.maxFeePerGas, maxPriorityFeePerGas: base.maxPriorityFeePerGas, ...over,
+  };
+  const hash = userOpHash(op, 19480);
+  const tree = buildTree(I, k.seed, WALLET_LMS, WALLET_LMOTS);
+  op.signature = toHex(lmsSignAt(I, k.seed, tree, q, hexToBytes(hash), WALLET_LMS, WALLET_LMOTS, 4));
+  return net.send(op);
+}
+const used = async (net: FakeNet, a: any, q: number) => (await net.leafUsage(a.address, 0n, [q]))[0];
+
+describe("PQAccountV2.2 leaf classes and allocation", () => {
+  it("exports the contract's leaf class constants", () => {
+    expect([NORMAL_LEAVES, PROPOSE_LEAVES, CANCEL_ONLY_LEAVES_START, CANCEL_ONLY_LEAVES]).toEqual([1008, 8, 1016, 8]);
+  });
+
+  it("proposes with whole proposeKeyRotation callData on leaf 1008 and verificationGasLimit >= 400k; normal sends never use 1008+", async () => {
+    const { net, w, a, root } = await setup(3);
+    const r = await w.executeRotation(a.id);
+    expect(r.phase).toBe("proposed");
+    expect(r.send!.leaf).toBe(NORMAL_LEAVES);
+    const op = net.sent.at(-1)!;
+    expect(op.callData.slice(0, 10)).toBe(proposeData().slice(0, 10));
+    expect((op.callData.length - 2) / 2).toBe(68);
+    expect(op.verificationGasLimit >= 400_000n).toBe(true);
+    expect(await nextOf(w, root)).toBe(NORMAL_LEAVES + 1);
+    expect(net.events.map((e) => e.name)).toEqual(["KeyRotationRecorded", "KeyRotationProposed"]);
+  });
+
+  it("a normal send whose counter reached 1008 is refused without signing", async () => {
+    const { net, w, a } = await setup(NORMAL_LEAVES);
+    const before = net.sent.length;
+    expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("KEYS_EXHAUSTED");
+    expect(net.sent.length).toBe(before);
+  });
+
+  it("cancel uses the next leaf where the counter is (normal leaf while any remain), never skipping to 1016", async () => {
+    const { net, w, a, acct } = await setup(20);
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    const c = await w.cancelRotation(a.id);
+    expect(c).toMatchObject({ status: "included", leaf: 20 });
+    expect(net.sent.at(-1)!.callData).toBe(cancelData());
+    expect(acct.pending).toBeNull();
+  });
+
+  it("cancel on a propose leaf while pending, then the next proposal uses the following propose leaf", async () => {
+    const { net, w, a, acct } = await setup(NORMAL_LEAVES + 2);
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: NORMAL_LEAVES + 2 });
+    const p = await w.executeRotation(a.id);
+    expect(p.phase).toBe("proposed");
+    expect(p.send!.leaf).toBe(NORMAL_LEAVES + 3);
+  });
+
+  it("cancel on a cancel-only leaf; proposing is impossible once propose leaves are gone", async () => {
+    const { net, w, a, acct } = await setup(CANCEL_ONLY_LEAVES_START + 1);
+    expect(await code(w.executeRotation(a.id))).toBe("KEYS_EXHAUSTED");
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 1 });
+  });
+});
+
+describe("PQAccountV2.2 fakenet validation rules", () => {
+  it("rejects would-be-noop key management and wrong leaf classes without spending a leaf", async () => {
+    const { net, w, a, acct } = await setup(5);
+    const reject = async (q: number, data: Hex) => { await expect(thief(net, w, a, q, data)).rejects.toThrow(/AA24/); expect(await used(net, a, q)).toBe(false); };
+    await reject(NORMAL_LEAVES, cancelData());                       // cancel, nothing pending
+    await reject(5, proposeData());                                  // propose on a normal leaf
+    await reject(CANCEL_ONLY_LEAVES_START, proposeData());           // propose on a cancel-only leaf
+    await reject(CANCEL_ONLY_LEAVES_START, net.sent[0].callData);     // normal op on a cancel-only leaf
+    await reject(NORMAL_LEAVES + 1, net.sent[0].callData);           // normal op on a propose leaf
+    await reject(NORMAL_LEAVES, proposeData({ I: ("0x" + "00".repeat(16)) as Hex, root: FOREIGN.root })); // unusable key
+    await thief(net, w, a, NORMAL_LEAVES, proposeData());
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    await reject(NORMAL_LEAVES + 1, proposeData());                  // propose while pending
+    await reject(6, proposeData());
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("a dropped (never included) propose does not record anything", async () => {
+    const { net, w, a, acct } = await setup(5);
+    net.dropNext = 1;
+    await thief(net, w, a, NORMAL_LEAVES, proposeData());
+    expect(acct.pending).toBeNull();
+    expect(await used(net, a, NORMAL_LEAVES)).toBe(false);
+  });
+});
+
+describe("PQAccountV2.2 thief scenario", () => {
+  it("after 8 foreign proposes and 7 cancels the owner still cancels the pending rotation (cancel-only leaf)", async () => {
+    const { net, w, a, acct } = await setup(30);
+    let c = 40;
+    for (let i = 0; i < 8; i++) {
+      await thief(net, w, a, NORMAL_LEAVES + i, proposeData());
+      if (i < 7) await thief(net, w, a, c++, cancelData());
+    }
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) expect(await used(net, a, q)).toBe(true);
+    const st = await w.getPendingRotation(a.id);
+    expect(st).toMatchObject({ pending: true, halfPending: false, isOurs: false, phase: "foreign-pending", root: FOREIGN.root });
+    expect(await code(w.executeRotation(a.id))).toBe("ROTATION_PENDING_FOREIGN");
+    // The owner's counter (30) is behind: the guard sees thief leaves, resyncs, and must not jump past 1016..1023.
+    expect(await code(w.cancelRotation(a.id))).toBe("ROLLBACK_DETECTED");
+    const r = await w.cancelRotation(a.id);
+    expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    expect(acct.pending).toBeNull();
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("thief cancels on cancel-only leaves: one cancel-only leaf is still left, and the owner cancels on its next counter leaf (30)", async () => {
+    const { net, w, a, acct } = await setup(30);
+    for (let i = 0; i < 8; i++) {
+      await thief(net, w, a, NORMAL_LEAVES + i, proposeData());
+      if (i < 7) await thief(net, w, a, CANCEL_ONLY_LEAVES_START + i, cancelData());
+    }
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    // The owner counter (30) is behind, but nothing in the guard window 30..61 is used, so the cancel uses leaf 30.
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 30 });
+    expect(await used(net, a, 1023)).toBe(false);
+    expect(acct.pending).toBeNull();
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("thief cancels on cancel-only leaves and the owner has no normal leaves left: the owner lands on the last cancel-only leaf", async () => {
+    const { net, w, a, acct } = await setup(NORMAL_LEAVES);
+    for (let i = 0; i < 8; i++) {
+      await thief(net, w, a, NORMAL_LEAVES + i, proposeData());
+      if (i < 7) await thief(net, w, a, CANCEL_ONLY_LEAVES_START + i, cancelData());
+    }
+    expect(acct.pending).toMatchObject({ root: FOREIGN.root });
+    // Leaf 1008 is used by the thief, so the guard detects it, resyncs, and stops at the first unused cancel-only leaf.
+    expect(await code(w.cancelRotation(a.id))).toBe("ROLLBACK_DETECTED");
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1023 });
+    expect(acct.pending).toBeNull();
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("after unlock the resync also stops at the first unused cancel-only leaf", async () => {
+    const { net, storage, w, a, acct } = await setup(30);
+    let c = 40;
+    for (let i = 0; i < 8; i++) {
+      await thief(net, w, a, NORMAL_LEAVES + i, proposeData());
+      if (i < 7) await thief(net, w, a, c++, cancelData());
+    }
+    const w2 = newWallet(storage, net);
+    await w2.unlock(PASS);
+    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    expect(acct.pending).toBeNull();
+  });
+});
+
+describe("PQAccountV2.2 half-pending and pending rotation reads", () => {
+  it("reports half-pending when the proposal was recorded but its execution failed; cancel + repropose recovers", async () => {
+    const { net, w, a, acct } = await setup(4);
+    net.failNextProposeExecution = true;
+    const r = await w.executeRotation(a.id);
+    expect(r.phase).toBe("half-pending");
+    expect(r.send!.status).toBe("reverted");
+    expect(acct.pending).toMatchObject({ executeAfter: 0 });
+    expect(await w.getPendingRotation(a.id)).toMatchObject({ pending: true, halfPending: true, executeAfter: 0, isOurs: true, phase: "half-pending" });
+    expect((await w.planRotation(a.id)).phase).toBe("half-pending");
+    expect((await w.getAccountStatus(a.id)).rotation.phase).toBe("half-pending");
+    const again = await w.executeRotation(a.id);
+    expect(again.phase).toBe("half-pending");
+    expect(again.send).toBeUndefined();
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
+    expect(acct.pending).toBeNull();
+    const p = await w.executeRotation(a.id);
+    expect(p.phase).toBe("proposed");
+    expect(p.executeAfter).toBe(net.now + 172800);
+  });
+
+  it("getPendingRotation flags a foreign proposal, including a foreign half-pending one, without writing", async () => {
+    const { net, w, a, acct, root } = await setup(4);
+    expect(await w.getPendingRotation(a.id)).toMatchObject({ pending: false, halfPending: false, isOurs: false, phase: "not-proposed", I: null, root: null });
+    acct.pending = { ...FOREIGN, executeAfter: 0 };
+    expect(await w.getPendingRotation(a.id)).toMatchObject({ pending: true, halfPending: true, isOurs: false, phase: "foreign-half-pending" });
+    expect(await code(w.executeRotation(a.id))).toBe("ROTATION_PENDING_FOREIGN");
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 100 };
+    expect(await w.getPendingRotation(a.id)).toMatchObject({ pending: true, halfPending: false, isOurs: false, phase: "foreign-pending", I: FOREIGN.I });
+    expect(await nextOf(w, root)).toBe(4);
+    await w.cancelRotation(a.id);
+    await w.executeRotation(a.id);
+    const own = await w.getPendingRotation(a.id);
+    expect(own).toMatchObject({ pending: true, halfPending: false, isOurs: true, phase: "proposed" });
+  });
+});
+
+describe("PQAccountV2.2 zero fee", () => {
+  it("refuses zero-fee propose and cancel before signing", async () => {
+    const { net, w, a, acct, root } = await setup(4);
+    net.maxFee = 0n;
+    expect(await code(w.executeRotation(a.id))).toBe("ZERO_FEE");
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 100 };
+    expect(await code(w.cancelRotation(a.id))).toBe("ZERO_FEE");
+    expect(await nextOf(w, root)).toBe(4);
+    net.maxFee = 1_000_000_000n;
+  });
+
+  it("fakenet rejects a zero-fee propose or cancel even with a paymaster", async () => {
+    const { net, w, a } = await setup(4);
+    const pm = { paymasterAndData: ("0x" + "99".repeat(20)) as Hex, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n };
+    await expect(thief(net, w, a, NORMAL_LEAVES, proposeData(), pm)).rejects.toThrow(/zero maxFeePerGas/);
+    expect(await used(net, a, NORMAL_LEAVES)).toBe(false);
+  });
+});

@@ -5,7 +5,7 @@ export const DEFAULT_RPC_URL = "https://rpc.testnet.qms.finance";
 export const DEFAULT_BUNDLER_URL = "http://127.0.0.1:4337";
 export const ENTRYPOINT_V07: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032";
 // Factory address and reserved-leaf boundary are deployment pins: see deployment.ts (re-exported below).
-export { PQ_ACCOUNT_FACTORY, NORMAL_LEAVES } from "./deployment.ts";
+export { PQ_ACCOUNT_FACTORY, NORMAL_LEAVES, PROPOSE_LEAVES, CANCEL_ONLY_LEAVES_START, CANCEL_ONLY_LEAVES } from "./deployment.ts";
 import { NORMAL_LEAVES } from "./deployment.ts";
 
 export const TOTAL_LEAVES = 1024;
@@ -28,6 +28,12 @@ export const SIGN_GRIND = 256;
 
 /** PQAccountV2 validation is ~145k mean, ~298k worst case; the contracts team specifies 320k. */
 export const VERIFICATION_GAS_DEPLOYED = 320_000n;
+/** V2.2 records a proposal during validation (storage writes + events), so propose ops get a higher floor. */
+export const VERIFICATION_GAS_PROPOSE = 400_000n;
+/** Tight cancel limits (N-02): verification 320k, call 60k, preVerification 60k = 440k gas, which fits the 0.001 QMS floor cap up to about 2.27 gwei. */
+export const CANCEL_VERIFICATION_GAS = 320_000n;
+export const CANCEL_CALL_GAS = 60_000n;
+export const CANCEL_PREVERIFICATION_GAS = 60_000n;
 /** First UserOp with initCode: account deployment is ~3.7M gas on top of validation. */
 export const VERIFICATION_GAS_WITH_DEPLOY = 4_500_000n;
 export const MAX_GAS_PER_OP = 6_000_000n;
