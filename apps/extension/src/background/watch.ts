@@ -149,9 +149,14 @@ export interface EvaluateInput {
   keyMismatch?: boolean;
   /** Locked: compare epochs instead of asking the core whether the chain key is held. */
   locked?: boolean;
+  /**
+   * R4-11, locked only: the chain's active key is one this wallet created (its prepared rotation key from the locked
+   * snapshot, or a key this device holds a leaf record for). An epoch advance to it is our own rotation landing.
+   */
+  ownKey?: boolean;
 }
 
-export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false, keyMismatch = false }: EvaluateInput): AccountWatch {
+export function evaluateAccount({ local, chain, prev, now, signed = null, scanFailed = false, locked = false, keyMismatch = false, ownKey = false }: EvaluateInput): AccountWatch {
   // A completed rotation to a key this wallet holds retires the old key: its burn alert and dismissal no longer apply.
   const rotated = !!chain?.deployed && !!prev?.baseline && chain.epoch > prev.baseline.epoch && (locked || local.keyHeld !== false);
   const kept = (prev?.alerts ?? []).filter((a) => a.accountId === local.id && !(rotated && a.kind === "leaf-burn"));
@@ -168,9 +173,14 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
 
   const base = prev?.baseline ?? null;
   // The chain trusts a key this wallet does not hold: someone else activated a key. Independent of any baseline (B-04).
+  // R4-11: an epoch advance to a key this wallet holds is its own rotation landing (a finalize-pending that landed
+  // later), not a takeover. The core adopts it before the unlocked check (syncRotation).
+  // R4-12: while locked, a key-changed alert raised earlier (possibly without a baseline) stays until the chain key is
+  // shown to be ours again; it is never relabelled as leaf-burn.
+  const keptKeyChanged = kept.some((a) => a.kind === "key-changed");
   const takenOver = locked
-    ? !!base && chain.epoch > Math.min(base.epoch, local.epoch)
-    : keyMismatch || (local.keyHeld === false && local.keyHeldKnown !== false) || chain.epoch > local.epoch;
+    ? ownKey ? false : keptKeyChanged || (!!base && chain.epoch > Math.min(base.epoch, local.epoch))
+    : keyMismatch || (local.keyHeld === false && local.keyHeldKnown !== false) || (chain.epoch > local.epoch && local.keyHeld !== true);
   if (takenOver) {
     alerts.push({ accountId: local.id, label: local.label, kind: "key-changed", since: since("key-changed"), executeAfter: null, chainTime: chain.chainTime, extraUses: 0 });
     keepKind("watch-degraded");
@@ -200,7 +210,20 @@ export function evaluateAccount({ local, chain, prev, now, signed = null, scanFa
 export function evaluateLocked(prev: AccountWatch | undefined, chain: WatchChainState | null, account: { id: string; label: string; pendingKey: LocalAccount["pendingKey"] }, now: number, signed: SignedLeaves | null, scanFailed = false): AccountWatch {
   if (!prev?.baseline && !chain) return prev ?? { baseline: null, alerts: [] };
   const epoch = prev?.baseline?.epoch ?? chain!.epoch;
-  return evaluateAccount({ local: { ...account, address: "", epoch, localNext: prev?.baseline?.localNext ?? 0 }, chain, prev, now, signed, scanFailed, locked: true });
+  const ownKey = lockedChainKeyIsOurs(chain, account.pendingKey, signed);
+  return evaluateAccount({ local: { ...account, address: "", epoch, localNext: prev?.baseline?.localNext ?? 0 }, chain, prev, now, signed, scanFailed, locked: true, ownKey });
+}
+
+/**
+ * R4-11, locked: the vault is unreadable, so "ours" is decided from public data only. The chain key is ours when it is
+ * the rotation key this wallet prepared (recorded in the locked snapshot while unlocked), or when this device holds a
+ * leaf record for the chain root (records are only created for keys this wallet generated). A key someone else
+ * activated has neither.
+ */
+export function lockedChainKeyIsOurs(chain: Pick<WatchChainState, "root" | "keyI"> | null, pendingKey: LocalAccount["pendingKey"], signed: SignedLeaves | null): boolean {
+  if (!chain?.root) return false;
+  if (pendingKey && eq(pendingKey.root, chain.root) && (!chain.keyI || chainKeyIdMissing(chain) || eq(pendingKey.I, chain.keyI))) return true;
+  return !!signed?.known;
 }
 
 /** Records a failed check; after DEGRADED_AFTER consecutive failures the account gets a visible warning. */

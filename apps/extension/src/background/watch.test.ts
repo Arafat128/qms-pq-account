@@ -99,8 +99,14 @@ describe("R-01 leaf burn by signed set (B-01, B-02)", () => {
 
 describe("B-04 key change without a baseline", () => {
   it("reports a takeover seen on the very first check", () => {
-    const w = evaluateAccount({ local: local(), chain: chain({ epoch: 1 }), prev: undefined, now: 1, signed: OWN5 });
+    // R4-11: an epoch advance is a takeover when the chain key is not one this wallet holds.
+    const w = evaluateAccount({ local: local({ keyHeld: false }), chain: chain({ epoch: 1 }), prev: undefined, now: 1, signed: OWN5 });
     expect(kinds(w)).toEqual(["key-changed"]);
+  });
+  it("R4-11: an epoch advance to a key this wallet holds (its landed finalize) is not a takeover", () => {
+    const w = evaluateAccount({ local: local({ keyHeld: true }), chain: chain({ epoch: 1, leavesUsed: 1, usedLeaves: [0] }), prev: base(), now: 2, signed: signed([0]) });
+    expect(kinds(w)).toEqual([]);
+    expect(w.baseline?.epoch).toBe(1);
   });
   it("reports a chain key this wallet does not hold even at the same epoch", () => {
     const w = evaluateAccount({ local: local({ keyHeld: false }), chain: chain(), prev: base(), now: 2, signed: OWN5 });

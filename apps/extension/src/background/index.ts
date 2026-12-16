@@ -263,6 +263,7 @@ const handlers: Handlers = {
   },
 
   async getAccountView() {
+    await adoptLandedRotations();
     const id = await activeAccountId();
     const address = core.getAddress(id);
     const [leaf, balanceWei, status] = await Promise.all([
@@ -274,6 +275,7 @@ const handlers: Handlers = {
   },
 
   async reviewSend({ to, amount }) {
+    await adoptLandedRotations();
     const id = await activeAccountId();
     if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
     const check = validateAddress(to);
@@ -372,6 +374,7 @@ const handlers: Handlers = {
   },
 
   async getRotation() {
+    await adoptLandedRotations();
     const id = await activeAccountId();
     const [leaf, status] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id)]);
     const info = core.listAccounts().find((a) => a.id === id)!;
@@ -506,8 +509,25 @@ let foreignSeenRun: Record<string, ForeignSeen | null> = {};
 const session = () => chrome.storage.session;
 const watchChainReader = watchChain;
 
+/**
+ * R4-11: a finalize that was reported finalize-pending can land later without this wallet seeing its receipt. The core
+ * then still treats the old key as active, so the watch would compare against a stale epoch and the send review would
+ * refuse with KEYS_EXHAUSTED. Adopt the landed key first: syncRotation only promotes a later chain key this wallet
+ * holds, and changes nothing when the chain key is foreign (that stays a key-changed alert).
+ */
+async function adoptLandedRotations() {
+  if (core.isLocked()) return;
+  for (const a of core.listAccounts()) {
+    try {
+      const [leaf, status] = await Promise.all([core.getLeafStatus(a.id), core.getAccountStatus(a.id)]);
+      if (status.deployed && status.keyHeld && status.epoch > leaf.epoch) await exclusive(() => core.syncRotation(a.id));
+    } catch { /* chain unreachable: the watch reports it */ }
+  }
+}
+
 async function localAccounts(): Promise<LocalAccount[]> {
   const out: LocalAccount[] = [];
+  await adoptLandedRotations();
   for (const a of core.listAccounts()) {
     const [leaf, status] = await Promise.all([core.getLeafStatus(a.id), core.getAccountStatus(a.id)]);
     // The core decides whether the on-chain pending key is this wallet's planned key (isOurs). Read-only: never creates keys.
@@ -517,7 +537,7 @@ async function localAccounts(): Promise<LocalAccount[]> {
       // B-04: keyHeld only means something once the account is deployed. A chain key identifier of all zeros is not a
       // real chain state; only then does a leaf record for the chain root on this device count as "held" (test chains).
       // A real key someone else activated has a non-zero I and a root this wallet never created, so it is still foreign.
-      keyHeldKnown: status.deployed && (status.keyHeld || !chainKeyUnidentified(await watchChainReader.readAccount(a.address).catch(() => null))),
+      keyHeldKnown: status.deployed && (status.keyHeld || !(await chainKeyUnidentified(await watchChainReader.readAccount(a.address).catch(() => null)))),
     });
   }
   return out;
