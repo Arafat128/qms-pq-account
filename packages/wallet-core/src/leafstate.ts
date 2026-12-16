@@ -1,7 +1,7 @@
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, canonicalJson, ctEqual, hexToBytes, randomBytes, utf8 } from "./bytes.ts";
-import { TOTAL_LEAVES } from "./constants.ts";
+import { CANCEL_ONLY_LEAVES_START, TOTAL_LEAVES } from "./constants.ts";
 import { WalletError, fail } from "./errors.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 
@@ -138,6 +138,19 @@ export class LeafStore {
     if (!Number.isInteger(q) || q < s.next) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is below the leaf counter " + s.next);
     if (q >= limit || q >= TOTAL_LEAVES) fail("KEYS_EXHAUSTED", "no usable leaf left for this operation on this key");
     await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
+    return q;
+  }
+
+  /**
+   * D-01: claim cancel-only leaf q (CANCEL_ONLY_LEAVES_START..TOTAL_LEAVES-1) that this store never bound. At or above
+   * the counter it is reserved like reserveAt. Below the counter it was skipped (never signed, since every signature
+   * needs a binding first), so nothing is written here: bind() makes the claim durable before the signature exists.
+   */
+  async claimCancelLeaf(root: string, q: number): Promise<number> {
+    const s = await this.loadOk(root);
+    if (!Number.isInteger(q) || q < CANCEL_ONLY_LEAVES_START || q >= TOTAL_LEAVES) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a cancel-only leaf");
+    if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
+    if (q >= s.next) await this.write({ ...s, next: q + 1, seq: s.seq + 1 });
     return q;
   }
 

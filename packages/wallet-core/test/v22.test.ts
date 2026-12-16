@@ -91,7 +91,11 @@ describe("PQAccountV2.2 leaf classes and allocation", () => {
     const { net, w, a, acct } = await setup(CANCEL_ONLY_LEAVES_START + 1);
     expect(await code(w.executeRotation(a.id))).toBe("KEYS_EXHAUSTED");
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    // D-01: 1016 was skipped by the counter, never signed and is free on chain, so it is the lowest usable cancel leaf.
+    expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START + 1 });
+    expect(net.reuse).toEqual([]);
   });
 });
 

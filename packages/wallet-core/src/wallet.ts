@@ -6,7 +6,7 @@ import { utf8 } from "./bytes.ts";
 import { RpcBundlerClient, RpcChainReader, type AccountChainState, type BundlerClient, type ChainReader } from "./chain.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
-  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
+  ENTRYPOINT_V07, GUARD_WINDOW, MAX_GAS_PER_OP, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, RESYNC_JITTER_SPAN, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, BUNDLER_EXECUTOR_GAS_MULTIPLIER, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
@@ -441,10 +441,10 @@ export class WalletCore {
   }
 
   /**
-   * V2.2: a forward jump (margin, random skip) must not burn unused cancel-only leaves (1016..1023). While a rotation
-   * is pending the current key may need one to cancel, and the contract guarantees one is left. If target would pass
-   * an unused cancel-only leaf above every used leaf, land on the first such leaf instead. Never moves below
-   * maxUsed + 1, so no used leaf becomes signable again.
+   * V2.2: a forward jump (margin, random skip) should not run past unused cancel-only leaves (1016..1023) above every
+   * used leaf; land on the first such leaf instead. Never moves below maxUsed + 1, so no used leaf becomes signable
+   * again. Cancels do not depend on this: once the counter reaches the cancel-only leaves, pickCancelLeaf also uses
+   * free leaves below it (D-01).
    */
   private keepCancelLeaves(target: number, used: boolean[]): number {
     const maxUsed = used.lastIndexOf(true);
@@ -472,6 +472,21 @@ export class WalletCore {
     const st = target === null ? l.state! : await s.leaves.fastForward(root, k.epoch, target);
     s.synced.add(root);
     return st;
+  }
+
+  /**
+   * D-01: the cancel-only leaf for a cancel once the counter has reached 1016. The lowest leaf in 1016..1023 that is
+   * unused on chain and not bound to any message by this wallet, even below the counter: a thief that spent 1023 must
+   * not leave the owner unable to cancel after a resync or restore jumped the counter past 1024. Such a leaf can only
+   * ever carry a cancel, so a skipped one is safe to use.
+   */
+  private async pickCancelLeaf(address: Address, epoch: number, st: LeafState): Promise<number> {
+    const qs = Array.from({ length: CANCEL_ONLY_LEAVES }, (_, i) => CANCEL_ONLY_LEAVES_START + i);
+    const used = await this.chain.leafUsage(address, BigInt(epoch), qs);
+    if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
+    const q = qs.find((x, i) => !used[i] && st.signed[x] === undefined);
+    if (q === undefined) fail("KEYS_EXHAUSTED", "every cancel-only leaf (1016-1023) of this key is used on chain or already signed by this wallet; nothing was signed");
+    return q!;
   }
 
   // ---------------------------------------------------------------- key / chain reconciliation
@@ -553,7 +568,9 @@ export class WalletCore {
     }
     const st = await this.ensureLeafState(a, key, cs);
     const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : TOTAL_LEAVES;
-    if (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) >= limit : st.next >= limit) {
+    const cancelOnly = mode === "cancel" && st.next >= CANCEL_ONLY_LEAVES_START;
+    const cancelLeaf = cancelOnly ? await this.pickCancelLeaf(a.address, key.epoch, st) : null;
+    if (!cancelOnly && (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) >= limit : st.next >= limit)) {
       fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)"
         : mode === "propose" ? "all 8 proposal leaves (1008-1015) of this key are used; this key cannot propose a rotation any more" : "no leaves left on this key");
     }
@@ -636,10 +653,10 @@ export class WalletCore {
       fail("CANCEL_GAS_CAPPED", "a cancel with tight limits (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower.");
     }
     if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
-    const leaf = mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next;
+    const leaf = cancelLeaf ?? (mode === "propose" ? Math.max(st.next, NORMAL_LEAVES) : st.next);
     draft.nonce = nonceForLeaf(epoch, leaf);
     draft.signature = dummySignature(leaf);
-    return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf, spend };
+    return { key, cs, st, draft, deploy, epoch, limit, totalGas, leaf, cancelOnly, spend };
   }
 
   /**
@@ -693,7 +710,7 @@ export class WalletCore {
   private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
-      const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf, totalGas } = await this.prepare(a, callData, mode, spend);
+      const { key, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
       await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n);
       const root = rootKey(key);
       let warning: string | undefined;
@@ -702,10 +719,13 @@ export class WalletCore {
         warning = "key is " + Math.floor(((st.next + 1) * 100) / TOTAL_LEAVES) + "% used; ordinary sends stop at leaf " + NORMAL_LEAVES + ". Export a backup and run executeRotation now (the rotation has a security delay)";
       }
       const signed = await withLock("leaf:" + root, async () => {
-        const q = mode === "propose" ? await s.leaves.reserveAt(root, p0Leaf, limit) : await s.leaves.reserve(root, limit);
-        const window = Array.from({ length: Math.min(GUARD_WINDOW, TOTAL_LEAVES - q) }, (_, i) => q + i);
+        const q = cancelOnly ? await s.leaves.claimCancelLeaf(root, p0Leaf)
+          : mode === "propose" ? await s.leaves.reserveAt(root, p0Leaf, limit) : await s.leaves.reserve(root, limit);
+        // A cancel-only leaf was picked from a fresh scan of 1016..1023, possibly below the counter: re-check just it.
+        const window = cancelOnly ? [q] : Array.from({ length: Math.min(GUARD_WINDOW, TOTAL_LEAVES - q) }, (_, i) => q + i);
         const used = await this.chain.leafUsage(a.address, epoch, window);
         if (used.length !== window.length) fail("CHAIN", "incomplete leaf usage reply");
+        if (cancelOnly && used[0]) fail("ROLLBACK_DETECTED", "cancel-only leaf " + q + " was used on chain meanwhile; nothing was signed. Retry.");
         if (used.some(Boolean)) {
           const usage = await this.scanUsage(a.address, key.epoch);
           const maxUsed = usage.lastIndexOf(true);
@@ -880,9 +900,10 @@ export class WalletCore {
 
   /**
    * cancelKeyRotation with the current key. Uses the next leaf wherever the counter is: a normal leaf while normal
-   * leaves remain, otherwise a propose leaf, otherwise a cancel-only leaf. Never skips ahead to the cancel-only
-   * leaves, because the skipped propose leaves would be burned for nothing. Also cancels half-pending proposals.
-   * Keeps this wallet's planned key for a re-proposal.
+   * leaves remain, otherwise a propose leaf. Never skips ahead to the cancel-only leaves, because the skipped propose
+   * leaves would be burned for nothing. Once the counter has reached 1016 it uses the lowest cancel-only leaf that is
+   * unused on chain and not signed by this wallet, even below the counter (D-01). Also cancels half-pending
+   * proposals. Keeps this wallet's planned key for a re-proposal.
    */
   async cancelRotation(id: string): Promise<SendResult> {
     const a = this.acct(id);

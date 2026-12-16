@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import { encodeFunctionData, getAddress, hexToBytes, toHex, type Address, type Hex } from "viem";
+import { MemoryStorage } from "../src/storage.ts";
+import { ACCOUNT_ABI, nonceForLeaf, userOpHash, type UserOperationV07 } from "../src/userop.ts";
+import { WALLET_LMS, WALLET_LMOTS, buildTree, lmsSignAt } from "../src/lms.ts";
+import { CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES } from "../src/constants.ts";
+import { FakeNet } from "./helpers/fakenet.ts";
+import { PASS, PASS2, RECIPIENT, newWallet } from "./helpers/util.ts";
+
+const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? String(e); } };
+const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
+const FOREIGN2 = { I: ("0x" + "33".repeat(16)) as Hex, root: ("0x" + "44".repeat(32)) as Hex };
+const proposeData = (k = FOREIGN) => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [k.I, k.root] });
+const cancelData = () => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" });
+const activeKey = (w: any, id: string) => w.s.data.accounts.find((x: any) => x.id === id).keys.find((k: any) => k.status === "active");
+const used = async (net: FakeNet, a: any, q: number) => (await net.leafUsage(a.address, 0n, [q]))[0];
+
+async function setup() {
+  const net = new FakeNet(), storage = new MemoryStorage();
+  const w = newWallet(storage, net);
+  await w.createVault(PASS);
+  const a = await w.createAccount("Main", { dailyLimitWei: 10n ** 17n });
+  await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+  await w.planRotation(a.id);
+  const backup = await w.exportBackup(PASS2);
+  const k = activeKey(w, a.id);
+  const key = { I: k.I as Hex, seed: new Uint8Array(k.seed) };
+  return { net, storage, w, a, backup, key, acct: net.accounts.get(getAddress(a.address) as Address)! };
+}
+
+/** Someone holding a copy of the current key signs leaf q and submits it directly. */
+async function thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any, q: number, callData: Hex, over: Partial<UserOperationV07> = {}) {
+  const I = hexToBytes(key.I);
+  const op: UserOperationV07 = {
+    sender: a.address, nonce: nonceForLeaf(0n, q), callData, signature: "0x",
+    callGasLimit: 60_000n, verificationGasLimit: 320_000n, preVerificationGas: 60_000n,
+    maxFeePerGas: net.maxFee, maxPriorityFeePerGas: net.maxFee, ...over,
+  };
+  const hash = userOpHash(op, 19480);
+  op.signature = toHex(lmsSignAt(I, key.seed, buildTree(I, key.seed, WALLET_LMS, WALLET_LMOTS), q, hexToBytes(hash), WALLET_LMS, WALLET_LMOTS, 4));
+  return net.send(op);
+}
+
+/** D-01 attack: propose on 1008, cancel its own proposal on cancel-only leaf 1023, propose again on 1009. */
+async function d01Thief(net: FakeNet, key: { I: Hex; seed: Uint8Array }, a: any) {
+  await thief(net, key, a, NORMAL_LEAVES, proposeData());
+  await thief(net, key, a, 1023, cancelData());
+  await thief(net, key, a, NORMAL_LEAVES + 1, proposeData(FOREIGN2));
+}
+
+describe("D-01: owner can still cancel after a thief spent cancel-only leaf 1023", () => {
+  for (const variant of ["relaunch", "restore"] as const) {
+    it(`${variant}: the cancel lands on the lowest free cancel-only leaf (1016), not KEYS_EXHAUSTED`, async () => {
+      const { net, storage, a, backup, key, acct } = await setup();
+      await d01Thief(net, key, a);
+      expect(acct.pending).toMatchObject({ root: FOREIGN2.root });
+      const w2 = newWallet(variant === "relaunch" ? storage : new MemoryStorage(), net);
+      if (variant === "relaunch") await w2.unlock(PASS);
+      else await w2.importBackup(backup, PASS2);
+      const id = w2.listAccounts()[0].id;
+      expect((await w2.getPendingRotation(id)).phase).toBe("foreign-pending");
+      const r = await w2.cancelRotation(id);
+      expect(r).toMatchObject({ status: "included", leaf: CANCEL_ONLY_LEAVES_START });
+      expect(acct.pending).toBeNull();
+      expect(net.reuse).toEqual([]);
+    });
+  }
+
+  it("skips a cancel-only leaf that is used on chain", async () => {
+    const { net, storage, a, key, acct } = await setup();
+    await d01Thief(net, key, a);
+    await thief(net, key, a, 1016, cancelData());
+    await thief(net, key, a, NORMAL_LEAVES + 2, proposeData());
+    const w2 = newWallet(storage, net);
+    await w2.unlock(PASS);
+    expect(await w2.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 1017 });
+    expect(acct.pending).toBeNull();
+    expect(net.reuse).toEqual([]);
+  });
+
+  it("returns KEYS_EXHAUSTED without signing when every cancel-only leaf is used on chain", async () => {
+    const { net, storage, a, acct } = await setup();
+    for (let q = CANCEL_ONLY_LEAVES_START; q < 1024; q++) net.markUsed(a.address, 0n, q);
+    acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
+    const w2 = newWallet(storage, net);
+    await w2.unlock(PASS);
+    const before = net.sent.length;
+    expect(await code(w2.cancelRotation(a.id))).toBe("KEYS_EXHAUSTED");
+    expect(net.sent.length).toBe(before);
+  });
+});

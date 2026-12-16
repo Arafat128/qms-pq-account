@@ -88,10 +88,13 @@ PQAccountV2.2 leaf classes (the contract enforces them):
 
 Propose and cancel are whole-callData UserOps and take effect during validation, so one that would do nothing
 fails validation and spends no leaf. A propose uses the next unused propose leaf (1008 or later). A cancel uses the
-next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf, otherwise a
-cancel-only leaf. It never skips ahead to the cancel-only leaves. Because at most 7 cancels can happen while a
-rotation is pending, at least one cancel-only leaf is always left, so a pending rotation can always be cancelled.
-When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf.
+next leaf wherever the counter is: a normal leaf while normal leaves remain, otherwise a propose leaf. It never
+skips ahead to the cancel-only leaves. Once the counter has reached 1016, a cancel uses the lowest cancel-only leaf
+that is unused on chain and not signed by this wallet, even one below the counter (a resync or restore can jump the
+counter past a leaf a thief left free). Because at most 7 cancels can happen while a rotation is pending, at least
+one cancel-only leaf is always left on chain, so a pending rotation can always be cancelled.
+When local leaf state is resynced or restored, the counter is capped at the first unused cancel-only leaf above
+every used leaf.
 If a proposal was recorded but its execution did not start the delay, it is half-pending (`executeAfter` 0):
 it cannot be finalized, and cancel + propose again recovers. `getPendingRotation(id)` reads the on-chain pending
 rotation without writing, and flags a proposal to a key this wallet does not hold (`foreign-pending`, `foreign-half-pending`).
