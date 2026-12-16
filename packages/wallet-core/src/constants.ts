@@ -25,6 +25,17 @@ export const MIN_SAFETY_MARGIN = 8;
  * restored from the same backup start on different, far-apart leaves instead of the same deterministic one.
  */
 export const RESTORE_SKIP_SPAN = 128;
+/**
+ * Unmined-signature gap: every recovery (backup restore or merge, recoverLeafState, rollback detection) moves the
+ * ordinary counter to at least RECOVERY_LEAF_GAP past the highest ordinary leaf seen in the chain, the stored ops, the
+ * backup and the local counter. An op signed after the last backup that never landed leaves no trace anywhere once
+ * storage is wiped, so the leaves it used are covered only by this gap. 32 is twice the default safety margin (16) and
+ * the size of the pre-sign guard window: it covers 32 ordinary ops signed and still unmined, far more than the few a
+ * wallet can have outstanding (each send waits for its receipt, and pending ops are stored write-ahead). The gap
+ * leaves are never signed with. It fits leaves 0-1007 as long as the highest seen leaf is at most 975; above that the
+ * counter runs into the end of the ordinary leaves and ordinary sends stop (rotation stays possible).
+ */
+export const RECOVERY_LEAF_GAP = 32;
 /** Random extra skip in [0, RESYNC_JITTER_SPAN) whenever the chain shows leaves this device did not sign. */
 export const RESYNC_JITTER_SPAN = 32;
 /** Leaves at and above the reserved one that must be unused on chain before a signature is produced. */

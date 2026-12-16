@@ -173,12 +173,11 @@ describe("R5 integration: restore and the B-08 propose leaves", () => {
     expect(imp.nextLeaf).toBeLessThan(NORMAL_LEAVES);
     expect((await B.getForeignLeafAlert(imp.id)).flagged).toEqual([NORMAL_LEAVES, CANCEL_ONLY_LEAVES_START]);
     expect(await code(B.buildAndSend({ accountId: imp.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
-    // Rotation stays available and uses a free propose leaf without moving the ordinary counter.
+    // Unmined-signature gap: after a restore every proposal slot nothing proves unused is blocked, so this restored
+    // device does not propose (funds can still be moved with ordinary sends once the foreign use is acknowledged).
     net.accounts.get(getAddress(a.address) as Address)!.pending = null;
-    const p = await B.executeRotation(imp.id, { allowStaleBackup: true });
-    expect(p.phase).toBe("proposed");
-    expect(p.send!.leaf).toBeGreaterThan(NORMAL_LEAVES);
-    expect(p.send!.leaf).toBeLessThan(CANCEL_ONLY_LEAVES_START);
+    expect(imp.blockedProposeLeaves).toEqual([1009, 1010, 1011, 1012, 1013, 1014, 1015]);
+    expect(await code(B.executeRotation(imp.id, { allowStaleBackup: true }))).toBe("KEYS_EXHAUSTED");
     expect((await (B as any).s.leaves.load(activeRoot(B, imp.id))).state.next).toBe(imp.nextLeaf);
     expect(await B.acknowledgeForeignLeaves(imp.id)).toBe(2);
     expect((await B.buildAndSend({ accountId: imp.id, to: RECIPIENT, valueWei: v() })).leaf).toBe(imp.nextLeaf);

@@ -73,9 +73,10 @@ describe("R5 review HIGH-1: propose and cancel-only leaves are never signed twic
     const p1 = await w.executeRotation(a.id, { allowStaleBackup: true });
     expect(p1.send!.status).toBe("pending");
     const w2 = newWallet(new MemoryStorage(), net, { reconcileOnUnlock: false });
-    await w2.importBackup(backup, PASS);
-    const p2 = await w2.executeRotation(a.id, { allowStaleBackup: true });
-    expect(p2.send!.leaf).not.toBe(p1.send!.leaf);
+    const imp = (await w2.importBackup(backup, PASS)).imported[0];
+    // Unmined-signature gap: the restored device treats every unproven proposal slot as used, so it cannot re-sign one.
+    expect(imp.blockedProposeLeaves).toHaveLength(8);
+    expect(await code(w2.executeRotation(imp.id, { allowStaleBackup: true }))).toBe("KEYS_EXHAUSTED");
     expect(net.reuse).toEqual([]);
   }, 120_000);
 
@@ -83,11 +84,11 @@ describe("R5 review HIGH-1: propose and cancel-only leaves are never signed twic
     const { net, w, a } = await fresh();
     const backup = await w.exportBackup(PASS);
     const w2 = newWallet(new MemoryStorage(), net, { reconcileOnUnlock: false });
-    await w2.importBackup(backup, PASS);
+    const imp = (await w2.importBackup(backup, PASS)).imported[0];
     net.dropNext = 1;
     const p1 = await w.executeRotation(a.id, { allowStaleBackup: true });
-    const p2 = await w2.executeRotation(a.id, { allowStaleBackup: true });
-    expect(p2.send!.leaf).not.toBe(p1.send!.leaf);
+    expect(p1.send!.leaf).toBeGreaterThanOrEqual(1008);
+    expect(await code(w2.executeRotation(imp.id, { allowStaleBackup: true }))).toBe("KEYS_EXHAUSTED");
     expect(net.reuse).toEqual([]);
   }, 120_000);
 

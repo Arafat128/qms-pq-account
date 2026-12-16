@@ -33,6 +33,8 @@ const isHex64 = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]
  * the counter, so proposing a rotation early does not end ordinary sends on the current key during the delay.
  */
 export const isProposeLeaf = (q: number): boolean => Number.isInteger(q) && q >= NORMAL_LEAVES && q < CANCEL_ONLY_LEAVES_START;
+/** Propose or cancel-only leaf (1008-1023): picked by its own scan, so it may be bound above the ordinary counter. */
+export const isSpecialLeaf = (q: number): boolean => Number.isInteger(q) && q >= NORMAL_LEAVES && q < TOTAL_LEAVES;
 
 /**
  * Write-ahead one-time-key state. Two MAC-authenticated copies per key (written A then B); a load merges the
@@ -80,7 +82,7 @@ export class LeafStore {
     if (!r.signed || typeof r.signed !== "object") return "invalid";
     for (const [k, v] of Object.entries(r.signed)) {
       const q = Number(k);
-      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isProposeLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
+      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isSpecialLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
     }
     return r;
   }
@@ -205,7 +207,7 @@ export class LeafStore {
     if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");
     return this.locked(root, async () => {
       const s = await this.loadOk(root);
-      if (!Number.isInteger(q) || q < 0 || (q >= s.next && !isProposeLeaf(q))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
+      if (!Number.isInteger(q) || q < 0 || (q >= s.next && !isSpecialLeaf(q))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
       const prev = s.signed[q];
       if (prev === msgHex) return;
       if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
@@ -216,7 +218,7 @@ export class LeafStore {
   /** Re-read persisted state and require that q is bound to exactly this message. Called right before signing. */
   async assertBound(root: string, q: number, msgHex: string): Promise<void> {
     const s = await this.loadOk(root);
-    if (!(q < s.next || isProposeLeaf(q)) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
+    if (!(q < s.next || isSpecialLeaf(q)) || s.signed[q] !== msgHex) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not durably bound to this message");
   }
 
   /**
@@ -235,7 +237,7 @@ export class LeafStore {
         signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
         // Propose leaves may stay bound above the counter (B-08); every other bound leaf must sit below it, or the
         // record would not parse back.
-        if (!isProposeLeaf(q)) floor = Math.max(floor, q + 1);
+        if (!isSpecialLeaf(q)) floor = Math.max(floor, q + 1);
       }
       const next = Math.min(TOTAL_LEAVES, Math.max(cur?.next ?? 0, Math.ceil(minNext), floor));
       const s: LeafState = { root, epoch: Math.max(epoch, cur?.epoch ?? 0), next, seq: (cur?.seq ?? 0) + 1, signed };

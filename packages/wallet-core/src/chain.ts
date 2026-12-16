@@ -45,6 +45,13 @@ export interface ChainReader {
    */
   landedUserOps?(account: Address): Promise<LandedUserOp[]>;
   /**
+   * Outside review: the same log scan, cross-checked against every configured fallback RPC. disagreements lists every
+   * way the endpoints differ (head behind, logs missing on one side, an endpoint that could not be read). Optional.
+   */
+  crossCheckedLandedUserOps?(account: Address): Promise<{ logs: LandedUserOp[]; disagreements: string[]; checked: number }>;
+  /** Outside review: leaf usage read on the main RPC and every fallback; a leaf is used if any endpoint says so. */
+  crossCheckedLeafUsage?(account: Address, epoch: bigint, leaves: number[]): Promise<{ used: boolean[]; disagreements: string[]; checked: number }>;
+  /**
    * R5: the latest block number. Optional: without it the core times censorship checks by receiptPollMs rounds.
    */
   blockNumber?(): Promise<bigint>;
@@ -468,6 +475,93 @@ export class RpcChainReader implements ChainReader {
   }
 
   async blockNumber(): Promise<bigint> { return BigInt(await this.callAny<Hex>("eth_blockNumber", [])); }
+
+  private async headOf(rpc: JsonRpc): Promise<bigint> {
+    const h = await rpc.call<{ number: Hex } | null>("eth_getBlockByNumber", ["latest", false]);
+    if (!h || typeof h.number !== "string") throw new LogScanError("the RPC returned no latest block", -1n);
+    return BigInt(h.number);
+  }
+
+  private async usableFallbacks(): Promise<{ url: string; rpc: JsonRpc }[]> {
+    const out: { url: string; rpc: JsonRpc }[] = [];
+    for (const f of this.fallbacks) if (await this.fallbackUsable(f)) out.push(f);
+    return out;
+  }
+
+  /** Full scan of one endpoint from block 0 to its own head, checked canonical afterwards. */
+  private async scanEndpoint(rpc: JsonRpc, account: Address): Promise<{ head: bigint; logs: LandedUserOp[] }> {
+    const head = await this.headOf(rpc);
+    const logs = head >= 0n ? await this.scanWith(rpc, account, 0n, head) : [];
+    if (await this.headOf(rpc) < head) throw new LogScanError("the RPC's head moved backwards during the scan", -1n);
+    return { head, logs };
+  }
+
+  async crossCheckedLandedUserOps(account: Address): Promise<{ logs: LandedUserOp[]; disagreements: string[]; checked: number }> {
+    const disagreements: string[] = [];
+    const fbs = await this.usableFallbacks();
+    if (this.fallbacks.length && !fbs.length) disagreements.push("no fallback RPC could be reached to cross-check the logs");
+    const main = await this.scanEndpoint(this.logRpc, account);
+    const union = new Map<string, LandedUserOp>();
+    const key = (l: LandedUserOp) => l.userOpHash.toLowerCase() + ":" + l.nonce.toString();
+    for (const l of main.logs) union.set(key(l), l);
+    let checked = 1;
+    for (const f of fbs) {
+      let other: { head: bigint; logs: LandedUserOp[] };
+      try { other = await this.scanEndpoint(f.rpc, account); } catch (e) {
+        disagreements.push("fallback RPC " + f.url + " could not be read (" + errText(e) + ")");
+        continue;
+      }
+      checked += 1;
+      const top = main.head < other.head ? main.head : other.head;
+      if (main.head !== other.head) disagreements.push("RPC heads differ (" + main.head + " vs " + other.head + " on " + f.url + "); one may be lagging");
+      const a = new Set(main.logs.filter((l) => l.blockNumber <= top).map(key));
+      const b = new Set(other.logs.filter((l) => l.blockNumber <= top).map(key));
+      const onlyOther = [...b].filter((k) => !a.has(k)).length, onlyMain = [...a].filter((k) => !b.has(k)).length;
+      if (onlyOther || onlyMain) disagreements.push("RPC logs differ (" + onlyOther + " only on " + f.url + ", " + onlyMain + " only on the main RPC)");
+      for (const l of other.logs) if (!union.has(key(l))) union.set(key(l), l);
+    }
+    return { logs: [...union.values()], disagreements, checked };
+  }
+
+  private async usageOn(rpc: JsonRpc, account: Address, epoch: bigint, leaves: number[]): Promise<boolean[]> {
+    const out: boolean[] = [];
+    for (let i = 0; i < leaves.length; i += 128) {
+      const part = leaves.slice(i, i + 128);
+      const res = await rpc.batch<Hex>(part.map((q) => this.ethCall(this.entryPoint,
+        encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "getNonce", args: [account, nonceKey(epoch, q)] }))));
+      res.forEach((h, k) => {
+        const n = decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "getNonce", data: h }) as bigint;
+        if (n >> 64n !== nonceKey(epoch, part[k])) throw new WalletError("CHAIN", "EntryPoint.getNonce returned a nonce for a different key");
+        out.push((n & ((1n << 64n) - 1n)) > 0n);
+      });
+    }
+    if (out.length !== leaves.length) throw new WalletError("CHAIN", "incomplete leaf usage reply");
+    return out;
+  }
+
+  async crossCheckedLeafUsage(account: Address, epoch: bigint, leaves: number[]): Promise<{ used: boolean[]; disagreements: string[]; checked: number }> {
+    const disagreements: string[] = [];
+    const fbs = await this.usableFallbacks();
+    if (this.fallbacks.length && !fbs.length) disagreements.push("no fallback RPC could be reached to cross-check leaf usage");
+    const used = await this.leafUsage(account, epoch, leaves);
+    let checked = 1;
+    for (const f of fbs) {
+      let other: boolean[];
+      try {
+        const [hm, ho] = [await this.headOf(this.rpc), await this.headOf(f.rpc)];
+        if (hm !== ho) disagreements.push("RPC heads differ (" + hm + " vs " + ho + " on " + f.url + "); one may be lagging");
+        other = await this.usageOn(f.rpc, account, epoch, leaves);
+      } catch (e) {
+        disagreements.push("fallback RPC " + f.url + " could not be read (" + errText(e) + ")");
+        continue;
+      }
+      checked += 1;
+      const diff = leaves.filter((_, i) => used[i] !== other[i]);
+      if (diff.length) disagreements.push("RPC leaf usage differs on key slot " + diff.join(", ") + " (" + f.url + ")");
+      other.forEach((u, i) => { if (u) used[i] = true; });
+    }
+    return { used, disagreements, checked };
+  }
 
   async userOpsLandedSince(fromBlock: bigint): Promise<number> {
     const logs = await this.callAny<RawLog[]>("eth_getLogs", [{ address: this.entryPoint, fromBlock: "0x" + fromBlock.toString(16), toBlock: "latest", topics: [USER_OPERATION_EVENT_TOPIC] }]);
