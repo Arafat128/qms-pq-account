@@ -543,6 +543,9 @@ export class RpcChainReader implements ChainReader {
     const c = this.landedCache.get(key);
     let logs: LandedUserOp[] = [];
     let from = 0n;
+    // VERIFY: with no landed cache there is no scanned head hash to compare, so a deployFloor cached by a scan that
+    // failed before it could cache its head cannot be tied to the current fork. Drop it and probe again.
+    if (!c) this.deployFloor.delete(key);
     if (c) {
       const b = c.scannedTo <= latest ? await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]) : null;
       if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
