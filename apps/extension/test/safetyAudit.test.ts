@@ -12,7 +12,7 @@ const STEAL_LEAF = 700;
 async function backupDone(h: any) {
   const first = await h.call({ type: "executeRotation" });
   expect(first.code).toBe("BACKUP_REQUIRED");
-  await h.ok({ type: "exportBackup", passphrase: PASS });
+  await h.ok({ type: "exportBackup" });
   await h.ok({ type: "confirmBackup" });
 }
 const used = async (h: H) => { let n = 0; for (const [k, v] of h.local.m) if (String(k).includes("qms-pq/leaf/") && typeof v === "string") n += Object.keys(JSON.parse(v).signed ?? {}).length; return n; };
@@ -38,7 +38,7 @@ describe("Step B safety audit: the background refuses sends on its own while a s
     const h = await boot(); await h.setup();
     await h.thief(STEAL_LEAF, STEAL);
     await h.ok({ type: "lock" });
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     expect(await directSend(h)).toBe("FOREIGN_SIGNER");
     expect(await directSend(h, "0.000001", { confirm: true, force: true })).toBe("BAD_REQUEST");
     expect(await directSend(h)).toBe("FOREIGN_SIGNER");
@@ -67,7 +67,7 @@ describe("Step B safety audit: the background refuses sends on its own while a s
     const h = await boot(); await h.setup();
     for (const k of [...h.local.m.keys()]) if (String(k).includes("qms-pq/leaf/")) h.local.m.delete(k);
     const h2 = await boot({ restart: { net: h.net, local: h.local } });
-    await h2.ok({ type: "unlock", passphrase: PASS });
+    await h2.ok({ type: "unlock", password: PASS });
     expect((await h2.ok<any>({ type: "getRotation" })).leafStateDamaged).toBe(true);
     expect(await directSend(h2)).toBe("LEAF_STATE");
     await h2.ok({ type: "recoverLeafState" });

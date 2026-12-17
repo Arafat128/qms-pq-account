@@ -1,6 +1,6 @@
 // End-to-end check of website and WalletConnect connectivity in the built extension, in headless Edge/Chrome.
 // Serves a local test page on 127.0.0.1, never spends (the fresh account holds no QMS) and never pairs with a real app.
-// The passphrase is random per run, held only in memory, and never printed or written.
+// The password is random per run, held only in memory, and never printed or written.
 // Usage: node e2e/dapp-connect.mjs   (env: EXT_BROWSER=msedge|chrome|chromium or a browser executable path)
 import { chromium } from "playwright-core";
 import { createServer } from "node:http";
@@ -62,7 +62,7 @@ try {
   // ---- wallet with a backed-up account (marked done through the wallet's own page) ----
   const ob = await ctx.newPage();
   await ob.goto(url("onboarding.html"));
-  const created = await ob.evaluate((pass) => chrome.runtime.sendMessage({ type: "createVault", passphrase: pass }), PASS);
+  const created = await ob.evaluate((pass) => chrome.runtime.sendMessage({ type: "createVault", password: pass }), PASS);
   const backed = await ob.evaluate(() => chrome.runtime.sendMessage({ type: "confirmBackup" }));
   check("wallet created and unlocked", created?.ok === true && backed?.ok === true && backed.data.locked === false, created?.code ?? "");
   const address = (await ob.evaluate(() => chrome.runtime.sendMessage({ type: "getAccountView" }))).data.address;

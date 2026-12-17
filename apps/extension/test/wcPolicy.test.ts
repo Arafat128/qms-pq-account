@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WC_MAX_SESSION_SEC, WC_PROJECT_ID, capSessionExpiries, parseWcUri, planSession, sessionLive, verifyStatus, wcOrigin } from "../src/shared/wcPolicy";
+import { WC_MAX_SESSION_SEC, WC_PROJECT_ID, capSessionExpiries, extractWcUri, parseWcUri, planSession, sessionLive, verifyStatus, wcOrigin } from "../src/shared/wcPolicy";
 import { checkWcRequest, sessionAddress, wcInfo } from "../src/background/wcHost";
 import { ProviderError } from "../src/shared/dapp";
 
@@ -119,5 +119,23 @@ describe("R5-08: wallet-side session expiry cap", () => {
     expect(r.capped.get(TOPIC)).toBe(t0 + DAY);
     const gone = capSessionExpiries([], r.next, t0 + 1);
     expect(gone.next[TOPIC]).toBeUndefined();
+  });
+});
+
+describe("WalletConnect link paste box (extractWcUri)", () => {
+  it("takes a plain, URL-encoded or uri= link and gives the wc: link the pairing check accepts", () => {
+    const u = uri();
+    expect(extractWcUri("  " + u + "\n")).toBe(u);
+    expect(extractWcUri(encodeURIComponent(u))).toBe(u);
+    expect(extractWcUri("https://app.example/wc?uri=" + encodeURIComponent(u))).toBe(u);
+    expect(extractWcUri("myapp://wc?foo=1&uri=" + encodeURIComponent(u) + "#x")).toBe(u);
+    for (const raw of ["  " + u, encodeURIComponent(u), "https://app.example/wc?uri=" + encodeURIComponent(u)]) expect(parseWcUri(extractWcUri(raw))).toEqual({ ok: true, topic: TOPIC });
+  });
+  it("leaves anything else for the pairing check to refuse", () => {
+    expect(extractWcUri(42)).toBe("");
+    expect(extractWcUri("hello")).toBe("hello");
+    expect(extractWcUri("wc%3Azz%")).toBe("wc%3Azz%");
+    expect(parseWcUri(extractWcUri("https://app.example/wc?uri=nope")).ok).toBe(false);
+    expect(parseWcUri(extractWcUri("x".repeat(5000))).ok).toBe(false);
   });
 });

@@ -108,17 +108,17 @@ export function pendingCheckText(c: { at: number | null; cleared: number; held: 
 }
 
 
-/** After a restore or "Recover from chain": plain words for skipped keys and blocked proposal / cancel slots. */
+/** After a restore or "Recover from chain": plain words for skipped keys and held-back proposal slots. */
 export function recoveryLines(r: { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }): string[] {
   const out: string[] = [];
   if (r.skippedLeaves > 0) out.push("Skipped " + r.skippedLeaves + " one-time key" + (r.skippedLeaves === 1 ? "" : "s") + " for safety after restore.");
-  if (r.blockedProposeLeaves.length) out.push(r.blockedProposeLeaves.length + " proposal slot" + (r.blockedProposeLeaves.length === 1 ? " is" : "s are") + " blocked on this device, because nothing proves they were never signed before. If no proposal slot is left, proposing a new key is blocked here: move your funds to a new account while ordinary sends remain.");
+  if (r.blockedProposeLeaves.length) out.push(r.blockedProposeLeaves.length + " proposal slot" + (r.blockedProposeLeaves.length === 1 ? " is" : "s are") + " held back on this device, because nothing proves they were never signed before. They're used only when no other proposal slot is free, so you can still rotate your key.");
   if (out.length || r.blockedProposeLeaves.length) out.push(RESTORE_ROTATION_TEXT);
   return out;
 }
 
 /** After a restore or "Recover from chain". */
-export const RESTORE_ROTATION_TEXT = "You can still cancel a pending key change. Proposing a new key may need a fresh device or backup.";
+export const RESTORE_ROTATION_TEXT = "You can still rotate your key and cancel a pending key change from this device.";
 export const BACKUP_RPC_NUDGE = "Recommended: add at least one backup RPC. It lets the wallet compare its network sources, and sends pause if they disagree about your account's key use.";
 
 export const FEE_CHANGED_EXPLAINER = "The network fee rose above what the earlier signed step pays, and the network didn't take it. Nothing new was signed. You can wait and try again later, or sign a new one, which uses another one-time key. The earlier one may still land.";

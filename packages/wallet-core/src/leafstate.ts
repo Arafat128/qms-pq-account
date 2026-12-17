@@ -8,6 +8,22 @@ import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 
 /** Marks a leaf whose two stored copies disagree about the signed message: it can never be signed again. */
 export const CONFLICT = "conflict";
+/**
+ * Marks a propose leaf (1008..1015) that no surviving record proves was never signed, after a restore or a recovery.
+ * It is held back: proposals use a provably free propose leaf first and fall back to a held-back one only when none is
+ * left, so a restored key can always still propose. A propose leaf can only ever carry proposeKeyRotation or
+ * cancelKeyRotation (PQAccountV2.2+), and any proposal is delayed 48 h and cancellable from a cancel-only leaf.
+ */
+export const UNPROVEN = "unproven";
+
+/** Merge of two bindings of one leaf: equal stays, a held-back mark yields to a real binding, anything else conflicts. */
+export function mergeBinding(a: string | undefined, b: string | undefined): string | undefined {
+  if (a === undefined || a === b) return b;
+  if (b === undefined) return a;
+  if (a === UNPROVEN) return b;
+  if (b === UNPROVEN) return a;
+  return CONFLICT;
+}
 
 export interface LeafState {
   root: string;
@@ -82,7 +98,7 @@ export class LeafStore {
     if (!r.signed || typeof r.signed !== "object") return "invalid";
     for (const [k, v] of Object.entries(r.signed)) {
       const q = Number(k);
-      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isSpecialLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT)) return "invalid";
+      if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || (q >= r.next && !isSpecialLeaf(q)) || String(q) !== k || !(isHex64(v) || v === CONFLICT || (v === UNPROVEN && isProposeLeaf(q)))) return "invalid";
     }
     return r;
   }
@@ -101,8 +117,8 @@ export class LeafStore {
     const state: LeafState = { root, epoch: Math.max(...valid.map((v) => v.epoch)), next: Math.max(...valid.map((v) => v.next)), seq: Math.max(...valid.map((v) => v.seq)), signed: {} };
     for (const v of valid) for (const [k, msg] of Object.entries(v.signed)) {
       const q = Number(k), prev = state.signed[q];
-      if (prev !== undefined && prev !== msg) { state.signed[q] = CONFLICT; problems.push("stored copies disagree about leaf " + q); }
-      else state.signed[q] = msg;
+      if (prev !== undefined && prev !== msg) problems.push("stored copies disagree about leaf " + q);
+      state.signed[q] = mergeBinding(prev, msg)!;
     }
     return problems.length ? { status: "unclear", state, detail: problems.join("; ") } : { status: "ok", state };
   }
@@ -184,11 +200,12 @@ export class LeafStore {
    * Nothing is written: bind() (under the leaf-record lock) makes the claim durable before the signature exists, and
    * the ordinary counter stays put.
    */
-  async claimProposeLeaf(root: string, q: number): Promise<number> {
+  async claimProposeLeaf(root: string, q: number, allowConflict = false): Promise<number> {
     if (!isProposeLeaf(q)) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is not a propose leaf");
     return this.locked(root, async () => {
       const s = await this.loadOk(root);
-      if (s.signed[q] !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
+      const prev = s.signed[q];
+      if (prev !== undefined && !(prev === UNPROVEN || (prev === CONFLICT && allowConflict))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a message; refusing to reuse a one-time key");
       return q;
     });
   }
@@ -203,14 +220,16 @@ export class LeafStore {
   }
 
   /** Durably bind a freshly reserved leaf to the exact message it will sign, before the signature exists. */
-  async bind(root: string, q: number, msgHex: string): Promise<void> {
+  async bind(root: string, q: number, msgHex: string, opts: { reclaimConflict?: boolean } = {}): Promise<void> {
     if (!isHex64(msgHex)) fail("INVALID_INPUT", "message must be a 32-byte hex digest");
     return this.locked(root, async () => {
       const s = await this.loadOk(root);
       if (!Number.isInteger(q) || q < 0 || (q >= s.next && !isSpecialLeaf(q))) fail("LEAF_REUSE_REFUSED", "leaf " + q + " was not reserved");
       const prev = s.signed[q];
       if (prev === msgHex) return;
-      if (prev !== undefined) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
+      // A held-back propose leaf (or, as the last resort pickProposeLeaf allows, a conflicted one) is claimed by binding it.
+      const reclaim = isProposeLeaf(q) && (prev === UNPROVEN || (prev === CONFLICT && opts.reclaimConflict === true));
+      if (prev !== undefined && !reclaim) fail("LEAF_REUSE_REFUSED", "leaf " + q + " is already bound to a different message; refusing to reuse a one-time key");
       await this.write({ ...s, signed: { ...s.signed, [q]: msgHex }, seq: s.seq + 1 });
     });
   }
@@ -233,8 +252,8 @@ export class LeafStore {
       let floor = 0;
       for (const [k, v] of Object.entries(mergeSigned ?? {})) {
         const q = Number(k);
-        if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT)) fail("LEAF_STATE", "invalid leaf binding in merged state");
-        signed[q] = signed[q] === undefined || signed[q] === v ? v : CONFLICT;
+        if (!Number.isInteger(q) || q < 0 || q >= TOTAL_LEAVES || !(isHex64(v) || v === CONFLICT || (v === UNPROVEN && isProposeLeaf(q)))) fail("LEAF_STATE", "invalid leaf binding in merged state");
+        signed[q] = mergeBinding(signed[q], v)!;
         // Propose leaves may stay bound above the counter (B-08); every other bound leaf must sit below it, or the
         // record would not parse back.
         if (!isSpecialLeaf(q)) floor = Math.max(floor, q + 1);

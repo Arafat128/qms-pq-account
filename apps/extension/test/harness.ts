@@ -188,7 +188,8 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
   const alerts = async () => (await ok<any>({ type: "checkSecurity" }));
   const fireAlarm = async () => { for (const l of listeners.alarm) l({ name: "qms-security-watch" }); await settle(); await ok({ type: "getSecurityAlerts" }); };
   const setup = async () => {
-    await ok({ type: "createVault", passphrase: PASS });
+    await ok({ type: "createVault", password: PASS });
+    await ok({ type: "newRecoveryPhrase" });
     await ok({ type: "confirmBackup" });
     const first = await send();
     if (!first.ok) throw new Error("first send failed " + JSON.stringify(first));
@@ -199,7 +200,7 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
     const first = await call<any>({ type: "executeRotation" });
     if (first.ok) return first.data;
     if (first.code !== "BACKUP_REQUIRED") throw new Error("executeRotation " + first.code);
-    await ok({ type: "exportBackup", passphrase: PASS });
+    await ok({ type: "exportBackup" });
     await ok({ type: "confirmBackup" });
     return ok<any>({ type: "executeRotation" });
   };

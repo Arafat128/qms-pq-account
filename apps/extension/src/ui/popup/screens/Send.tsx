@@ -12,7 +12,7 @@ import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 function ScreenHead({ title, onBack }: { title: string; onBack: () => void }) {
   return (
     <div className="screen-head">
-      <button className="icon-btn" onClick={onBack} aria-label="Back"><Icon name="back" /></button>
+      <button type="button" className="icon-btn" onClick={onBack} aria-label="Back"><Icon name="back" /></button>
       <h2>{title}</h2>
     </div>
   );
@@ -46,7 +46,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         <div className="gate" data-testid="send-gate">
           <div className="gate-icon"><Icon name="shield" size={30} /></div>
           <h3>Back up before your first send</h3>
-          <p>There's no seed phrase and no recovery service. If this browser is lost, your encrypted backup file is the only way back in.</p>
+          <p>There's no recovery service. If this browser is lost, your encrypted backup file and its 12-word recovery phrase are the only way back in.</p>
           <Button icon="download" onClick={() => nav({ name: "backup" })}>Create encrypted backup</Button>
         </div>
       </div>
@@ -90,7 +90,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
-      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button type="button" className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="grow" />
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
@@ -173,7 +173,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       )}
       {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
+      {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button type="button" className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="btn-row">
         <Button variant="ghost" onClick={() => nav({ name: "send", to, amount })}>Edit</Button>
         <Button icon="key" busy={busy} disabled={!ack || expired || review.insufficient} onClick={confirm} data-testid="confirm-send">

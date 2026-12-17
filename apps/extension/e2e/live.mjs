@@ -165,8 +165,16 @@ try {
   await shot(ob, "onboarding-create");
   await tid(ob, "create-submit").click();
   await tid(ob, "backup").waitFor({ timeout: 90000 });
-  await tid(ob, "backup-pass").fill(BACKUP_PASS);
-  await tid(ob, "backup-confirm").fill(BACKUP_PASS);
+  await tid(ob, "phrase-create").click();
+  await tid(ob, "phrase-grid").waitFor({ timeout: 30000 });
+  const words = (await tid(ob, "phrase-word").allInnerTexts()).map((w) => w.trim());
+  BACKUP_PASS = words.join(" "); // the 12-word recovery phrase encrypts the backup file
+  await tid(ob, "phrase-wrote").check();
+  await tid(ob, "phrase-continue").click();
+  await tid(ob, "phrase-quiz").waitFor();
+  for (let i = 1; i <= 12; i++) if (await tid(ob, "quiz-" + i).count()) await tid(ob, "quiz-" + i).fill(words[i - 1]);
+  await tid(ob, "quiz-submit").click();
+  await tid(ob, "backup-download").waitFor({ timeout: 10000 });
   const [dl] = await Promise.all([ob.waitForEvent("download", { timeout: 60000 }), tid(ob, "backup-download").click()]);
   await dl.saveAs(join(LIVE, "backup.json"));
   writeFileSync(join(LIVE, "secrets.json"), JSON.stringify({ note: "Testnet live-run wallet. Keep private.", passphrase: PASS, backupPassphrase: BACKUP_PASS }), { mode: 0o600 });

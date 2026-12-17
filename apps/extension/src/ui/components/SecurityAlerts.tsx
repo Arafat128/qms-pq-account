@@ -84,7 +84,7 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
               <li>Rotate to a fresh key from a clean device, or move your funds to a new account from there.</li>
               <li>Stop using this backup on any device you don't fully trust.</li>
             </ul>
-            {!locked && <button className="link strong" onClick={() => void dismiss(a)} data-testid="alert-dismiss">I understand, dismiss</button>}
+            {!locked && <button type="button" className="link strong" onClick={() => void dismiss(a)} data-testid="alert-dismiss">I understand, dismiss</button>}
           </Notice>
         );
       })}

@@ -10,7 +10,7 @@ type H = Awaited<ReturnType<typeof boot>>;
 const kinds = (v: any) => v.alerts.map((a: any) => a.kind).sort();
 const notes = (h: H, id: string, kind: string) => h.notifications.filter((n) => n.id === "qms-watch:" + id + ":" + kind).length;
 const lock = (h: H) => h.ok({ type: "lock" });
-const unlock = (h: H) => h.ok({ type: "unlock", passphrase: PASS });
+const unlock = (h: H) => h.ok({ type: "unlock", password: PASS });
 const lockedView = async (h: H) => { await h.fireAlarm(); return h.ok<any>({ type: "getSecurityAlerts" }); };
 const persisted = (h: H) => h.local.m.get("ext:watchPersist") as any;
 

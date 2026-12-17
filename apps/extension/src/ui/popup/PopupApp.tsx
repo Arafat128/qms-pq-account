@@ -23,7 +23,7 @@ import { SecurityAlerts } from "../components/SecurityAlerts";
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "connect" };
 export type Nav = (r: Route) => void;
 
 const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
@@ -96,14 +96,14 @@ export function PopupApp() {
   return (
     <div className="app">
       <header className="topbar">
-        <button className="acct-pill" onClick={() => nav({ name: "accounts" })} data-testid="account-pill">
+        <button type="button" className="acct-pill" onClick={() => nav({ name: "accounts" })} data-testid="account-pill">
           <Logo size={26} />
           <span className="acct-meta">
             <span className="acct-name">{view?.label ?? "…"}</span>
             <span className="net"><i className="dot" />QMS Testnet 2</span>
           </span>
         </button>
-        <button className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
+        <button type="button" className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
           <Icon name="lock" size={18} />
         </button>
       </header>
@@ -120,17 +120,18 @@ export function PopupApp() {
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
         {route.name === "foreign" && <ForeignSigner nav={nav} />}
         {route.name === "sites" && <ConnectedSites nav={nav} />}
+        {route.name === "connect" && <ConnectedSites nav={nav} mode="walletconnect" />}
         {route.name === "security" && (
           <div className="screen stack" data-testid="security-screen">
             <SecurityAlerts locked={false} onCancelled={() => { void refresh(); void loadView(); }} />
             {route.cancel && <p className="micro">Review the alert above, then confirm "Cancel this rotation".</p>}
-            <button className="link" onClick={() => nav({ name: "home" })}>Back to home</button>
+            <button type="button" className="link" onClick={() => nav({ name: "home" })}>Back to home</button>
           </div>
         )}
       </main>
       <nav className="tabbar">
         {TABS.map((t) => (
-          <button key={t.name} className={tab === t.name ? "on" : ""} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`}>
+          <button type="button" key={t.name} className={tab === t.name ? "on" : ""} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`}>
             <Icon name={t.icon} size={19} />
             <span>{t.label}</span>
           </button>

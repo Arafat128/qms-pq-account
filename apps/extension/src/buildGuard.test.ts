@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { checkManifestCsp, foldStringConcat, scanCode } from "../buildGuard";
+import { checkManifestCsp, checkManifestExternal, foldStringConcat, scanCode } from "../buildGuard";
 
 const BT = String.fromCharCode(96);
 
@@ -34,6 +34,8 @@ describe("R5 build guard: indirect eval and dynamic code forms", () => {
     ["importScripts", 'importScripts("x.js")'],
     ["remote script tag", '<script src="https://evil.example/x.js"></script>'],
     ["inline script tag", "<script>alert(1)</script>"],
+    ["external message listener", "chrome.runtime.onMessageExternal.addListener(f)"],
+    ["external connect listener", "chrome.runtime.onConnectExternal.addListener(f)"],
   ];
   for (const [name, code] of bad) it("flags " + name, () => { expect(rules(code).length, code).toBeGreaterThan(0); });
 
@@ -81,6 +83,13 @@ describe("R5 build guard: manifest CSP", () => {
     expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' wss:"))).join()).toMatch(/unreviewed/);
     expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' https://explorer-api.walletconnect.com"))).join()).toMatch(/unreviewed/);
     expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' wss://*.walletconnect.com"))).length).toBeGreaterThan(0);
+  });
+  it("omits externally_connectable, so no site or extension can connect and Chrome shows no manifest warning", () => {
+    expect(Object.hasOwn(manifest, "externally_connectable")).toBe(false);
+    expect(checkManifestExternal(manifest)).toEqual([]);
+    expect(checkManifestExternal({ ...manifest, externally_connectable: { ids: [], matches: [] } }).length).toBeGreaterThan(0);
+    expect(checkManifestExternal({ ...manifest, externally_connectable: { matches: ["https://*/*"] } }).length).toBeGreaterThan(0);
+    expect(checkManifestExternal({ ...manifest, externally_connectable: { ids: ["*"] } }).length).toBeGreaterThan(0);
   });
   it("rejects a loose worker-src", () => { expect(checkManifestCsp(withCsp(base + "; worker-src https:")).length).toBeGreaterThan(0); });
 });

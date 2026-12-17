@@ -11,6 +11,10 @@ export const CLIPBOARD_CLEAR_MS = 30_000;
 export const REVIEW_TTL_MS = 120_000;
 export const MIN_PASSPHRASE_LENGTH = 12;
 export const MIN_PASSPHRASE_SCORE = 3;
+/** Daily wallet password (unlock). Backups are protected by the 12-word recovery phrase instead. */
+export const MIN_PASSWORD_LENGTH = 8;
+export const MIN_PASSWORD_SCORE = 2;
+export const RECOVERY_WORDS = 12;
 export const MAX_ACCOUNTS = 20;
 export const GAS_LIMIT_FALLBACK = 330_000n;
 export const txUrl = (hash: string) => `${EXPLORER_URL}/tx/${hash}`;

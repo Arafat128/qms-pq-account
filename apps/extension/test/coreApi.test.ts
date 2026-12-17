@@ -18,7 +18,7 @@ describe("core getLeafUsage in the unlocked watch", () => {
     await h.ok({ type: "lock" });
     await h.fireAlarm();
     expect(kinds(await h.ok<any>({ type: "getSecurityAlerts" }))).toEqual(["leaf-burn"]);
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);
   }, T);
 
@@ -47,7 +47,7 @@ describe("the owner's cancel after a thief's propose/cancel/propose is ours", ()
     await h.thiefCancel(1023);
     await h.thiefPropose(1009, FOREIGN2);
     await h.ok({ type: "lock" });
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     const c = await h.ok<any>({ type: "cancelRotationFor", accountId: h.account().id });
     expect(c.phase).toBe("cancelled");
     const q = (await h.ok<any[]>({ type: "getActivity" })).find((a) => a.kind === "rotation-cancelled").leaf as number;

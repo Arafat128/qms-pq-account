@@ -167,7 +167,7 @@ input::placeholder { color: var(--dim); }
 .unit { font-size: 15px; color: var(--muted); font-weight: 600; margin-left: 7px; letter-spacing: 0; }
 .addr-row { display: flex; align-items: center; gap: 6px; position: relative; }
 .addr { color: #cbd5f5; font-size: 12.5px; margin-right: 2px; }
-.actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; position: relative; }
+.actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 14px; position: relative; }
 .action { display: flex; flex-direction: column; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); border-radius: 13px; padding: 10px 0 8px; cursor: pointer; font-size: 12px; font-weight: 600; transition: all 0.18s var(--ease); }
 .action span { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: var(--grad); color: #041018; box-shadow: 0 6px 16px -6px rgba(56, 189, 248, 0.7); transition: transform 0.18s var(--ease); }
 .action:hover { border-color: var(--line2); background: rgba(255, 255, 255, 0.07); }
@@ -315,3 +315,17 @@ body.page { min-height: 100vh; }
 .verify-warn { color: #fbbf24; }
 .verify-danger { color: var(--err); }
 .verify-info { color: var(--cyan); }
+
+/* 12-word recovery phrase */
+.phrase-card { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel2); }
+.phrase-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.phrase-grid li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255, 255, 255, 0.03); min-width: 0; }
+.phrase-n { font-size: 11px; color: var(--muted); min-width: 16px; text-align: right; }
+.phrase-w { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.phrase-actions { display: flex; justify-content: flex-end; }
+.quiz-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.quiz-grid input, .wc-input { width: 100%; box-sizing: border-box; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; color: var(--text); padding: 9px 10px; font: inherit; }
+.wc-input { resize: vertical; min-height: 44px; font-size: 12px; word-break: break-all; }
+.wc-input:focus, .quiz-grid input:focus { outline: none; border-color: var(--cyan); }
+.wc-steps { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+@media (max-width: 380px) { .phrase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

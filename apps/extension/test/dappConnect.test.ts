@@ -130,7 +130,7 @@ describe("sites: signing and transactions", () => {
     const { s } = await connected(h);
     await h.thief(700, STEAL);
     await h.ok({ type: "lock" });
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     const before = leafRecords(h), sentBefore = h.net.sent.length;
     const req = s.request("eth_sendTransaction", [{ to: RECIPIENT, value: "0x1" }]);
     const id = await h.lastRequestId();
@@ -170,7 +170,7 @@ describe("sites: signing and transactions", () => {
 
   it("BACKUP_REQUIRED still applies to a site's transaction", async () => {
     const h = await boot();
-    await h.ok({ type: "createVault", passphrase: PASS });
+    await h.ok({ type: "createVault", password: PASS });
     const { s } = await connected(h);
     const req = s.request("eth_sendTransaction", [{ to: RECIPIENT, value: "0x1" }]);
     const id = await h.lastRequestId();
@@ -189,7 +189,7 @@ describe("sites: events and disconnect", () => {
     await h.settle();
     expect(s.events("accountsChanged").at(-1)?.data).toEqual([]);
     expect((await s.request("eth_accounts")).result).toEqual([]);
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     await h.settle();
     expect(s.events("accountsChanged").at(-1)?.data).toEqual(accounts);
     await h.ok({ type: "disconnectSite", origin: O });
@@ -204,7 +204,7 @@ describe("sites: events and disconnect", () => {
     await connected(h);
     for (const [k, v] of h.local.m) expect(String(k) + JSON.stringify(v)).not.toContain("app.example");
     await h.ok({ type: "lock" });
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     expect((await h.ok<any>({ type: "listConnections" })).sites.map((x: any) => x.origin)).toEqual([O]);
     await h.ok({ type: "disconnectAllSites" });
     expect((await h.ok<any>({ type: "listConnections" })).sites).toEqual([]);

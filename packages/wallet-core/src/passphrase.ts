@@ -3,6 +3,9 @@ export interface PassphraseCheck { ok: boolean; bits: number; problems: string[]
 export const MIN_PASSPHRASE_CHARS = 12;
 export const MAX_PASSPHRASE_CHARS = 1024;
 export const MIN_PASSPHRASE_BITS = 64;
+/** Daily wallet password (unlocks the vault on this device; backups are protected by the 12-word recovery phrase). */
+export const MIN_PASSWORD_CHARS = 8;
+export const MIN_PASSWORD_BITS = 40;
 
 const COMMON = [
   "password", "qwerty", "asdfgh", "zxcvbn", "123456", "654321", "letmein", "welcome", "admin", "iloveyou", "monkey",
@@ -20,12 +23,12 @@ export const normalizePassphrase = (p: string): string => p.normalize("NFKC");
  * Conservative strength estimate: character-pool entropy per character, with repeats, keyboard/alphabet
  * sequences and common words discounted. Requires at least 64 bits and 12 characters.
  */
-export function checkPassphrase(p: unknown): PassphraseCheck {
+export function checkPassphrase(p: unknown, minChars = MIN_PASSPHRASE_CHARS, minBits = MIN_PASSPHRASE_BITS): PassphraseCheck {
   if (typeof p !== "string") return { ok: false, bits: 0, problems: ["passphrase must be a string"] };
   const s = normalizePassphrase(p);
   const cps = [...s];
   const problems: string[] = [];
-  if (cps.length < MIN_PASSPHRASE_CHARS) problems.push("use at least " + MIN_PASSPHRASE_CHARS + " characters");
+  if (cps.length < minChars) problems.push("use at least " + minChars + " characters");
   if (cps.length > MAX_PASSPHRASE_CHARS) problems.push("use at most " + MAX_PASSPHRASE_CHARS + " characters");
   if (s !== s.trim()) problems.push("remove leading or trailing spaces");
   if (/[\u0000-\u001f\u007f]/.test(s)) problems.push("remove control characters");
@@ -54,10 +57,16 @@ export function checkPassphrase(p: unknown): PassphraseCheck {
     while (idx >= 0) { wordChars += w.length; idx = lower.indexOf(w, idx + w.length); }
   }
   const distinct = new Set(cps).size;
-  if (distinct < 6) problems.push("use more different characters");
+  if (distinct < Math.min(6, minChars)) problems.push("use more different characters");
   let bits = Math.max(0, eff - wordChars) * perChar + (wordChars ? 10 : 0);
   bits = Math.min(bits, distinct * 8);
   bits = Math.floor(bits);
-  if (bits < MIN_PASSPHRASE_BITS) problems.push("too guessable: add more random words or characters");
+  if (bits < minBits) problems.push("too guessable: add more random words or characters");
   return { ok: problems.length === 0, bits, problems };
 }
+
+/** The wallet password: at least 8 characters and about 40 bits by the same conservative estimate (Argon2id 64 MiB stretches it). */
+export const checkPassword = (p: unknown): PassphraseCheck => {
+  const c = checkPassphrase(p, MIN_PASSWORD_CHARS, MIN_PASSWORD_BITS);
+  return { ...c, problems: c.problems.map((x) => x.replace("passphrase", "password")) };
+};

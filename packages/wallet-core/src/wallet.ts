@@ -15,11 +15,12 @@ import {
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
-import { CONFLICT, LeafStore, type LeafState } from "./leafstate.ts";
+import { CONFLICT, LeafStore, UNPROVEN, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
 import { withLock } from "./lock.ts";
 import { openAppData, sealAppData, validAppDataName } from "./appdata.ts";
-import { checkPassphrase } from "./passphrase.ts";
+import { checkPassphrase, checkPassword } from "./passphrase.ts";
+import { newRecoveryPhrase, normalizeRecoveryPhrase } from "./recovery.ts";
 import { isUnsigned, loadRotationOps, mergeRotationOps, putRotationOp, rotationOpsFromJson, rotationOpsToJson, updateRotationOps } from "./rotops.ts";
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
@@ -277,6 +278,8 @@ export const foreignRecordName = (account: Address, epoch: number): string => "_
 const FOREIGN_WARNING = (leaves: number[]) => "WARNING: leaf " + leaves.join(", ") + " was used on chain by a UserOp this wallet did not sign; someone else may hold this key.";
 
 /** App data names starting with "_" are reserved for the core's own records. */
+/** Sealed sidecar holding the 12-word recovery phrase (reserved name: not reachable through putAppData). */
+const RECOVERY_RECORD = "_recovery";
 const appName = (name: unknown): string => {
   const n = validAppDataName(name);
   if (n.startsWith("_")) fail("INVALID_INPUT", "app data names starting with _ are reserved");
@@ -446,9 +449,10 @@ export class WalletCore {
 
   async hasVault(): Promise<boolean> { return !!(await this.storage.get(STORAGE_KEYS.vault)); }
 
+  /** pass is the daily wallet password (checkPassword); backups are sealed with the 12-word recovery phrase. */
   async createVault(pass: string): Promise<void> {
-    const c = checkPassphrase(pass);
-    if (!c.ok) fail("WEAK_PASSPHRASE", "passphrase too weak: " + c.problems.join("; "));
+    const c = checkPassword(pass);
+    if (!c.ok) fail("WEAK_PASSPHRASE", "password too weak: " + c.problems.join("; "));
     await withLock("vault", async () => {
       if (await this.storage.get(STORAGE_KEYS.vault)) fail("VAULT_EXISTS", "a vault already exists; it is never overwritten");
       await this.createVaultWith(pass, { v: 1, accounts: [], keysChangedAt: null, lastBackupAt: null, installId: bytesToHex(randomBytes(16)) });
@@ -577,6 +581,64 @@ export class WalletCore {
     const n = appName(name);
     const raw = await this.storage.get(STORAGE_KEYS.app(n));
     return raw ? openAppData(s.dek, n, raw) : null;
+  }
+
+  /**
+   * Builds the signing tree of an account's active key now (CPU only: no chain reads, no writes), so its first send in
+   * this session doesn't wait for it. Safe to call any time while unlocked; errors surface on the next real use.
+   */
+  prewarmKeys(id: string): void {
+    const k = this.acct(id).keys.find((x) => x.status === "active");
+    if (k?.seed) { try { this.tree(k); } catch { /* reported by the next send */ } }
+  }
+
+  // ---------------------------------------------------------------- recovery phrase
+
+  /** Whether this vault holds a 12-word recovery phrase (sealed sidecar under the vault key, never in plaintext). */
+  async hasRecoveryPhrase(): Promise<boolean> {
+    this.session();
+    return !!(await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD)));
+  }
+
+  /** Generates and stores this vault's 12-word recovery phrase. Refuses if one exists (old backups depend on it). */
+  async createRecoveryPhrase(): Promise<string> {
+    const s = this.session();
+    return withLock("app:" + RECOVERY_RECORD, async () => {
+      if (await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD))) fail("INVALID_INPUT", "this wallet already has a recovery phrase");
+      const words = newRecoveryPhrase();
+      await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), await sealAppData(s.dek, RECOVERY_RECORD, words));
+      return words;
+    });
+  }
+
+  private async storedRecoveryPhrase(): Promise<string | null> {
+    const s = this.session();
+    const raw = await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD));
+    if (!raw) return null;
+    const p = normalizeRecoveryPhrase(await openAppData(s.dek, RECOVERY_RECORD, raw));
+    if (!p) fail("CORRUPTED", "the stored recovery phrase is invalid");
+    return p;
+  }
+
+  private async keepRecoveryPhrase(phrase: string): Promise<void> {
+    const s = this.session();
+    await withLock("app:" + RECOVERY_RECORD, async () => {
+      if (await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD))) return;
+      await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), await sealAppData(s.dek, RECOVERY_RECORD, phrase));
+    });
+  }
+
+  /** The recovery phrase, only after the wallet password is checked again against the stored vault. */
+  async revealRecoveryPhrase(password: string): Promise<string> {
+    this.session();
+    if (typeof password !== "string") fail("INVALID_INPUT", "password must be a string");
+    const raw = await this.storage.get(STORAGE_KEYS.vault);
+    if (!raw) fail("NO_VAULT", "no vault exists yet");
+    const { dek, plaintext } = await openWithPass(raw!, "qms-pq-vault", password, this.onKdfProgress);
+    zeroize(dek, plaintext);
+    const p = await this.storedRecoveryPhrase();
+    if (!p) fail("NOT_FOUND", "this wallet has no recovery phrase yet");
+    return p!;
   }
 
   /** Labels live only inside the encrypted vault (and backups). */
@@ -859,7 +921,7 @@ export class WalletCore {
     const blocked: number[] = [];
     for (let q = NORMAL_LEAVES; q < CANCEL_ONLY_LEAVES_START; q++) {
       if (usage?.[q] || merge[q] !== undefined || prior[q] !== undefined) continue;
-      merge[q] = CONFLICT;
+      merge[q] = UNPROVEN;
       blocked.push(q);
     }
     return blocked;
@@ -877,8 +939,8 @@ export class WalletCore {
    * are rebuilt from every surviving source: the readable part of the records, stored rotation ops (signed and
    * write-ahead) and stored ordinary ops. The ordinary counter moves past every used ordinary leaf plus the margin.
    * A propose leaf that is unused on chain and not bound by any of those sources may still carry a proposal this device
-   * signed that has not landed, so by default it is blocked (CONFLICT, never signable); keepUnprovenProposeLeaves leaves
-   * them free (then a proposal may reuse such a leaf). Cancel-only leaves stay usable so a thief's proposal can always be
+   * signed that has not landed, so by default it is held back (UNPROVEN: a proposal uses it only when no provably free
+   * propose leaf is left); keepUnprovenProposeLeaves leaves them free. Cancel-only leaves stay usable so a thief's proposal can always be
    * cancelled; they are picked in the per-install order and a collision there could only ever carry a cancel.
    */
   async recoverLeafState(id: string, opts: { keepUnprovenProposeLeaves?: boolean } = {}): Promise<{ accountId: string; keys: { epoch: number; next: number; rebound: number[]; blockedProposeLeaves: number[]; blockedCancelLeaves: number[]; skippedLeaves: number }[]; warning?: string }> {
@@ -911,9 +973,9 @@ export class WalletCore {
       const skipped = out.reduce((n, x) => n + x.skippedLeaves, 0);
       const bp = out.reduce((n, x) => n + x.blockedProposeLeaves.length, 0), bc = out.reduce((n, x) => n + x.blockedCancelLeaves.length, 0);
       const parts = [skipped + " ordinary key slot(s) were skipped and will never be signed with, in case an operation signed before the records were lost never reached the chain."];
-      if (bp || bc) parts.push(bp + " proposal slot(s) and " + bc + " cancel-only slot(s) that may have been signed before the records were lost are blocked, so they can never be signed twice.");
+      if (bp || bc) parts.push(bp + " proposal slot(s) that may have been signed before the records were lost are held back (used only once no other proposal slot is free), and " + bc + " cancel-only slot(s) are blocked.");
       parts.push("Cancel-only slots (1016-1023) stay usable, so a pending proposal can always be cancelled from this device.");
-      if (bp) parts.push("If no proposal slot is left, move funds to a new account while ordinary sends remain.");
+      if (bp) parts.push("Key rotation stays possible: a held-back proposal slot can only carry a delayed, cancellable proposal.");
       return { accountId: a.id, keys: out, ...(out.length ? { warning: parts.join(" ") } : {}) };
     });
   }
@@ -1113,10 +1175,16 @@ export class WalletCore {
     if (used.length !== qs.length) fail("CHAIN", "incomplete leaf usage reply");
     const stored = await this.storedBindings(st.root, epoch, address);
     const free = qs.filter((x, i) => !used[i] && st.signed[x] === undefined && stored[x] === undefined);
-    if (!free.length) {
-      fail("KEYS_EXHAUSTED", "all 8 proposal slots (1008-1015) of this key are used on chain or already signed by this wallet; this key cannot propose a rotation any more. Move funds to a new account while ordinary leaves remain");
+    if (free.length) return this.orderedPick(free, st.root);
+    // Rotation fix: after a restore or recovery the unproven slots are held back, not dead. With no provably free slot
+    // left, use a held-back one (UNPROVEN), then one marked CONFLICT by older builds' restore, never one with a stored op
+    // or one used on chain. Such a slot can only carry a proposal or cancel; the 48 h delay and the cancel-only slots
+    // (1016-1023) keep a colliding proposal harmless, while refusing would leave the key unable to ever rotate.
+    for (const mark of [UNPROVEN, CONFLICT]) {
+      const held = qs.filter((x, i) => !used[i] && st.signed[x] === mark && stored[x] === undefined);
+      if (held.length) return this.orderedPick(held, st.root);
     }
-    return this.orderedPick(free, st.root);
+    return fail("KEYS_EXHAUSTED", "all 8 proposal slots (1008-1015) of this key are used on chain or already signed by this wallet; this key cannot propose a rotation any more. Move funds to a new account while ordinary leaves remain");
   }
 
   /** Cap for ordinary sends: the lower of this wallet's and the account's gasCostCap. */
@@ -1737,7 +1805,7 @@ export class WalletCore {
       const signed = await withLock("leaf:" + root, async () => {
         const single = cancelOnly || mode === "propose";
         const q = cancelOnly ? await s.leaves.claimCancelLeaf(root, p0Leaf)
-          : mode === "propose" ? await s.leaves.claimProposeLeaf(root, p0Leaf) : await s.leaves.reserve(root, limit);
+          : mode === "propose" ? await s.leaves.claimProposeLeaf(root, p0Leaf, true) : await s.leaves.reserve(root, limit);
         // A cancel-only or propose leaf was picked from a fresh scan of its class, possibly below the counter: re-check
         // just it. B-08: an ordinary-leaf window stops at 1008, so used propose or cancel leaves never read as a rollback.
         const window = single ? [q] : Array.from({ length: Math.max(1, Math.min(GUARD_WINDOW, NORMAL_LEAVES - q)) }, (_, i) => q + i);
@@ -1760,7 +1828,7 @@ export class WalletCore {
         const hash = userOpHash(op, this.chainId, ENTRYPOINT_V07).toLowerCase() as Hex;
         const remote = await this.chain.entryPointUserOpHash(packUserOp(op));
         if (remote.toLowerCase() !== hash) fail("CHAIN", "EntryPoint hash disagrees with the locally computed UserOp hash; nothing was signed");
-        await s.leaves.bind(root, q, hash.slice(2));
+        await s.leaves.bind(root, q, hash.slice(2), { reclaimConflict: mode === "propose" });
         // R5-1: write-ahead record of the exact unsigned rotation op, so a crash after signing can rebuild the identical
         // signature (LMS signing here is deterministic in seed, leaf and message) instead of losing the op.
         if (mode !== "normal") await putRotationOp(this.storage, root, { mode, leaf: q, epoch: key.epoch, hash, op: { ...op, signature: "0x" }, at: Date.now() });
@@ -2295,10 +2363,19 @@ export class WalletCore {
   // ---------------------------------------------------------------- backup
 
   /** Encrypted backup of every account's live keys (active and pending) plus leaf counters. The only recovery path. */
-  async exportBackup(pass: string): Promise<string> {
+  /**
+   * Sealed with the vault's 12-word recovery phrase when secret is omitted (or is a valid phrase); a legacy custom
+   * backup passphrase must pass checkPassphrase.
+   */
+  async exportBackup(secret?: string): Promise<string> {
     const s = this.session();
-    const c = checkPassphrase(pass);
-    if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak: " + c.problems.join("; "));
+    const phrase = secret === undefined ? await this.storedRecoveryPhrase() : normalizeRecoveryPhrase(secret);
+    if (secret === undefined && !phrase) fail("INVALID_INPUT", "create a recovery phrase first (createRecoveryPhrase)");
+    if (!phrase) {
+      const c = checkPassphrase(secret);
+      if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak: " + c.problems.join("; "));
+    }
+    const pass = phrase ?? secret!;
     const leaves: Record<string, LeafSnapshot> = {};
     const rotops: Record<string, unknown[]> = {};
     const pendops: Record<string, unknown[]> = {};
@@ -2342,12 +2419,17 @@ export class WalletCore {
   }
 
   /**
-   * Restores a backup. With no vault yet, it becomes a new vault under the same passphrase; otherwise the vault must
+   * Restores a backup sealed with a 12-word recovery phrase (or a legacy backup passphrase). With no vault yet, it becomes
+   * a new vault under opts.password (legacy callers: under the backup secret itself); otherwise the vault must
    * be unlocked and the backup is merged in. Every account is checked on chain first (fails closed if the chain is
    * unreachable): the leaf counter moves to max(backup, local, highest used on chain + 1) + safety margin.
    */
-  async importBackup(blob: string, pass: string): Promise<ImportResult> {
-    if (typeof blob !== "string" || typeof pass !== "string") fail("INVALID_INPUT", "backup and passphrase must be strings");
+  async importBackup(blob: string, secret: string, opts: { password?: string } = {}): Promise<ImportResult> {
+    if (typeof blob !== "string" || typeof secret !== "string") fail("INVALID_INPUT", "backup and recovery phrase must be strings");
+    if (opts.password !== undefined && typeof opts.password !== "string") fail("INVALID_INPUT", "password must be a string");
+    // A 12-word recovery phrase is matched however it was typed (case, spacing); anything else is a legacy passphrase.
+    const phrase = normalizeRecoveryPhrase(secret);
+    const pass = phrase ?? secret;
     const asBackupError = (e: unknown): never => {
       if (e instanceof CoreError && (e.code === "CORRUPTED" || e.code === "BAD_PASSPHRASE")) throw new CoreError("BAD_BACKUP", "backup rejected: " + e.message);
       throw e;
@@ -2355,6 +2437,10 @@ export class WalletCore {
     try { parseEnvelope(blob, "qms-pq-backup"); } catch (e) { asBackupError(e); }
     const hasVault = await this.hasVault();
     if (hasVault && this.isLocked()) fail("LOCKED", "unlock the existing vault before importing into it");
+    if (!hasVault && opts.password !== undefined) {
+      const c = checkPassword(opts.password);
+      if (!c.ok) fail("WEAK_PASSPHRASE", "password too weak to protect a new vault: " + c.problems.join("; "));
+    }
     let backup: VaultData;
     try {
       const { envelope, dek, plaintext } = await openWithPass(blob, "qms-pq-backup", pass, this.onKdfProgress);
@@ -2392,11 +2478,14 @@ export class WalletCore {
     }
 
     if (!hasVault) {
-      const c = checkPassphrase(pass);
-      if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak to protect a new vault: " + c.problems.join("; "));
+      const vaultPass = opts.password ?? pass;
+      if (opts.password === undefined) {
+        const c = checkPassphrase(pass);
+        if (!c.ok) fail("WEAK_PASSPHRASE", "backup passphrase too weak to protect a new vault: " + c.problems.join("; "));
+      }
       await withLock("vault", async () => {
         if (await this.storage.get(STORAGE_KEYS.vault)) fail("VAULT_EXISTS", "a vault appeared while importing");
-        await this.createVaultWith(pass, { v: 1, accounts: [], keysChangedAt: null, lastBackupAt: null, installId: bytesToHex(randomBytes(16)) });
+        await this.createVaultWith(vaultPass, { v: 1, accounts: [], keysChangedAt: null, lastBackupAt: null, installId: bytesToHex(randomBytes(16)) });
       });
     }
     const s = this.session();
@@ -2491,11 +2580,12 @@ export class WalletCore {
     const peers = [...new Set([...(backup.peers ?? []), ...(s.data.peers ?? [])])].filter((p) => p !== own).slice(0, 16);
     if (peers.length) s.data.peers = peers;
     await this.persistVault();
+    if (phrase) await this.keepRecoveryPhrase(phrase);
     for (const a of backup.accounts) if (!plans.some((p) => p.a === a)) for (const k of a.keys) zeroize(k.seed);
     return {
       imported, skipped,
       warning: "Never keep signing from another device that holds the same backup: two signers sharing one LMS key can reuse a one-time leaf."
-        + imported.map((x) => " " + x.label + ": " + x.skippedLeaves + " ordinary key slot(s) skipped and never signed with; " + x.blockedProposeLeaves.length + " proposal slot(s) blocked because nothing proves they were never signed; cancel-only slots stay usable so a pending proposal can always be cancelled.").join(""),
+        + imported.map((x) => " " + x.label + ": " + x.skippedLeaves + " ordinary key slot(s) skipped and never signed with; " + x.blockedProposeLeaves.length + " proposal slot(s) held back because nothing proves they were never signed (used only once no other proposal slot is free); cancel-only slots stay usable so a pending proposal can always be cancelled.").join(""),
     };
   }
 }

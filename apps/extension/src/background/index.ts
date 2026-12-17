@@ -7,7 +7,7 @@ import { describeCoreError } from "../shared/coreErrors";
 import {
   MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView,
 } from "../shared/messages";
-import { isAcceptablePassphrase } from "../shared/passphrase";
+import { isAcceptablePassword } from "../shared/passphrase";
 import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
@@ -168,6 +168,7 @@ async function stateView(): Promise<StateView> {
     autoLockMinutes: settings.autoLockMinutes,
     unlockRetryAt: guard?.retryAt ?? 0,
     kdfProgress: kdfProgress(),
+    hasRecoveryPhrase: !locked && (await core.hasRecoveryPhrase().catch(() => false)),
     restoredDevice: hasVault && meta.restoredAt !== null,
     recovery: hasVault ? await recoveryView() : null,
   };
@@ -211,9 +212,15 @@ function parseDailyLimit(raw: string | undefined): bigint | undefined {
   return wei;
 }
 
+/** Builds the active account's signing tree shortly after unlock, so the first Sign & Send doesn't wait for it. */
+function prewarm() {
+  setTimeout(() => { if (!core.isLocked()) void activeAccountId().then((id) => core.prewarmKeys(id), () => undefined); }, 250);
+}
+
 async function afterVaultReady(patch: Partial<Meta>) {
   await putMeta({ ...EMPTY_META, ...patch, activeAccountId: core.listAccounts()[0]?.id ?? null });
   touch();
+  prewarm();
 }
 
 /**
@@ -335,11 +342,11 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
 const handlers: Handlers = {
   getState: () => stateView(),
 
-  async createVault({ passphrase }) {
+  async createVault({ password }) {
     if (await core.hasVault()) throw new UserError("VAULT_EXISTS", "A wallet already exists in this browser");
-    if (!isAcceptablePassphrase(passphrase)) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger passphrase");
+    if (!isAcceptablePassword(password)) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger password");
     await exclusive(async () => {
-      await core.createVault(passphrase);
+      await core.createVault(password);
       touch();
       await core.createAccount(FIRST_ACCOUNT_LABEL);
     });
@@ -347,24 +354,25 @@ const handlers: Handlers = {
     return stateView();
   },
 
-  async unlock({ passphrase }) {
+  async unlock({ password }) {
     if (!(await core.hasVault())) throw new UserError("NO_VAULT", "Create or restore a wallet first");
     const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
     if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
     try {
-      await exclusive(async () => { await core.unlock(passphrase); touch(); });
+      await exclusive(async () => { await core.unlock(password); touch(); });
     } catch (e) {
       if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
         const fails = guard.fails + 1;
         const retryAt = fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0;
         await ext.set("unlockGuard", { fails, retryAt });
-        throw new UserError("BAD_PASSPHRASE", "Incorrect passphrase");
+        throw new UserError("BAD_PASSPHRASE", "Incorrect password");
       }
       throw e;
     }
     await ext.remove("unlockGuard");
     touch();
     lastReconcile = null;
+    prewarm();
     void runWatch();
     return stateView();
   },
@@ -403,6 +411,7 @@ const handlers: Handlers = {
     if (!core.listAccounts().some((a) => a.id === id)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
     reviews.clear();
     await patchMeta({ activeAccountId: id });
+    prewarm();
     return null;
   },
 
@@ -451,13 +460,42 @@ const handlers: Handlers = {
     return readSealed<ActivityItem[]>(activityKey(id), []);
   },
 
-  async exportBackup({ passphrase }) {
+  async exportBackup() {
     requireUnlocked();
-    if (!isAcceptablePassphrase(passphrase)) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger backup passphrase");
-    const blob = await exclusive(() => core.exportBackup(passphrase));
+    if (!(await core.hasRecoveryPhrase())) throw new UserError("NO_RECOVERY_PHRASE", "Create your 12-word recovery phrase first");
+    const blob = await exclusive(() => core.exportBackup());
     touch();
     const stamp = new Date().toISOString().slice(0, 10);
-    return { blob, filename: `qms-wallet-backup-${stamp}.json` };
+    return { blob, filename: `pq-wallet-backup-${stamp}.json` };
+  },
+
+  async newRecoveryPhrase() {
+    requireUnlocked();
+    if (await core.hasRecoveryPhrase()) throw new UserError("RECOVERY_PHRASE_EXISTS", "This wallet already has a recovery phrase. Show it with your password.");
+    const words = await exclusive(() => core.createRecoveryPhrase());
+    touch();
+    return { words: words.split(" ") };
+  },
+
+  async revealRecoveryPhrase({ password }) {
+    requireUnlocked();
+    const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
+    if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
+    let words: string;
+    try {
+      words = await exclusive(() => core.revealRecoveryPhrase(password));
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
+        const fails = guard.fails + 1;
+        await ext.set("unlockGuard", { fails, retryAt: fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0 });
+        throw new UserError("BAD_PASSPHRASE", "Incorrect password");
+      }
+      if (e instanceof CoreError && e.code === "NOT_FOUND") throw new UserError("NO_RECOVERY_PHRASE", "This wallet has no recovery phrase yet. Create one in Backup.");
+      throw e;
+    }
+    await ext.remove("unlockGuard");
+    touch();
+    return { words: words.split(" ") };
   },
 
   async confirmBackup() {
@@ -466,7 +504,7 @@ const handlers: Handlers = {
     return stateView();
   },
 
-  async importBackup({ blob, passphrase, merge }) {
+  async importBackup({ blob, phrase, password, merge }) {
     const hasVault = await core.hasVault();
     if (hasVault) {
       // QMS-04: the real core merges a backup into the existing vault (nothing is removed). Still require a current
@@ -478,9 +516,10 @@ const handlers: Handlers = {
     }
     let res: Awaited<ReturnType<WalletCore["importBackup"]>>;
     try {
-      res = await exclusive(() => core.importBackup(blob, passphrase));
+      if (!hasVault && (password === undefined || !isAcceptablePassword(password))) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger password for this device");
+      res = await exclusive(() => core.importBackup(blob, phrase, hasVault ? {} : { password }));
     } catch (e) {
-      if (e instanceof CoreError && (e.code === "BAD_BACKUP" || e.code === "BAD_PASSPHRASE")) throw new UserError("BAD_BACKUP", "Wrong passphrase, or this isn't a valid wallet backup");
+      if (e instanceof CoreError && (e.code === "BAD_BACKUP" || e.code === "BAD_PASSPHRASE")) throw new UserError("BAD_BACKUP", "Wrong recovery phrase, or this isn't a valid wallet backup");
       throw e;
     }
     reviews.clear();

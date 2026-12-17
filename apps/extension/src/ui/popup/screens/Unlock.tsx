@@ -19,7 +19,7 @@ export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s
     setBusy(true);
     setError(null);
     try {
-      const s = await api({ type: "unlock", passphrase: pass });
+      const s = await api({ type: "unlock", password: pass });
       setPass("");
       onUnlocked(s);
     } catch (err) {
@@ -35,15 +35,15 @@ export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s
       <div className="w100"><SecurityAlerts locked /></div>
       <Logo size={76} spin />
       <h1 className="title">Welcome back</h1>
-      <p className="lead">Unlock to sign with your post-quantum key.</p>
+      <p className="lead">Enter your password to unlock.</p>
       <div className="stack w100">
-        <PassInput label="Passphrase" value={pass} onChange={setPass} autoFocus testId="unlock-pass" />
+        <PassInput label="Password" value={pass} onChange={setPass} autoFocus testId="unlock-pass" />
         {error && <p className="err" role="alert" data-testid="unlock-error">{error}</p>}
         <KdfBar active={busy} />
         {wait > 0 && <p className="err">Too many attempts. Try again in {wait}s.</p>}
         <Button type="submit" icon="unlock" busy={busy} disabled={!pass || wait > 0} data-testid="unlock">Unlock</Button>
       </div>
-      <button type="button" className="link" onClick={() => openFullPage("#restore")}>Forgot it? Restore from your encrypted backup</button>
+      <button type="button" className="link" onClick={() => openFullPage("#restore")}>Forgot your password? Restore with your backup file and 12-word recovery phrase</button>
     </form>
   );
 }

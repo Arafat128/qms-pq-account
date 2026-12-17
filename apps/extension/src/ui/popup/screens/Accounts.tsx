@@ -39,12 +39,12 @@ export function Accounts({ onChange }: { onChange: () => void }) {
               </form>
             ) : (
               <>
-                <button className="acct-row" onClick={() => void run(() => api({ type: "switchAccount", id: a.id }))} data-testid={`switch-${i}`}>
+                <button type="button" className="acct-row" onClick={() => void run(() => api({ type: "switchAccount", id: a.id }))} data-testid={`switch-${i}`}>
                   <span className="avatar" style={{ filter: `hue-rotate(${(i * 67) % 360}deg)` }} />
                   <span className="acct-main"><strong>{a.label}</strong><span className="mono muted">{shortAddress(a.address)}</span></span>
                   {a.active && <span className="active-mark"><Icon name="check" size={15} /></span>}
                 </button>
-                <button className="icon-btn" onClick={() => { setEditing(a.id); setDraft(a.label); }} aria-label={`Rename ${a.label}`} data-testid={`rename-${i}`}><Icon name="edit" size={16} /></button>
+                <button type="button" className="icon-btn" onClick={() => { setEditing(a.id); setDraft(a.label); }} aria-label={`Rename ${a.label}`} data-testid={`rename-${i}`}><Icon name="edit" size={16} /></button>
               </>
             )}
           </li>

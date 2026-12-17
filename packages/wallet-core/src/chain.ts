@@ -118,7 +118,7 @@ type FetchFn = (input: string, init: { method: string; headers: Record<string, s
 
 /** Tuning for RPC retries. Defaults suit the public QMS Testnet RPC. */
 export interface RpcRetryOptions {
-  /** Calls per JSON-RPC batch request. Default 128. */
+  /** Calls per JSON-RPC batch request. Default 100 (the public QMS Testnet RPC refuses larger batches). */
   batchSize?: number;
   /** Overall time budget for one batch() (all slices and retries). Default 90 000 ms. */
   deadlineMs?: number;
@@ -131,6 +131,11 @@ export interface RpcRetryOptions {
 }
 
 const RATE_LIMITED = /rate limit|too many requests|HTTP 429/i;
+/** An endpoint refusing the batch size itself, e.g. "Batch of more than 100 requests are not allowed". */
+const BATCH_TOO_BIG = /batch[^]*?(more than|too (many|large|big)|exceed|limit|maximum)/i;
+/** Batch slices in flight at once, and single calls in flight when an endpoint does not batch. */
+const BATCH_PARALLEL = 4;
+const SINGLE_PARALLEL = 8;
 const MAX_DELAY_MS = 8000;
 
 class RateLimited extends Error {}
@@ -149,15 +154,18 @@ export class JsonRpc {
   private readonly fetchFn: FetchFn;
   private readonly kind: "CHAIN" | "BUNDLER";
   private readonly o: Required<RpcRetryOptions>;
+  /** Largest batch this endpoint is known to take; lowered when it refuses a batch size. */
+  private maxBatch: number;
   constructor(url: string, fetchFn?: FetchFn, kind: "CHAIN" | "BUNDLER" = "CHAIN", retry: RpcRetryOptions = {}) {
     this.url = url;
     this.fetchFn = fetchFn ?? ((i, init) => (globalThis.fetch as unknown as FetchFn)(i, init));
     this.kind = kind;
     const pos = (v: number | undefined, d: number) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : d);
     this.o = {
-      batchSize: Math.max(1, Math.floor(pos(retry.batchSize, 128))), deadlineMs: pos(retry.deadlineMs, 90_000), requestTimeoutMs: pos(retry.requestTimeoutMs, 30_000),
+      batchSize: Math.max(1, Math.floor(pos(retry.batchSize, 100))), deadlineMs: pos(retry.deadlineMs, 90_000), requestTimeoutMs: pos(retry.requestTimeoutMs, 30_000),
       baseDelayMs: pos(retry.baseDelayMs, 500), sleep: retry.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), now: retry.now ?? (() => Date.now()),
     };
+    this.maxBatch = this.o.batchSize;
   }
 
   private outcome(what: string, rate = false) {
@@ -242,17 +250,26 @@ export class JsonRpc {
   }
 
   /**
-   * JSON-RPC batch in slices of batchSize (128), falling back to individual calls (4 at a time) when the endpoint
-   * does not batch. Rate-limit replies are retried with exponential backoff; the whole batch shares one deadline,
-   * after which it fails with a clear CHAIN/BUNDLER error instead of hanging.
+   * JSON-RPC batch in slices of batchSize (100), BATCH_PARALLEL slices in flight, results in call order. A slice the
+   * endpoint refuses for its size is split and the smaller size is kept for later batches; an endpoint that does not
+   * batch gets individual calls (SINGLE_PARALLEL at a time). Rate-limit replies are retried with exponential backoff;
+   * the whole batch shares one deadline, after which it fails with a clear CHAIN/BUNDLER error instead of hanging.
    */
   async batch<T>(calls: { method: string; params: unknown[] }[]): Promise<T[]> {
     const deadline = this.o.now() + this.o.deadlineMs;
-    const out: T[] = [];
-    for (let i = 0; i < calls.length; i += this.o.batchSize) {
-      const chunk = calls.slice(i, i + this.o.batchSize);
-      out.push(...await this.withBackoff(deadline, "batch", () => this.batchOnce<T>(chunk, deadline)));
-    }
+    const size = this.maxBatch;
+    const slices: [number, { method: string; params: unknown[] }[]][] = [];
+    for (let i = 0; i < calls.length; i += size) slices.push([i, calls.slice(i, i + size)]);
+    const out: T[] = new Array(calls.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < slices.length) {
+        const [start, chunk] = slices[next++]!;
+        const res = await this.withBackoff(deadline, "batch", () => this.batchOnce<T>(chunk, deadline));
+        res.forEach((v, k) => { out[start + k] = v; });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(BATCH_PARALLEL, slices.length) }, worker));
     return out;
   }
 
@@ -268,6 +285,14 @@ export class JsonRpc {
       const j = res.json as { id: number; result?: T; error?: { message?: string } }[] | { error?: { message?: string } };
       const errs = Array.isArray(j) ? j.map((r) => String(r?.error?.message ?? "")) : [String(j?.error?.message ?? "")];
       if (errs.some((m) => RATE_LIMITED.test(m))) throw new RateLimited();
+      if (chunk.length > 1 && errs.some((m) => BATCH_TOO_BIG.test(m))) {
+        const said = /(\d+)/.exec(errs.find((m) => BATCH_TOO_BIG.test(m)) ?? "");
+        const limit = said && Number(said[1]) >= 1 && Number(said[1]) < chunk.length ? Number(said[1]) : Math.ceil(chunk.length / 2);
+        this.maxBatch = Math.max(1, Math.min(this.maxBatch, limit));
+        const parts: T[] = [];
+        for (let k = 0; k < chunk.length; k += this.maxBatch) parts.push(...await this.batchOnce<T>(chunk.slice(k, k + this.maxBatch), deadline));
+        return parts;
+      }
       if (res.ok && Array.isArray(j) && j.length === chunk.length && j.every((r) => r && r.error === undefined && r.result !== undefined)) {
         const byId = new Map(j.map((r) => [r.id, r.result as T]));
         if (chunk.every((_, k) => byId.has(base + k + 1))) results = chunk.map((_, k) => byId.get(base + k + 1)!);
@@ -278,7 +303,7 @@ export class JsonRpc {
     }
     if (results) return results;
     const one: T[] = [];
-    for (let k = 0; k < chunk.length; k += 4) one.push(...await Promise.all(chunk.slice(k, k + 4).map((c) => this.once<T>(c.method, c.params, deadline))));
+    for (let k = 0; k < chunk.length; k += SINGLE_PARALLEL) one.push(...await Promise.all(chunk.slice(k, k + SINGLE_PARALLEL).map((c) => this.once<T>(c.method, c.params, deadline))));
     return one;
   }
 }
@@ -524,17 +549,14 @@ export class RpcChainReader implements ChainReader {
   }
 
   private async usageOn(rpc: JsonRpc, account: Address, epoch: bigint, leaves: number[]): Promise<boolean[]> {
-    const out: boolean[] = [];
-    for (let i = 0; i < leaves.length; i += 128) {
-      const part = leaves.slice(i, i + 128);
-      const res = await rpc.batch<Hex>(part.map((q) => this.ethCall(this.entryPoint,
-        encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "getNonce", args: [account, nonceKey(epoch, q)] }))));
-      res.forEach((h, k) => {
-        const n = decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "getNonce", data: h }) as bigint;
-        if (n >> 64n !== nonceKey(epoch, part[k])) throw new WalletError("CHAIN", "EntryPoint.getNonce returned a nonce for a different key");
-        out.push((n & ((1n << 64n) - 1n)) > 0n);
-      });
-    }
+    // One batch() call: it slices to the endpoint's batch size and keeps several slices in flight.
+    const res = await rpc.batch<Hex>(leaves.map((q) => this.ethCall(this.entryPoint,
+      encodeFunctionData({ abi: ENTRYPOINT_ABI, functionName: "getNonce", args: [account, nonceKey(epoch, q)] }))));
+    const out = res.map((h, k) => {
+      const n = decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "getNonce", data: h }) as bigint;
+      if (n >> 64n !== nonceKey(epoch, leaves[k]!)) throw new WalletError("CHAIN", "EntryPoint.getNonce returned a nonce for a different key");
+      return (n & ((1n << 64n) - 1n)) > 0n;
+    });
     if (out.length !== leaves.length) throw new WalletError("CHAIN", "incomplete leaf usage reply");
     return out;
   }

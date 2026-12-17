@@ -4,7 +4,8 @@ export { MemoryStorage, chromeStorageAdapter, STORAGE_KEYS } from "./storage.ts"
 export type { StorageAdapter, ChromeStorageArea } from "./storage.ts";
 export { BundlerRejection, BundlerUncertain, CoreError, WalletError } from "./errors.ts";
 export type { CoreErrorCode, WalletErrorCode } from "./errors.ts";
-export { checkPassphrase, MIN_PASSPHRASE_BITS, MIN_PASSPHRASE_CHARS } from "./passphrase.ts";
+export { checkPassphrase, checkPassword, MIN_PASSPHRASE_BITS, MIN_PASSPHRASE_CHARS, MIN_PASSWORD_BITS, MIN_PASSWORD_CHARS } from "./passphrase.ts";
+export { isRecoveryPhrase, isRecoveryWord, normalizeRecoveryPhrase, RECOVERY_WORDS } from "./recovery.ts";
 export type { PassphraseCheck } from "./passphrase.ts";
 export { LogScanError, RpcChainReader, RpcBundlerClient } from "./chain.ts";
 export { EoaSelfBundler, FailoverBundler } from "./bundlers.ts";

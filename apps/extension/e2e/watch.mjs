@@ -18,9 +18,10 @@ const core = await import("../../../packages/wallet-core/src/index.ts");
 const { ENTRYPOINT_ABI } = await import("../../../packages/wallet-core/src/userop.ts");
 const TMP = mkdtempSync(join(tmpdir(), "qmsw-watch-"));
 const PASS = "Ew-" + randomBytes(14).toString("base64url") + "-71-Qz";
-const BACKUP = "Bk-" + randomBytes(14).toString("base64url") + "-19-Vt";
+/** This run's 12-word recovery phrase (it encrypts the backup file), read from the onboarding page. */
+let BACKUP = "\u0000no-phrase-yet";
 const results = [];
-const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok }); console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " — " + String(detail).split(PASS).join("<pass>") : "")); };
+const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok }); console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " — " + String(detail).split(PASS).join("<pass>").split(BACKUP).join("<phrase>") : "")); };
 
 // ---- fake chain ----
 const sel = Object.fromEntries([...["getUserOpHash((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes))", "getAddress(bytes32,bytes32,uint256,uint256)", "handleOps((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[],address)"], "keyEpoch()", "lmsRoot()", "lmsI()", "leavesUsed()", "pendingKeyRotation()", "gasCostCapGwei()", "remainingToday()", "spentToday()", "dailyLimit()", "isAllowlisted(address)", "getNonce(address,uint192)"].map((s) => [s, toFunctionSelector(s)]));
@@ -161,8 +162,16 @@ try {
   await tid(ob, "create-confirm").fill(PASS);
   await tid(ob, "create-submit").click();
   await tid(ob, "backup").waitFor({ timeout: 60000 }).catch(async () => { console.log("create stuck:", (await ob.locator("body").innerText()).slice(-400), JSON.stringify(await sw.evaluate(() => globalThis.__wl ?? "none")), log.slice(-3).join(" | ")); throw new Error("create stuck"); });
-  await tid(ob, "backup-pass").fill(BACKUP);
-  await tid(ob, "backup-confirm").fill(BACKUP);
+  await tid(ob, "phrase-create").click();
+  await tid(ob, "phrase-grid").waitFor({ timeout: 30000 });
+  const words = (await tid(ob, "phrase-word").allInnerTexts()).map((w) => w.trim());
+  BACKUP = words.join(" ");
+  await tid(ob, "phrase-wrote").check();
+  await tid(ob, "phrase-continue").click();
+  await tid(ob, "phrase-quiz").waitFor();
+  for (let i = 1; i <= 12; i++) if (await tid(ob, "quiz-" + i).count()) await tid(ob, "quiz-" + i).fill(words[i - 1]);
+  await tid(ob, "quiz-submit").click();
+  await tid(ob, "backup-download").waitFor({ timeout: 10000 });
   const [dl] = await Promise.all([ob.waitForEvent("download", { timeout: 60000 }), tid(ob, "backup-download").click()]);
   await dl.saveAs(join(TMP, "backup.json"));
   await tid(ob, "ack-offline").check();
@@ -242,7 +251,7 @@ try {
   const disk = await pop.evaluate(async () => (await chrome.storage.local.get("ext:watchPersist"))["ext:watchPersist"] ?? null);
   const diskText = JSON.stringify(disk ?? null);
   check("R5: label-free restart copy on disk (addresses, never labels)", !!disk && disk.accounts?.length === 1 && !diskText.includes("Main") && !/"label":"[^"]/.test(diskText) && disk.accounts[0].address?.startsWith("0x"), diskText.slice(0, 120));
-  check("R5: disk copy holds no passphrases", !diskText.includes(PASS) && !diskText.includes(BACKUP));
+  check("R5: disk copy holds no password or recovery phrase", !diskText.includes(PASS) && !diskText.includes(BACKUP));
   await tid(pop, "unlock-pass").fill(PASS);
   await tid(pop, "unlock").click();
   await tid(pop, "balance").waitFor({ timeout: 30000 });

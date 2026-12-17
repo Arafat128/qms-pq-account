@@ -48,7 +48,7 @@ describe("R4-03: same-leaf front-run is attributed by userOpHash", () => {
     await h.fireAlarm();
     expect(kinds(await h.ok<any>({ type: "getSecurityAlerts" }))).toEqual([]);
     // The owner signed leaf L before locking and the op is still pending; the thief lands on L while locked.
-    await h.ok({ type: "unlock", passphrase: "orbit-Lantern-47-quiet-Harbor-x9" });
+    await h.ok({ type: "unlock", password: "orbit-Lantern-47-quiet-Harbor-x9" });
     h.net.dropNext = 1;
     const r = await h.send();
     expect(r.data.status).toBe("pending");

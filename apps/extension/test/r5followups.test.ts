@@ -167,7 +167,7 @@ describe("R5 review MED: a planted on-disk watch copy cannot hide a thief's rota
     const h2 = await restart(h);
     const v = await startup(h2);
     expect(v.alerts.find((a: any) => a.kind === "foreign-rotation")?.unconfirmed).toBe(true);
-    await h2.ok({ type: "unlock", passphrase: PASS });
+    await h2.ok({ type: "unlock", password: PASS });
     const u = await h2.ok<any>({ type: "checkSecurity" });
     expect(u.verified).toBe(true);
     expect(kinds(u)).toEqual([]);
@@ -188,7 +188,7 @@ describe("R5 review MED: a planted on-disk watch copy cannot hide a thief's rota
     h.burn(5, 6);
     const v = await startup(h2);
     expect(kinds(v)).toEqual(["leaf-burn"]);
-    await h2.ok({ type: "unlock", passphrase: PASS });
+    await h2.ok({ type: "unlock", password: PASS });
     const u = await h2.ok<any>({ type: "checkSecurity" });
     expect(kinds(u)).toEqual(["leaf-burn"]);
   }, T);
@@ -197,14 +197,14 @@ describe("R5 review MED: a planted on-disk watch copy cannot hide a thief's rota
 /** The core flags unbound used leaves when it first syncs a key in an unlock session (on the first send attempt). */
 async function relock(h: any) {
   await h.ok({ type: "lock" });
-  await h.ok({ type: "unlock", passphrase: PASS });
+  await h.ok({ type: "unlock", password: PASS });
   await h.alerts();
 }
 
 async function backupDone(h: any) {
   const first = await h.call({ type: "executeRotation" });
   expect(first.code).toBe("BACKUP_REQUIRED");
-  await h.ok({ type: "exportBackup", passphrase: PASS });
+  await h.ok({ type: "exportBackup" });
   await h.ok({ type: "confirmBackup" });
 }
 
@@ -316,13 +316,13 @@ describe("R5 rotation screen: B-08 proposal slots, gas caps (V2.2 and V2.3), cap
 });
 
 describe("R5 real core 469a791/5bc3331: recovery summary, restore, recover from chain", () => {
-  it("recoveryLines says how many keys were skipped and that cancelling still works", async () => {
+  it("recoveryLines says how many keys were skipped and that rotating and cancelling still work", async () => {
     const { recoveryLines, RESTORE_ROTATION_TEXT } = await import("../src/ui/copy");
     expect(recoveryLines({ skippedLeaves: 3, blockedProposeLeaves: [], blockedCancelLeaves: [] })).toEqual(["Skipped 3 one-time keys for safety after restore.", RESTORE_ROTATION_TEXT]);
     expect(recoveryLines({ skippedLeaves: 1, blockedProposeLeaves: [1008], blockedCancelLeaves: [] })[0]).toBe("Skipped 1 one-time key for safety after restore.");
-    expect(recoveryLines({ skippedLeaves: 0, blockedProposeLeaves: [1008, 1009], blockedCancelLeaves: [] }).join(" ")).toMatch(/2 proposal slots are blocked/);
+    expect(recoveryLines({ skippedLeaves: 0, blockedProposeLeaves: [1008, 1009], blockedCancelLeaves: [] }).join(" ")).toMatch(/2 proposal slots are held back on this device.*you can still rotate your key/);
     expect(recoveryLines({ skippedLeaves: 2, blockedProposeLeaves: [], blockedCancelLeaves: [1016] }).join(" ")).not.toMatch(/cancel-only/);
-    expect(RESTORE_ROTATION_TEXT).toBe("You can still cancel a pending key change. Proposing a new key may need a fresh device or backup.");
+    expect(RESTORE_ROTATION_TEXT).toBe("You can still rotate your key and cancel a pending key change from this device.");
   });
 
   it("recoverLeafState returns the summary and the state keeps it for the owner", async () => {
@@ -338,9 +338,10 @@ describe("R5 real core 469a791/5bc3331: recovery summary, restore, recover from 
 
   it("restoring a backup reports the recovery summary and marks the device as restored", async () => {
     const h = await boot(); await h.setup();
-    const b = await h.ok<any>({ type: "exportBackup", passphrase: PASS });
+    const b = await h.ok<any>({ type: "exportBackup" });
     const h2 = await boot();
-    const st = await h2.ok<any>({ type: "importBackup", blob: b.blob, passphrase: PASS, merge: false });
+    const words = (await h.ok<any>({ type: "revealRecoveryPhrase", password: PASS })).words.join(" ");
+    const st = await h2.ok<any>({ type: "importBackup", blob: b.blob, phrase: words, password: PASS, merge: false });
     expect(st.restoredDevice).toBe(true);
     expect(st.recovery === null || Array.isArray(st.recovery.blockedProposeLeaves)).toBe(true);
     if (st.recovery) expect(st.recovery.blockedCancelLeaves).toEqual([]);

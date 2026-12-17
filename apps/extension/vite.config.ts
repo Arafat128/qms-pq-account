@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 import { readFileSync } from "node:fs";
-import { checkManifestCsp, scanCode } from "./buildGuard";
+import { checkManifestCsp, checkManifestExternal, scanCode } from "./buildGuard";
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
@@ -53,14 +53,15 @@ const noRemoteCode = (): Plugin => ({
       if (f.fileName === "manifest.json") {
         let m: unknown;
         try { m = JSON.parse(code); } catch { this.error("manifest.json is not valid JSON"); }
-        const problems = checkManifestCsp(m);
-        if (problems.length) this.error("Manifest CSP is not strict: " + problems.join("; "));
+        const problems = [...checkManifestCsp(m), ...checkManifestExternal(m)];
+        if (problems.length) this.error("Manifest is not strict: " + problems.join("; "));
       }
     }
   },
   closeBundle() {
-    const problems = checkManifestCsp(JSON.parse(readFileSync(here("./public/manifest.json"), "utf8")));
-    if (problems.length) this.error("Manifest CSP is not strict: " + problems.join("; "));
+    const manifest = JSON.parse(readFileSync(here("./public/manifest.json"), "utf8"));
+    const problems = [...checkManifestCsp(manifest), ...checkManifestExternal(manifest)];
+    if (problems.length) this.error("Manifest is not strict: " + problems.join("; "));
   },
 });
 

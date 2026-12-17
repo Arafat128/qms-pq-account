@@ -178,7 +178,7 @@ describe("R5-05 a locked wallet opens no windows for sites it isn't connected to
     const p = s.request("eth_sendTransaction", [{ to: RECIPIENT, value: "0x1" }]);
     const id = await h.lastRequestId();
     expect(h.windows.created.length).toBe(before + 1);
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     await h.ok({ type: "dappReject", requestId: id });
     expect((await p).error.code).toBe(4001);
   }, T);
@@ -261,7 +261,7 @@ describe("Info: events, namespaces and the content bridge", () => {
     await h.settle();
     const n0 = s.events("accountsChanged").length;
     await h.ok({ type: "lock" }); await h.settle();
-    await h.ok({ type: "unlock", passphrase: PASS }); await h.settle();
+    await h.ok({ type: "unlock", password: PASS }); await h.settle();
     expect(stranger.events("accountsChanged")).toEqual([]);
     expect(s.events("accountsChanged").length - n0).toBe(2);
   }, T);

@@ -93,6 +93,8 @@ export function createWalletCore(deps: CoreDeps): WalletCore {
     chain: new SettingsChainReader(chain),
     bundlers: [new SettingsFailoverBundler(bundlers)],
     chainId: deps.network().chainId,
+    // QMS Testnet 2 makes a block every ~1-2 s: poll the receipt often so a landed send shows up right away.
+    receiptPollMs: 1_500,
     ...(deps.onKdfProgress ? { onKdfProgress: deps.onKdfProgress } : {}),
   });
 }

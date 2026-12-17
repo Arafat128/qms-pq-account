@@ -3,8 +3,8 @@ import { normalizeOrigin } from "./dapp";
 
 export type Request =
   | { type: "getState" }
-  | { type: "createVault"; passphrase: string }
-  | { type: "unlock"; passphrase: string }
+  | { type: "createVault"; password: string }
+  | { type: "unlock"; password: string }
   | { type: "lock" }
   | { type: "activity" }
   | { type: "listAccounts" }
@@ -15,9 +15,11 @@ export type Request =
   | { type: "reviewSend"; to: string; amount: string }
   | { type: "send"; reviewId: string }
   | { type: "getActivity" }
-  | { type: "exportBackup"; passphrase: string }
+  | { type: "exportBackup" }
+  | { type: "newRecoveryPhrase" }
+  | { type: "revealRecoveryPhrase"; password: string }
   | { type: "confirmBackup" }
-  | { type: "importBackup"; blob: string; passphrase: string; merge: boolean }
+  | { type: "importBackup"; blob: string; phrase: string; password?: string; merge: boolean }
   | { type: "getRotation" }
   | { type: "executeRotation"; allowNewLeaf?: true }
   | { type: "cancelRotation"; allowNewLeaf?: true }
@@ -53,8 +55,10 @@ export interface StateView {
   kdfProgress: number | null;
   /** This wallet was restored from a backup: only one device may sign with it at a time. */
   restoredDevice: boolean;
-  /** After a restore or a recovery from the chain: one-time keys skipped, and proposal / cancel slots blocked. null if none. */
+  /** After a restore or a recovery from the chain: one-time keys skipped, and proposal / cancel slots held back. null if none. */
   recovery: RecoveryView | null;
+  /** The unlocked vault holds a 12-word recovery phrase (false while locked). */
+  hasRecoveryPhrase: boolean;
 }
 export interface RecoveryView { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }
 export interface AccountSummary { id: string; label: string; address: string; active: boolean }
@@ -175,7 +179,7 @@ export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
-  exportBackup: BackupView; confirmBackup: StateView; importBackup: StateView;
+  exportBackup: BackupView; newRecoveryPhrase: RecoveryPhraseView; revealRecoveryPhrase: RecoveryPhraseView; confirmBackup: StateView; importBackup: StateView;
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView; recoverPendingLedger: { rebuilt: boolean; held: number; cleared: number };
   getSettings: SettingsView; updateSettings: SettingsView;
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
@@ -185,12 +189,15 @@ export interface ResponseMap {
   listConnections: ConnectionsView; disconnectSite: null; disconnectAllSites: null; wcPair: null; wcDisconnect: null;
 }
 
+export interface RecoveryPhraseView { words: string[] }
+
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
 
 type Check = (v: unknown) => boolean;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const str = (min: number, max: number, re?: RegExp): Check => (v) => typeof v === "string" && v.length >= min && v.length <= max && (!re || re.test(v));
 const passphrase = str(1, 1024);
+const phrase = str(1, 1024);
 const label: Check = (v) => typeof v === "string" && v.trim().length >= 1 && v.length <= 32 && !CONTROL.test(v);
 const id = str(1, 64, /^[A-Za-z0-9_-]+$/);
 const address = str(42, 42, /^0x[0-9a-fA-F]{40}$/);
@@ -229,15 +236,17 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   disconnectAllSites: {},
   wcPair: { uri: { check: str(10, 1000, /^\s*wc:/) } },
   wcDisconnect: { topic: { check: str(64, 64, /^[0-9a-f]+$/) } },
-  createVault: { passphrase: { check: passphrase } },
-  unlock: { passphrase: { check: passphrase } },
+  createVault: { password: { check: passphrase } },
+  unlock: { password: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },
   renameAccount: { id: { check: id }, label: { check: label } },
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
   send: { reviewId: { check: reviewId } },
-  exportBackup: { passphrase: { check: passphrase } },
-  importBackup: { blob: { check: blob }, passphrase: { check: passphrase }, merge: { check: bool } },
+  exportBackup: {},
+  newRecoveryPhrase: {},
+  revealRecoveryPhrase: { password: { check: passphrase } },
+  importBackup: { blob: { check: blob }, phrase: { check: phrase }, password: { check: passphrase, optional: true }, merge: { check: bool } },
   updateSettings: { autoLockMinutes: { check: minutes, optional: true }, rpcUrl: { check: url, optional: true }, bundlerUrl: { check: url, optional: true }, watchAfterRestart: { check: bool, optional: true }, rpcFallbackUrls: { check: urls, optional: true }, bundlerUrls: { check: urls, optional: true } },
 };
 

@@ -18,7 +18,7 @@ const qOf = (r: Req) => Number(BigInt("0x" + (r.params[0] as { data: string }).d
 const nonceResult = (epoch: bigint, q: number, used = false) => encodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "getNonce", result: (nonceKey(epoch, q) << 64n) | (used ? 1n : 0n) });
 
 describe("RPC batching, rate-limit backoff and timeouts", () => {
-  it("splits 1024 leaf reads into slices of 128 and keeps the order", async () => {
+  it("splits 1024 leaf reads into slices of 100 (the public RPC limit) and keeps the order", async () => {
     const sizes: number[] = [];
     const fetchFn = async (_u: string, init: { body: string }) => {
       const req = JSON.parse(init.body) as Req[];
@@ -31,7 +31,7 @@ describe("RPC batching, rate-limit backoff and timeouts", () => {
     const used = await c.leafUsage("0x1C218Cf2A1FE4C23a731A32f85F82bE431e7310a", 0n, leaves);
     expect(used).toHaveLength(1024);
     expect(used).toEqual(leaves.map((q) => q % 2 === 1));
-    expect(sizes).toEqual([128, 128, 128, 128, 128, 128, 128, 128]);
+    expect([...sizes].sort((x, y) => y - x)).toEqual([...Array(10).fill(100), 24]);
   });
 
   it("backs off exponentially on the public RPC rate-limit reply, then succeeds", async () => {

@@ -1,6 +1,6 @@
 // End-to-end check of the built extension against the REAL wallet core, in headless Chromium/Edge.
 // Reads the live QMS testnet RPC and the local bundler but never spends: the fresh account holds no QMS.
-// Passphrases are random per run, held only in memory, and never printed or written.
+// Passwords and the recovery phrase are random per run, held only in memory, and never printed or written.
 // Usage: node e2e/run.mjs   (env: EXT_BROWSER=msedge|chrome|chromium or a browser executable path)
 import { chromium } from "playwright-core";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -17,10 +17,12 @@ const TMP = mkdtempSync(join(tmpdir(), "qmsw-e2e-"));
 const WORDS = ["amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper", "kelp", "lumen", "maple", "nectar", "onyx", "prism", "quartz", "raven", "sierra", "tundra"];
 const randomPass = () => { const b = randomBytes(8); return [...b.subarray(0, 5)].map((x) => WORDS[x % WORDS.length]).join("-") + "-" + b.readUInt16BE(5) + "-" + randomBytes(6).toString("base64url"); };
 const PASS = randomPass();
-const BACKUP_PASS = randomPass();
+const NEW_PASS = randomPass();
+let PHRASE = "\u0000no-phrase-yet";
+let PHRASE_WORDS = [];
 const RECIPIENT = "0xF5965748F828CA5813a5296F70568310cB04702e";
 const results = [];
-const redact = (s) => String(s).split(PASS).join("<pass>").split(BACKUP_PASS).join("<backup-pass>");
+const redact = (s) => String(s).split(PASS).join("<pass>").split(NEW_PASS).join("<new-pass>").split(PHRASE).join("<phrase>");
 const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok, detail: redact(detail) }); console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " — " + redact(detail) : "")); };
 let n = 0;
 const shot = async (page, name) => { n += 1; await page.waitForTimeout(450); await page.screenshot({ path: join(SHOTS, String(n).padStart(2, "0") + "-" + name + ".png") }); };
@@ -58,8 +60,8 @@ try {
   await tid(ob, "welcome").waitFor();
   await shot(ob, "onboarding-welcome");
   await tid(ob, "start-create").click();
-  await tid(ob, "create-pass").fill("password1234");
-  check("weak passphrase blocks create", await tid(ob, "create-submit").isDisabled());
+  await tid(ob, "create-pass").fill("password");
+  check("weak password blocks create", await tid(ob, "create-submit").isDisabled());
   await tid(ob, "create-pass").fill(PASS);
   await tid(ob, "create-confirm").fill(PASS);
   await shot(ob, "onboarding-create-strong");
@@ -116,19 +118,38 @@ try {
   await web.close();
   const store0 = await dump(pop);
   const raw0 = JSON.stringify(store0);
-  check("passphrase never stored", !raw0.includes(PASS));
+  check("password never stored", !raw0.includes(PASS));
   const vault = JSON.parse(store0["core:qms-pq/vault"] ?? "{}");
   check("vault is an Argon2id (64 MiB) AES-GCM envelope", vault.format === "qms-pq-vault" && vault.kdf?.alg === "argon2id" && vault.kdf?.m >= 65536 && typeof vault.data === "object", Object.keys(store0).join(","));
 
-  // ---- backup ----
-  await tid(ob, "backup-pass").fill(BACKUP_PASS);
-  await tid(ob, "backup-confirm").fill(BACKUP_PASS);
+  // ---- 12-word recovery phrase, 3-word check, backup ----
+  await tid(ob, "phrase-create").click();
+  await tid(ob, "phrase-grid").waitFor({ timeout: 30000 });
+  PHRASE_WORDS = (await tid(ob, "phrase-word").allInnerTexts()).map((w) => w.trim());
+  PHRASE = PHRASE_WORDS.join(" ");
+  check("recovery phrase is 12 BIP-39 words", PHRASE_WORDS.length === 12 && PHRASE_WORDS.every((w) => /^[a-z]{3,8}$/.test(w)), PHRASE_WORDS.length + " words");
+  check("continue needs the written-down confirmation", await tid(ob, "phrase-continue").isDisabled());
+  await tid(ob, "phrase-wrote").check();
+  await tid(ob, "phrase-continue").click();
+  await tid(ob, "phrase-quiz").waitFor();
+  const asked = [];
+  for (let i = 1; i <= 12; i++) if (await tid(ob, "quiz-" + i).count()) asked.push(i);
+  check("3-word check asks for 3 of the 12 words", asked.length === 3, asked.join(","));
+  for (const i of asked) await tid(ob, "quiz-" + i).fill(PHRASE_WORDS[i - 1]);
+  await tid(ob, "quiz-" + asked[0]).fill(PHRASE_WORDS[asked[0] - 1] === "zoo" ? "abandon" : "zoo");
+  await tid(ob, "quiz-submit").click();
+  check("a wrong word fails the 3-word check", await tid(ob, "quiz-error").isVisible());
+  await shot(ob, "onboarding-phrase-check");
+  await tid(ob, "quiz-" + asked[0]).fill(" " + PHRASE_WORDS[asked[0] - 1].toUpperCase() + " ");
+  await tid(ob, "quiz-submit").click();
+  await tid(ob, "backup-download").waitFor({ timeout: 10000 });
+  check("recovery phrase never stored in plaintext", !JSON.stringify(await dump(pop)).includes(PHRASE) && !JSON.stringify(await dump(pop)).includes(PHRASE_WORDS.slice(0, 3).join(" ")));
   const [dl] = await Promise.all([ob.waitForEvent("download", { timeout: 60000 }), tid(ob, "backup-download").click()]);
   const backupPath = join(TMP, "backup.json");
   await dl.saveAs(backupPath);
   const backupText = readFileSync(backupPath, "utf8");
   const bj = JSON.parse(backupText);
-  check("backup file is an encrypted Argon2id envelope", bj.format === "qms-pq-backup" && bj.kdf?.alg === "argon2id" && !backupText.includes(BACKUP_PASS) && !backupText.toLowerCase().includes(firstAddress.slice(2).toLowerCase()) && !backupText.includes("Main"), dl.suggestedFilename());
+  check("backup file is an encrypted Argon2id envelope", bj.format === "qms-pq-backup" && bj.kdf?.alg === "argon2id" && !backupText.includes(PHRASE) && !backupText.includes(PASS) && !backupText.toLowerCase().includes(firstAddress.slice(2).toLowerCase()) && !backupText.includes("Main"), dl.suggestedFilename());
   await shot(ob, "onboarding-backup-downloaded");
   check("finish requires both acknowledgements", await tid(ob, "backup-finish").isDisabled());
   await tid(ob, "ack-offline").check();
@@ -209,20 +230,35 @@ try {
   const rawAll = JSON.stringify(all1);
   // R5: with "keep watching after a restart" on (default) the restart copy holds account addresses, nothing else private.
   const addrLeaks = [firstAddress, accts[1].address].flatMap((a) => [a, a.toLowerCase(), a.slice(2).toLowerCase()]).filter((s) => rawRest.includes(s));
-  const otherLeaks = ["Vault two", "Savings", "Main", RECIPIENT, RECIPIENT.toLowerCase(), RECIPIENT.slice(2).toLowerCase(), PASS, BACKUP_PASS].filter((s) => rawAll.includes(s));
-  check("QMS-05: no addresses in plaintext storage outside the restart copy; no labels, recipients or passphrases anywhere", addrLeaks.length + otherLeaks.length === 0, addrLeaks.length + otherLeaks.length + " leaks");
+  const otherLeaks = ["Vault two", "Savings", "Main", RECIPIENT, RECIPIENT.toLowerCase(), RECIPIENT.slice(2).toLowerCase(), PASS, PHRASE].filter((s) => rawAll.includes(s));
+  check("QMS-05: no addresses in plaintext storage outside the restart copy; no labels, recipients, passwords or recovery phrase anywhere", addrLeaks.length + otherLeaks.length === 0, addrLeaks.length + otherLeaks.length + " leaks");
   const pText = JSON.stringify(persisted ?? null);
   check("R5: restart copy holds account addresses only, with no labels, recipients, amounts or secrets", !!persisted && [firstAddress, accts[1].address].every((a) => pText.toLowerCase().includes(a.slice(2).toLowerCase())) && !/label/i.test(pText) && Object.keys(persisted).sort().join(",") === "accounts,checkedAt,foreignSeen,notified,state,v", pText.slice(0, 160));
+
+  // ---- WalletConnect: Connect from the main screen ----
+  const pc = await popupPage(A.ctx, A.url);
+  await tid(pc, "balance").getByText("QMS").waitFor({ timeout: 30000 });
+  await tid(pc, "go-connect").click();
+  await tid(pc, "connect-screen").waitFor();
+  await tid(pc, "wc-uri").fill("https://example.org/not-a-link");
+  const wcBad = await tid(pc, "wc-uri-error").isVisible() && await tid(pc, "wc-pair").isDisabled();
+  const wcLink = "wc:" + "a".repeat(64) + "@2?relay-protocol=irn&symKey=" + "b".repeat(64);
+  await tid(pc, "wc-uri").fill("https://app.example/wc?uri=" + encodeURIComponent(wcLink));
+  const wcOk = await tid(pc, "wc-uri-ok").isVisible() && !(await tid(pc, "wc-pair").isDisabled());
+  check("Connect screen from Home: wc: paste box checks the link (plain, encoded or uri=) before Connect", wcBad && wcOk && await tid(pc, "wc-empty").isVisible());
+  await tid(pc, "wc-uri").fill("");
+  await shot(pc, "popup-connect");
+  await pc.close();
 
   // ---- QMS-04: adding a backup is blocked while this wallet's backup is stale ----
   const ob2 = await fullPage(A.ctx, A.url, "#restore");
   await tid(ob2, "restore").waitFor();
   await tid(ob2, "restore-file").setInputFiles(backupPath);
-  await tid(ob2, "restore-pass").fill(BACKUP_PASS);
+  await tid(ob2, "restore-pass").fill(PHRASE);
   await tid(ob2, "restore-ack").check();
   check("merge UI blocked with a stale backup", (await ob2.getByText("Back up this wallet first").isVisible()) && (await tid(ob2, "restore-submit").isDisabled()));
   await shot(ob2, "onboarding-merge-blocked");
-  const forcedMerge = await send(pop, { type: "importBackup", blob: backupText, passphrase: BACKUP_PASS, merge: true });
+  const forcedMerge = await send(pop, { type: "importBackup", blob: backupText, phrase: PHRASE, merge: true });
   check("background refuses merge while the backup is stale", forcedMerge.code === "MERGE_BLOCKED", forcedMerge.code);
   await ob2.close();
 
@@ -247,7 +283,7 @@ try {
   await tid(pop, "unlock-pass").fill(PASS);
   await tid(pop, "unlock").click();
   await tid(pop, "balance").getByText("QMS").waitFor({ timeout: 30000 });
-  check("unlock with passphrase (Argon2id)", true);
+  check("unlock with password (Argon2id)", true);
   const idleStart = Date.now();
   await tid(pop, "unlock-pass").waitFor({ timeout: 90000 });
   const idleSecs = Math.round((Date.now() - idleStart) / 1000);
@@ -261,18 +297,22 @@ try {
   const rb = await fullPage(B.ctx, B.url, "#restore");
   await tid(rb, "restore").waitFor();
   await tid(rb, "restore-file").setInputFiles(backupPath);
-  await tid(rb, "restore-pass").fill(randomPass());
+  const wrongPhrase = [...PHRASE_WORDS.slice(1), PHRASE_WORDS[0]].join(" ");
+  await tid(rb, "restore-pass").fill(wrongPhrase === PHRASE ? randomPass() : wrongPhrase);
+  check("restore needs a new password for this device", await tid(rb, "restore-submit").isDisabled());
+  await tid(rb, "restore-new-pass").fill(NEW_PASS);
+  await tid(rb, "restore-new-confirm").fill(NEW_PASS);
   check("restore requires the one-device acknowledgement", await tid(rb, "restore-submit").isDisabled());
   await tid(rb, "restore-ack").check();
   await tid(rb, "restore-submit").click();
   await tid(rb, "restore-error").waitFor({ timeout: 60000 });
-  check("wrong backup passphrase rejected", /passphrase/i.test(await tid(rb, "restore-error").innerText()));
-  await tid(rb, "restore-pass").fill(BACKUP_PASS);
+  check("wrong recovery phrase rejected", /Wrong recovery phrase/i.test(await tid(rb, "restore-error").innerText()));
+  await tid(rb, "restore-pass").fill(PHRASE);
   await shot(rb, "onboarding-restore");
   await tid(rb, "restore-submit").click();
   const restoreOutcome = await Promise.race([
     tid(rb, "done").waitFor({ timeout: 120000 }).then(() => "done"),
-    rb.waitForFunction(() => { const e = document.querySelector('[data-testid="restore-error"]'); return e && !/Wrong passphrase/.test(e.textContent ?? "") ? e.textContent : null; }, null, { timeout: 120000 }).then((h) => h.jsonValue()),
+    rb.waitForFunction(() => { const e = document.querySelector('[data-testid="restore-error"]'); return e && !/Wrong recovery phrase/.test(e.textContent ?? "") ? e.textContent : null; }, null, { timeout: 120000 }).then((h) => h.jsonValue()),
   ]);
   if (restoreOutcome !== "done") { await shot(rb, "restore-failed"); throw new Error("restore failed: " + restoreOutcome); }
   const pb = await popupPage(B.ctx, B.url);
@@ -284,6 +324,11 @@ try {
   const stB = (await send(pb, { type: "getState" })).data;
   check("restored wallet counts as backed up and flags the one-device rule", stB.backupDone === true && !!stB.restoredDevice);
   await shot(pb, "popup-home-restored");
+  await send(pb, { type: "lock" });
+  const oldPass = await send(pb, { type: "unlock", password: PASS });
+  const phraseUnlock = await send(pb, { type: "unlock", password: PHRASE });
+  const newPass = await send(pb, { type: "unlock", password: NEW_PASS });
+  check("restored device unlocks with its new password only (not the old one, not the phrase)", !oldPass.ok && !phraseUnlock.ok && newPass.ok, [oldPass.code, phraseUnlock.code, newPass.ok].join(","));
   await B.ctx.close();
 } catch (e) {
   check("e2e run completed", false, String(e?.message ?? e).split("\n")[0]);

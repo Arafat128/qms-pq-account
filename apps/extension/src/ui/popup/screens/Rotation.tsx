@@ -135,7 +135,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
         </Notice>
       )}
       {view && !deployed && <Notice tone="info" title="Account not deployed yet">Your first send deploys the account. Key rotation is available after that.</Notice>}
-      {view?.backupStale && <Notice tone="warn" title="Back up the new key first" action={<button className="link strong" onClick={() => nav({ name: "backup" })} data-testid="rotation-backup">Update backup →</button>}>A new signing key was prepared. Your backup must contain it before the rotation can go ahead.</Notice>}
+      {view?.backupStale && <Notice tone="warn" title="Back up the new key first" action={<button type="button" className="link strong" onClick={() => nav({ name: "backup" })} data-testid="rotation-backup">Update backup →</button>}>A new signing key was prepared. Your backup must contain it before the rotation can go ahead.</Notice>}
       {step && step.phase !== "waiting" && (
         <Notice tone={stepTone(step)} title={stepTitle(step)}>
           <span data-testid="rotation-step">
@@ -146,7 +146,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
         </Notice>
       )}
       {blocked && <Notice tone="danger" title="Backup required">Create an encrypted backup before rotating keys.</Notice>}
-      {error && <p className="err" role="alert" data-testid="rotation-error">{error.text}{error.code === "BACKUP_REQUIRED" && <> <button className="link strong" onClick={() => nav({ name: "backup" })}>Back up now →</button></>}{capped && caps && <> (a {error.code === "CANCEL_GAS_CAPPED" ? "cancel fits up to " + caps.cancel : "proposal fits up to " + caps.propose}{caps.now ? "; the network fee is " + caps.now + " now" : ""})</>}</p>}
+      {error && <p className="err" role="alert" data-testid="rotation-error">{error.text}{error.code === "BACKUP_REQUIRED" && <> <button type="button" className="link strong" onClick={() => nav({ name: "backup" })}>Back up now →</button></>}{capped && caps && <> (a {error.code === "CANCEL_GAS_CAPPED" ? "cancel fits up to " + caps.cancel : "proposal fits up to " + caps.propose}{caps.now ? "; the network fee is " + caps.now + " now" : ""})</>}</p>}
       <div className="grow" />
       {(phase === "proposed" || phase === "ready" || phase === "half-pending" || (phase && FOREIGN.has(phase))) && (
         <Button variant={phase && FOREIGN.has(phase) ? "danger" : phase === "half-pending" ? "primary" : "ghost"} icon="x" busy={busy === "cancel"} disabled={!!busy} onClick={() => void run("cancel")} data-testid="rotation-cancel">

@@ -132,7 +132,7 @@ describe("WalletConnect: transaction requests use the same approval and R5-safe 
     const h = await boot(); await h.setup(); withSession(h);
     await h.thief(700, STEAL);
     await h.ok({ type: "lock" });
-    await h.ok({ type: "unlock", passphrase: PASS });
+    await h.ok({ type: "unlock", password: PASS });
     const sentBefore = h.net.sent.length;
     const answer = h.fromOffscreen(request(h));
     const id = await h.lastRequestId();

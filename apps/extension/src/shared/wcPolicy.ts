@@ -12,6 +12,23 @@ export const WC_TARGET = "qms-offscreen";
 
 export type VerifyStatus = "verified" | "mismatch" | "unverified" | "scam";
 
+/**
+ * The wc: link inside whatever the owner pasted: the link itself (any surrounding spaces), a URL-encoded copy
+ * ("wc%3A…"), or a web or deep link that carries it in a uri= parameter. Anything else is returned trimmed, so
+ * parseWcUri explains what is wrong with it.
+ */
+export function extractWcUri(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw.trim();
+  if (s.length > 4000) return s;
+  if (/^wc%3a/i.test(s)) { try { s = decodeURIComponent(s); } catch { return s; } }
+  if (!/^wc:/i.test(s)) {
+    const m = /[?&]uri=([^&#\s]+)/.exec(s);
+    if (m) { try { s = decodeURIComponent(m[1]!); } catch { return s; } }
+  }
+  return s.trim().replace(/^WC:/, "wc:");
+}
+
 /** Checks a pairing link: wc:<64-hex topic>@2?relay-protocol=irn&symKey=<64 hex>[&expiryTimestamp=<unix s>]. */
 export function parseWcUri(raw: unknown, nowMs = Date.now()): { ok: true; topic: string } | { ok: false; error: string } {
   if (typeof raw !== "string") return { ok: false, error: "Paste a WalletConnect link that starts with wc:" };

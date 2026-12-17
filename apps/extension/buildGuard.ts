@@ -37,6 +37,9 @@ const RULES: [string, RegExp][] = [
   ["importScripts", /\bimportScripts\s*\(/],
   ["remote script tag", /<script\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i],
   ["inline script tag", /<script\b(?![^>]*\bsrc\s*=)[^>]*>[\s\S]*?\S[\s\S]*?<\/script>/i],
+  // The manifest omits externally_connectable (an empty one only triggers a Chrome warning). Without the key no web
+  // page can connect, and other extensions could reach only external listeners, so the build must have none.
+  ["external messaging listener", /\bon(?:Message|Connect)External\b/],
 ];
 
 export interface GuardHit { rule: string; excerpt: string }
@@ -62,6 +65,16 @@ export const CONNECT_SRC_ALLOWED: ReadonlySet<string> = new Set([
   "wss://relay.walletconnect.com", "wss://relay.walletconnect.org", "https://relay.walletconnect.com", "https://relay.walletconnect.org",
   "https://verify.walletconnect.com", "https://verify.walletconnect.org",
 ]);
+
+/**
+ * No web page or other extension may message the wallet: externally_connectable must be absent (Chrome warns about an
+ * empty one, and any match or id would open a channel). Paired with the "external messaging listener" code rule.
+ */
+export function checkManifestExternal(manifest: unknown): string[] {
+  const m = manifest as Record<string, unknown> | null;
+  if (!m || typeof m !== "object") return ["manifest is not an object"];
+  return Object.hasOwn(m, "externally_connectable") ? ["externally_connectable must be omitted: no site or extension may connect"] : [];
+}
 
 /** Problems with an extension manifest's CSP. Empty when it is strict. */
 export function checkManifestCsp(manifest: unknown): string[] {

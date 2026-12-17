@@ -93,7 +93,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
         <span className="eyebrow">Auto-lock after inactivity</span>
         <div className="seg" role="radiogroup" data-testid="autolock">
           {AUTO_LOCK_OPTIONS.map((m) => (
-            <button key={m} role="radio" aria-checked={s?.autoLockMinutes === m} className={s?.autoLockMinutes === m ? "on" : ""} onClick={() => void setLock(m)} data-testid={`autolock-${m}`}>
+            <button type="button" key={m} role="radio" aria-checked={s?.autoLockMinutes === m} className={s?.autoLockMinutes === m ? "on" : ""} onClick={() => void setLock(m)} data-testid={`autolock-${m}`}>
               {m < 60 ? `${m}m` : "1h"}
             </button>
           ))}
@@ -142,9 +142,9 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
           <span>Keep watching after a browser restart<br /><span className="micro">{WATCH_RESTART_HINT}</span></span>
         </label>
         <div className="sec-line"><Icon name="shield" size={16} />Sites connect only after you approve them, and every transaction needs your approval. Message signing is off.</div>
-        <button className="link" onClick={() => nav({ name: "sites" })} data-testid="open-sites">Connected sites →</button>
+        <button type="button" className="link" onClick={() => nav({ name: "sites" })} data-testid="open-sites">Connected sites →</button>
         <div className="sec-line"><Icon name="atom" size={16} />Transactions are signed with LMS, a hash-based post-quantum signature.</div>
-        <button className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>
+        <button type="button" className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>
       </section>
       <Button variant="danger" icon="lock" onClick={onLock} data-testid="lock-now">Lock now</Button>
       <p className="micro center-text">PQ Wallet · v0.1.0 · Testnet</p>

@@ -90,7 +90,7 @@ describe("B-02 core fast-forward does not explain a thief's leaves", () => {
     h.burn(...range(200, 5));
     await h.fireAlarm();
     expect(kinds(await h.ok<any>({ type: "getSecurityAlerts" }))).toEqual(["leaf-burn"]);
-    await h.ok({ type: "unlock", passphrase: "orbit-Lantern-47-quiet-Harbor-x9" });
+    await h.ok({ type: "unlock", password: "orbit-Lantern-47-quiet-Harbor-x9" });
     expect(kinds(await h.alerts())).toEqual(["leaf-burn"]);
   }, T);
 });

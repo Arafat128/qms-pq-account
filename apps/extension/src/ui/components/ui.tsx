@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { scorePassphrase } from "../../shared/passphrase";
+import { scorePassphrase, scorePassword } from "../../shared/passphrase";
 import { chunkAddress } from "../../shared/validate";
 import { KDF_PORT } from "../../shared/constants";
 import { copyWithAutoClear } from "../clipboard";
 import { Icon, type IconName } from "./Icon";
 
-export function Button({ children, variant = "primary", icon, busy, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "danger" | "soft"; icon?: IconName; busy?: boolean }) {
+/** type defaults to "button": only an explicit type="submit" submits a form, so a Back or Cancel button never fires a
+ *  submit after its screen has removed the form ("Form submission canceled because the form is not connected"). */
+export function Button({ children, variant = "primary", icon, busy, type = "button", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "danger" | "soft"; icon?: IconName; busy?: boolean }) {
   return (
-    <button {...rest} className={`btn btn-${variant} ${rest.className ?? ""}`} disabled={rest.disabled || busy} aria-busy={busy || undefined}>
+    <button {...rest} type={type} className={`btn btn-${variant} ${rest.className ?? ""}`} disabled={rest.disabled || busy} aria-busy={busy || undefined}>
       {busy ? <span className="spinner" /> : icon ? <Icon name={icon} size={17} /> : null}
       <span>{children}</span>
     </button>
@@ -21,7 +23,7 @@ export function PassInput({ label, value, onChange, autoFocus, testId, placehold
       <span className="field-label">{label}</span>
       <span className="input-wrap">
         <input type={show ? "text" : "password"} value={value} onChange={(e) => onChange(e.target.value)} autoFocus={autoFocus} autoComplete="off" spellCheck={false} data-testid={testId} placeholder={placeholder} />
-        <button type="button" className="input-icon" onClick={() => setShow((s) => !s)} aria-label={show ? "Hide passphrase" : "Show passphrase"} tabIndex={-1}>
+        <button type="button" className="input-icon" onClick={() => setShow((s) => !s)} aria-label={show ? "Hide" : "Show"} tabIndex={-1}>
           <Icon name={show ? "eyeOff" : "eye"} size={17} />
         </button>
       </span>
@@ -29,8 +31,8 @@ export function PassInput({ label, value, onChange, autoFocus, testId, placehold
   );
 }
 
-export function StrengthMeter({ value }: { value: string }) {
-  const s = scorePassphrase(value);
+export function StrengthMeter({ value, password }: { value: string; password?: boolean }) {
+  const s = password ? scorePassword(value) : scorePassphrase(value);
   return (
     <div className="meter" data-score={value ? s.score : -1} data-testid="strength">
       <div className="meter-bars">{[0, 1, 2, 3].map((i) => <span key={i} className={value && s.score > i ? "on" : ""} />)}</div>
@@ -135,7 +137,7 @@ export function Countdown({ until, chainTime }: { until: number; chainTime: numb
   return <span className="mono" data-testid="countdown">{text}</span>;
 }
 
-/** Argon2id progress while the passphrase is being stretched; the background worker pushes it over a runtime port. */
+/** Argon2id progress while the password or recovery phrase is being stretched; the background worker pushes it over a runtime port. */
 export function KdfBar({ active }: { active: boolean }) {
   const [value, setValue] = useState<number | null>(null);
   useEffect(() => {
@@ -149,7 +151,7 @@ export function KdfBar({ active }: { active: boolean }) {
   return (
     <div className="stack-sm" data-testid="kdf-progress" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100}>
       <div className="bar"><div style={{ width: `${p}%` }} /></div>
-      <span className="micro">Strengthening passphrase (Argon2id, 64 MiB)… {p}%</span>
+      <span className="micro">Securing your wallet (Argon2id, 64 MiB)… {p}%</span>
     </div>
   );
 }
