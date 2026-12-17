@@ -175,7 +175,7 @@ try {
   await pop.goto(url("popup.html"));
   await tid(pop, "balance").waitFor({ timeout: 30000 });
   const perms = await pop.evaluate(async () => (await chrome.permissions.getAll()).permissions);
-  check("manifest adds only alarms and notifications", perms.includes("alarms") && perms.includes("notifications") && perms.every((p) => ["storage", "alarms", "notifications"].includes(p)), perms.join(","));
+  check("manifest adds only alarms, notifications and offscreen", perms.includes("alarms") && perms.includes("notifications") && perms.every((p) => ["storage", "alarms", "notifications", "offscreen"].includes(p)), perms.join(","));
   const alarm = await pop.evaluate(() => chrome.alarms.get("qms-security-watch"));
   check("periodic watch alarm scheduled every 5 min", alarm?.periodInMinutes === 5, JSON.stringify(alarm ?? null));
 

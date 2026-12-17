@@ -54,7 +54,7 @@ background.js  (MV3 service worker, the only place secrets live)
 ## Permissions
 
 ```json
-"permissions": ["storage", "alarms", "notifications"],
+"permissions": ["storage", "alarms", "notifications", "offscreen"],
 "host_permissions": ["https://rpc.testnet.qms.finance/*", "http://127.0.0.1:4337/*"],
 "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
 "externally_connectable": { "ids": [], "matches": [] }
@@ -66,6 +66,11 @@ background.js  (MV3 service worker, the only place secrets live)
   `chrome.permissions.contains` before saving. A custom RPC must also report chain id 19480.
 * `alarms` lets the security watch (below) re-check the chain every 5 minutes, including while the wallet is locked.
   It only schedules wake-ups; it grants no network or data access.
+* `offscreen` keeps one hidden extension page open while WalletConnect is in use, so the relay connection and pending
+  app requests survive while the background sleeps. A 1-minute alarm reopens it if the browser closed it. It holds no
+  keys and decides nothing: every app request goes to the background and its approval window.
+* Content scripts run on https pages (and http on localhost) to offer the website provider described below. They grant
+  no host access: the wallet doesn't read or change page content.
 * `notifications` lets the wallet show an operating-system notification when the watch finds a key rotation this
   wallet did not propose, or key use this device did not sign. Notifications show the account label and never contain
   keys or addresses.
@@ -95,20 +100,25 @@ early:
   device's own later signatures, so leaf-burn detection is conservative.
 * Alerts appear on the unlock screen and on Home. Burn alerts stay until dismissed or the key rotates.
 
-* `externally_connectable` is empty and there's no `onMessageExternal` listener, so no web page or other extension can
-  message the wallet.
+* `externally_connectable` is empty and there's no `onMessageExternal` listener. Web pages reach the wallet only through
+  the provider's content-script bridge, and the wallet reads each site's origin from the browser, never from the page.
 
 ## Content Security Policy
 
 ```
 default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self';
-connect-src 'self' https: http://127.0.0.1:* http://localhost:*;
+connect-src 'self' https: http://127.0.0.1:* http://localhost:*
+            wss://relay.walletconnect.com wss://relay.walletconnect.org https://relay.walletconnect.com https://relay.walletconnect.org
+            https://verify.walletconnect.com https://verify.walletconnect.org;
 object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 ```
 
 No remote code, no `eval`/`new Function`, no inline script or style tags, no `wasm-unsafe-eval`. Fonts (Inter,
 JetBrains Mono) are bundled. The QR code is drawn as inline SVG. The build output was checked for `eval` and `new Function`.
-`connect-src` allows https so a user-chosen RPC works; actual network access is limited to the URLs in settings.
+`connect-src` allows https so a user-chosen RPC works; actual network access is limited to the URLs in settings. The
+only other sources are the WalletConnect relay and Verify hosts, and the build fails if any other source is added.
+The WalletConnect SDK is pinned to exact versions and bundled; two spots that read globals by computed name are
+replaced at build time with fixed-name equivalents, so the build guard stays strict.
 
 Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 ms slices, so no WebAssembly and no
 `wasm-unsafe-eval` are needed. Progress is streamed to the open page over a runtime port.
@@ -140,10 +150,24 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 * **Clipboard.** Copies are wiped after 30 s while the page is open, and sensitive copies are also wiped when the page
   closes. Without `clipboardRead` the wallet can't check whether you copied something else since, so it clears
   regardless. Addresses are not secret; this is hygiene.
-* **No dApp connection in v1, by design.** There is no content script, no injected `window.ethereum`-style provider and
-  no `web_accessible_resources`. Web pages can't detect, query or prompt the wallet, which removes the main phishing
-  surface (malicious signature requests, look-alike approval prompts). A future provider should get its own
-  per-origin permission model and signing review.
+* **Connecting websites and apps.** QMS Wallet works on QMS Testnet 2 (chain ID 19480) only.
+  * *Websites (EIP-1193 / EIP-6963).* The wallet announces itself as "QMS Wallet" (`finance.qms.wallet`) and exposes
+    `window.qmsEthereum` (and `window.ethereum` only when no other wallet set it). A site sees no account until you
+    approve it in the wallet's own window, which shows the origin your browser reports. Access lasts 7 days and can be
+    removed in Settings, Connected sites.
+  * *WalletConnect.* Paste an app's `wc:` link in Settings, Connected sites. The approval window shows the app's
+    domain and Reown Verify's verdict (Verified, Domain mismatch, Unverified or Known scam). Scam domains can't be
+    connected; a mismatch needs an extra confirmation. Sessions are granted only `eip155:19480` and
+    `eth_sendTransaction`, and end at their expiry.
+  * *Transactions.* Every site or app transaction opens an approval window with the origin, recipient, amount and a
+    warning plus data preview for contract calls. It then goes through the same review and send path as the Send
+    screen, so every safety check still blocks it, with no override. Closing the window or a 5-minute timeout
+    rejects it (4001).
+  * *No message signing.* `personal_sign`, `eth_sign` and `eth_signTypedData*` are refused (4200): each LMS
+    signature uses up a one-time key, so the wallet signs only transactions you review.
+  * Read-only calls (balances, blocks, receipts, `eth_call`, gas estimates, logs) go to the configured QMS RPC.
+    Connected sites are stored inside the encrypted vault. WalletConnect keeps its own session records in the
+    extension's browser storage.
 * **Testnet only.** This is unaudited testnet software. Get an external audit before it holds real value.
 
 ## Load the extension

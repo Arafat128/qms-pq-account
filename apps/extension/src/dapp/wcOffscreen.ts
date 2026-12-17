@@ -26,8 +26,10 @@ const ready: Promise<Kit> = (async () => {
   for (const r of k.getPendingSessionRequests()) onRequest(r as unknown as WalletKitTypes.SessionRequest);
   await expire();
   await reportSessions();
+  document.documentElement.dataset.wc = "ready";
   return k;
 })();
+ready.catch(() => { document.documentElement.dataset.wc = "error"; });
 
 const str = (v: unknown, max = 200) => (typeof v === "string" ? v.slice(0, max) : "");
 
