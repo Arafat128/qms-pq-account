@@ -7,7 +7,7 @@ export function NoVault() {
     <div className="app center hero-pop screen">
       <div className="glow" />
       <Logo size={72} spin />
-      <h1 className="title">QMS Quantum Wallet</h1>
+      <h1 className="title">PQ Wallet</h1>
       <p className="lead">A smart-account wallet secured by post-quantum LMS signatures.</p>
       <Button icon="plus" onClick={() => openFullPage()} data-testid="setup">Set up wallet</Button>
       <Button variant="ghost" icon="upload" onClick={() => openFullPage("#restore")}>Restore from backup</Button>

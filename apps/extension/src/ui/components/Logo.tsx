@@ -3,7 +3,7 @@ import { useId } from "react";
 export function Logo({ size = 36, spin = false }: { size?: number; spin?: boolean }) {
   const id = useId().replace(/:/g, "");
   return (
-    <svg className={spin ? "logo spin" : "logo"} width={size} height={size} viewBox="0 0 48 48" aria-label="QMS Quantum Wallet">
+    <svg className={spin ? "logo spin" : "logo"} width={size} height={size} viewBox="0 0 48 48" aria-label="PQ Wallet">
       <defs>
         <linearGradient id={`g${id}`} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#5eead4" />

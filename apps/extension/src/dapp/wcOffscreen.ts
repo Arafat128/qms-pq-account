@@ -17,7 +17,7 @@ const ready: Promise<Kit> = (async () => {
   const core = new Core({ projectId: WC_PROJECT_ID, telemetryEnabled: false } as ConstructorParameters<typeof Core>[0]);
   const k = await WalletKit.init({
     core,
-    metadata: { name: "QMS Wallet", description: "Post-quantum smart-account wallet for QMS Testnet 2", url: "https://qms.finance", icons: [] },
+    metadata: { name: "PQ Wallet", description: "PQ Wallet: a post-quantum (PQ) smart-account wallet for QMS Testnet 2", url: "https://qms.finance", icons: [] },
   });
   kit = k;
   k.on("session_proposal", onProposal);

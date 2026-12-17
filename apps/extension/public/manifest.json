@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "QMS Quantum Wallet",
-  "short_name": "QMS Wallet",
+  "name": "PQ Wallet",
+  "short_name": "PQ Wallet",
   "version": "0.1.0",
-  "description": "A post-quantum smart-account wallet for QMS Testnet 2. Every transaction is signed with LMS, a hash-based signature.",
+  "description": "PQ Wallet is a post-quantum (PQ) smart-account wallet for QMS Testnet 2. Every transaction is signed with LMS, a hash-based signature.",
   "minimum_chrome_version": "116",
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
   "action": {
-    "default_title": "QMS Quantum Wallet",
+    "default_title": "PQ Wallet",
     "default_popup": "popup.html",
     "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png" }
   },

@@ -58,7 +58,7 @@ forge build && cd signer && node scripts/qms-live.ts
 
 ## Browser wallet (apps/extension)
 
-QMS Quantum Wallet is a Manifest V3 extension for Edge and Chrome that creates and controls PQAccountV2.1 accounts:
+PQ Wallet (PQ stands for Post-Quantum) is a Manifest V3 extension for Edge and Chrome that creates and controls PQAccountV2.1 accounts:
 encrypted Argon2id vault, mandatory encrypted backup, LMS-signed UserOperations through a bundler, delayed key
 rotation, and a per-account daily limit enforced on chain. See `apps/extension/README.md` for how to load it, the
 security model, the post-quantum scope and residual risks.

@@ -23,7 +23,7 @@
     p.onDisconnect.addListener(() => {
       void chrome.runtime.lastError;
       if (port === p) port = null;
-      for (const id of inflight) toPage({ id, error: { code: 4900, message: "QMS Wallet restarted. Please try again." } });
+      for (const id of inflight) toPage({ id, error: { code: 4900, message: "PQ Wallet restarted. Please try again." } });
       inflight.clear();
     });
     port = p;
@@ -44,7 +44,7 @@
     try { (port ?? open()).postMessage(msg); } catch {
       try { open().postMessage(msg); } catch {
         inflight.delete(d.id);
-        toPage({ id: d.id, error: { code: 4900, message: "QMS Wallet is not available. Reload the page and try again." } });
+        toPage({ id: d.id, error: { code: 4900, message: "PQ Wallet is not available. Reload the page and try again." } });
       }
     }
   });

@@ -38,7 +38,7 @@ export function OnboardingApp() {
     <div className="page-wrap">
       <div className="backdrop" aria-hidden="true"><span className="orb a" /><span className="orb b" /><span className="lattice" /></div>
       <header className="page-top">
-        <div className="brand"><Logo size={34} /><span>QMS Quantum Wallet</span></div>
+        <div className="brand"><Logo size={34} /><span>PQ Wallet</span><span className="micro">Post-Quantum</span></div>
         <span className="net-pill"><i className="dot" />QMS Testnet 2</span>
       </header>
       <main className="page-main">
@@ -255,7 +255,7 @@ function Done({ minutes }: { minutes: number }) {
     <div className="stack done-step" data-testid="done">
       <div className="success-badge xl"><Icon name="check" size={44} /></div>
       <h2 className="h2 center-text">Your quantum-safe wallet is ready</h2>
-      <p className="lead center-text">Open it from the QMS icon in your browser toolbar. Pin it from the extensions menu so it's one click away.</p>
+      <p className="lead center-text">Open it from the PQ Wallet icon in your browser toolbar. Pin it from the extensions menu so it's one click away.</p>
       <div className="tips">
         <div><Icon name="lock" size={16} />Auto-locks after {minutes} {minutes === 1 ? "minute" : "minutes"} idle. Change it in Settings.</div>
         <div><Icon name="key" size={16} />Each send uses one of 1,024 one-time keys. The wallet warns you well before they run out.</div>

@@ -147,7 +147,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
         <button className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>
       </section>
       <Button variant="danger" icon="lock" onClick={onLock} data-testid="lock-now">Lock now</Button>
-      <p className="micro center-text">QMS Quantum Wallet · v0.1.0 · Testnet</p>
+      <p className="micro center-text">PQ Wallet · v0.1.0 · Testnet</p>
     </div>
   );
 }

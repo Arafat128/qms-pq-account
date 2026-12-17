@@ -812,7 +812,7 @@ async function showBadge(alerts: SecurityAlert[], untrusted = false) {
   try {
     await chrome.action.setBadgeText({ text: b.text });
     if (b.text) await chrome.action.setBadgeBackgroundColor({ color: b.color });
-    await chrome.action.setTitle({ title: b.text ? "QMS Quantum Wallet: security alert" : "QMS Quantum Wallet" });
+    await chrome.action.setTitle({ title: b.text ? "PQ Wallet: security alert" : "PQ Wallet" });
   } catch { /* no toolbar */ }
 }
 

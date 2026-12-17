@@ -1,6 +1,7 @@
-# QMS Quantum Wallet: browser extension
+# PQ Wallet: browser extension
 
-A Manifest V3 extension (Chrome and Edge) for the post-quantum PQAccount on **QMS Testnet 2** (chain 19480).
+A Manifest V3 extension (Chrome and Edge) for the post-quantum PQAccount on **QMS Testnet 2** (chain 19480). PQ in the
+name stands for Post-Quantum.
 Built with Vite, React and TypeScript on top of the real `packages/wallet-core`: LMS signing, Argon2id-encrypted vault,
 crash-safe one-time-key state, and ERC-4337 UserOperations sent through a bundler. Production builds fail if any mock
 core is reachable.
@@ -150,8 +151,8 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 * **Clipboard.** Copies are wiped after 30 s while the page is open, and sensitive copies are also wiped when the page
   closes. Without `clipboardRead` the wallet can't check whether you copied something else since, so it clears
   regardless. Addresses are not secret; this is hygiene.
-* **Connecting websites and apps.** QMS Wallet works on QMS Testnet 2 (chain ID 19480) only.
-  * *Websites (EIP-1193 / EIP-6963).* The wallet announces itself as "QMS Wallet" (`finance.qms.wallet`) and exposes
+* **Connecting websites and apps.** PQ Wallet works on QMS Testnet 2 (chain ID 19480) only.
+  * *Websites (EIP-1193 / EIP-6963).* The wallet announces itself as "PQ Wallet" (`finance.qms.wallet`) and exposes
     `window.qmsEthereum` (and `window.ethereum` only when no other wallet set it). A site sees no account until you
     approve it in the wallet's own window, which shows the origin your browser reports. Access lasts 7 days and can be
     removed in Settings, Connected sites.

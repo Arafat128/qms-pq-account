@@ -1,7 +1,7 @@
 import { CHAIN_ID } from "./constants";
 import { normalizeOrigin } from "./dapp";
 
-/** Built-in Reown (WalletConnect) project ID of QMS Wallet. Public by design: it identifies the app to the relay. */
+/** Built-in Reown (WalletConnect) project ID of PQ Wallet. Public by design: it identifies the app to the relay. */
 export const WC_PROJECT_ID = "2de341ab1d507664e35f2000ba32f2c1";
 export const WC_CHAIN = "eip155:" + CHAIN_ID;
 /** The only method a WalletConnect session is ever granted. Message signing is never granted. */
@@ -54,7 +54,7 @@ export type SessionNamespaces = Record<string, { chains: string[]; methods: stri
 export type SessionPlan = { ok: true; namespaces: SessionNamespaces; requestedMethods: string[]; requestedChains: string[] } | { ok: false; reason: "chains" | "methods" | "namespaces"; message: string };
 
 /**
- * What QMS Wallet grants an app: only QMS Testnet 2 and only eth_sendTransaction, never message signing.
+ * What PQ Wallet grants an app: only QMS Testnet 2 and only eth_sendTransaction, never message signing.
  * Refuses a proposal that requires anything else, or that doesn't ask for chain 19480 at all.
  */
 export function planSession(required: Namespaces, optional: Namespaces, address: string | null): SessionPlan {
@@ -63,11 +63,11 @@ export function planSession(required: Namespaces, optional: Namespaces, address:
   const allChains = new Set<string>(), allMethods = new Set<string>(), reqEvents = new Set<string>();
   for (const [key, ns] of req) {
     if (!ns || typeof ns !== "object") return { ok: false, reason: "namespaces", message: "This app sent an invalid request" };
-    if (key.split(":")[0] !== "eip155") return { ok: false, reason: "namespaces", message: "This app requires a non-EVM network, which QMS Wallet doesn't support" };
+    if (key.split(":")[0] !== "eip155") return { ok: false, reason: "namespaces", message: "This app requires a non-EVM network, which PQ Wallet doesn't support" };
     const chains = chainsOf(key, ns);
-    if (chains.some((c) => c !== WC_CHAIN)) return { ok: false, reason: "chains", message: "This app requires other networks. QMS Wallet only works on QMS Testnet 2 (chain ID 19480)." };
+    if (chains.some((c) => c !== WC_CHAIN)) return { ok: false, reason: "chains", message: "This app requires other networks. PQ Wallet only works on QMS Testnet 2 (chain ID 19480)." };
     const bad = strings(ns.methods).filter((x) => !(WC_METHODS as readonly string[]).includes(x));
-    if (bad.length) return { ok: false, reason: "methods", message: "This app requires " + bad.slice(0, 3).join(", ") + ". QMS Wallet keeps message signing off to protect your one-time keys." };
+    if (bad.length) return { ok: false, reason: "methods", message: "This app requires " + bad.slice(0, 3).join(", ") + ". PQ Wallet keeps message signing off to protect your one-time keys." };
     chains.forEach((c) => allChains.add(c)); strings(ns.methods).forEach((x) => allMethods.add(x)); strings(ns.events).forEach((x) => reqEvents.add(x));
   }
   for (const [key, ns] of opt) {

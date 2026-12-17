@@ -34,8 +34,8 @@ export const READ_METHODS: ReadonlyMap<string, number> = new Map([
   ["eth_getLogs", 1], ["eth_getStorageAt", 3],
 ]);
 export const SIGN_METHODS: ReadonlySet<string> = new Set(["personal_sign", "eth_sign", "eth_signTypedData", "eth_signTypedData_v1", "eth_signTypedData_v3", "eth_signTypedData_v4", "eth_signTransaction"]);
-export const SIGNING_DISABLED = "Message signing is turned off in QMS Wallet. Every signature uses up one of your one-time post-quantum (LMS) keys, so the wallet only signs transactions you review and approve.";
-export const ONLY_QMS = "QMS Wallet only works on QMS Testnet 2 (chain ID 19480).";
+export const SIGNING_DISABLED = "Message signing is turned off in PQ Wallet. Every signature uses up one of your one-time post-quantum (LMS) keys, so the wallet only signs transactions you review and approve.";
+export const ONLY_QMS = "PQ Wallet only works on QMS Testnet 2 (chain ID 19480).";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1"]);
 
@@ -162,13 +162,13 @@ export async function routeDappRequest(ctx: DappContext, origin: string, method:
     }
     case "eth_sendTransaction": {
       const tx = parseDappTx(list, null);
-      if ((await ctx.connected(origin)) === false) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Connect this site to QMS Wallet first");
+      if ((await ctx.connected(origin)) === false) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Connect this site to PQ Wallet first");
       return ctx.sendTransaction(origin, tx);
     }
   }
   if (SIGN_METHODS.has(method)) throw new ProviderError(RPC_ERR.UNSUPPORTED, SIGNING_DISABLED);
   const max = READ_METHODS.get(method);
-  if (max === undefined) throw new ProviderError(RPC_ERR.UNSUPPORTED, "QMS Wallet doesn't support " + method);
+  if (max === undefined) throw new ProviderError(RPC_ERR.UNSUPPORTED, "PQ Wallet doesn't support " + method);
   if (!Array.isArray(params) && params !== undefined && params !== null) throw invalid(method + " takes an array of params");
   if (list.length > max) throw invalid(method + " takes at most " + max + " params");
   return ctx.rpc(method, list);

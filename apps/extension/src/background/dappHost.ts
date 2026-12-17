@@ -91,13 +91,13 @@ export function createDappHost(deps: DappHostDeps) {
       if (!approvals.has(a.id)) { if (wid !== null) void chrome.windows.remove(wid).catch(() => undefined); return; }
       a.windowId = wid;
     } catch {
-      finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "QMS Wallet couldn't open its approval window") });
+      finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "PQ Wallet couldn't open its approval window") });
     }
   }
 
   function openApproval(kind: Kind, source: Source, origin: string, tx: DappTx | null, wc: WcInfoView | null = null): Promise<unknown> {
     if ([...approvals.values()].filter((x) => !x.settled).length >= MAX_PENDING_APPROVALS) {
-      return Promise.reject(new ProviderError(RPC_ERR.LIMIT, "Too many requests are waiting for approval in QMS Wallet"));
+      return Promise.reject(new ProviderError(RPC_ERR.LIMIT, "Too many requests are waiting for approval in PQ Wallet"));
     }
     const id = randomId();
     let resolve!: (v: unknown) => void, reject!: (e: ProviderError) => void;
@@ -166,7 +166,7 @@ export function createDappHost(deps: DappHostDeps) {
     requestAccounts,
     sendTransaction: (origin, tx) => sendTransaction(origin, tx),
     async disconnect(origin) {
-      if (deps.isLocked()) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Unlock QMS Wallet to change site access");
+      if (deps.isLocked()) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Unlock PQ Wallet to change site access");
       await disconnect(origin);
     },
     rpc,
@@ -258,12 +258,12 @@ export function createDappHost(deps: DappHostDeps) {
       const a = need(requestId, "tx");
       if (a.settled || !a.tx) throw new DappUserError("REQUEST_GONE", "This request was already answered.");
       if (a.source === "site" && (await isConnected(a.origin)) !== true) {
-        finish(a.id, { error: new ProviderError(RPC_ERR.UNAUTHORIZED, "Connect this site to QMS Wallet first") });
+        finish(a.id, { error: new ProviderError(RPC_ERR.UNAUTHORIZED, "Connect this site to PQ Wallet first") });
         throw new DappUserError("NOT_CONNECTED", "This site isn't connected to your wallet, so the request was refused.");
       }
       const acct = await deps.activeAccount();
       if (a.tx.from && acct && a.tx.from.toLowerCase() !== acct.address.toLowerCase()) {
-        throw new DappUserError("ACCOUNT_MISMATCH", "The site asked to send from a different account. Switch to that account in QMS Wallet, or reject this request.");
+        throw new DappUserError("ACCOUNT_MISMATCH", "The site asked to send from a different account. Switch to that account in PQ Wallet, or reject this request.");
       }
       const review = await deps.reviewCall(a.tx);
       a.reviewIds.add(review.reviewId);
@@ -278,7 +278,7 @@ export function createDappHost(deps: DappHostDeps) {
       const sent = await deps.send(reviewId);
       if (sent.txHash) finish(a.id, { result: sent.txHash }, false);
       else {
-        finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "Sent, but not confirmed yet. Check Activity in QMS Wallet before trying again.", { userOpHash: sent.userOpHash }) }, false);
+        finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "Sent, but not confirmed yet. Check Activity in PQ Wallet before trying again.", { userOpHash: sent.userOpHash }) }, false);
       }
       return sent;
     },

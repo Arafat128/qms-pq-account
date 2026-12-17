@@ -158,7 +158,7 @@ export interface DappRequestView {
   walletConnect: WcInfoView | null;
 }
 /**
- * verify: Reown Verify's verdict on the app's domain. chains / methods: what the app asked for; QMS Wallet grants only
+ * verify: Reown Verify's verdict on the app's domain. chains / methods: what the app asked for; PQ Wallet grants only
  * eip155:19480 and eth_sendTransaction.
  */
 export interface WcInfoView {

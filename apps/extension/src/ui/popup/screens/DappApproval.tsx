@@ -15,7 +15,7 @@ const VERIFY: Record<WcInfoView["verify"], { label: string; tone: "ok" | "warn" 
   verified: { label: "Verified", tone: "ok", text: "WalletConnect Verify confirmed this app runs on the domain shown." },
   unverified: { label: "Unverified", tone: "warn", text: "WalletConnect Verify couldn't check this domain. Make sure you opened the app yourself." },
   mismatch: { label: "Domain mismatch", tone: "danger", text: "The app's domain doesn't match where the request came from. This is a common phishing sign." },
-  scam: { label: "Known scam", tone: "danger", text: "This domain is on WalletConnect's scam list. QMS Wallet won't connect it." },
+  scam: { label: "Known scam", tone: "danger", text: "This domain is on WalletConnect's scam list. PQ Wallet won't connect it." },
 };
 
 export function VerifyBadge({ wc }: { wc: WcInfoView }) {
@@ -157,7 +157,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
       </div>
       {isCall && (
         <Notice tone="warn" title="Contract call" icon="alert">
-          <span data-testid="dapp-calldata">This calls a contract function ({tx.selector}) with {tx.dataBytes} bytes of data. QMS Wallet can't decode it, so approve only if you trust this site.</span>
+          <span data-testid="dapp-calldata">This calls a contract function ({tx.selector}) with {tx.dataBytes} bytes of data. PQ Wallet can't decode it, so approve only if you trust this site.</span>
           <details><summary>Show data</summary><code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code></details>
         </Notice>
       )}

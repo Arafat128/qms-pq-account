@@ -33,7 +33,7 @@ export function wcInfo(m: { name: string; url: string; icon?: string | null; des
 export function checkWcRequest(m: Pick<WcRequestMsg, "chainId" | "method" | "params" | "accounts">) {
   if (m.chainId !== WC_CHAIN) throw new ProviderError(RPC_ERR.UNKNOWN_CHAIN, ONLY_QMS);
   if (SIGN_METHODS.has(m.method)) throw new ProviderError(RPC_ERR.UNSUPPORTED, SIGNING_DISABLED);
-  if (m.method !== "eth_sendTransaction") throw new ProviderError(RPC_ERR.UNSUPPORTED, "QMS Wallet doesn't support " + String(m.method).slice(0, 64));
+  if (m.method !== "eth_sendTransaction") throw new ProviderError(RPC_ERR.UNSUPPORTED, "PQ Wallet doesn't support " + String(m.method).slice(0, 64));
   const from = sessionAddress(m.accounts);
   if (!from) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This session has no QMS Testnet 2 account");
   return parseDappTx(m.params, from);
@@ -78,7 +78,7 @@ export function createWcHost(deps: WcHostDeps) {
 
   async function onProposal(m: WcProposalMsg): Promise<WcDecision> {
     const origin = wcOrigin(m.verify, m.url);
-    if (!origin) return { reject: "QMS Wallet couldn't confirm this app's website" };
+    if (!origin) return { reject: "PQ Wallet couldn't confirm this app's website" };
     const pre = planSession(m.required, m.optional, null);
     if (!pre.ok) return { reject: pre.message };
     const info = wcInfo(m, pre.requestedChains, pre.requestedMethods);
@@ -97,7 +97,7 @@ export function createWcHost(deps: WcHostDeps) {
     try {
       const tx = checkWcRequest(m);
       const origin = wcOrigin(m.verify, m.url);
-      if (!origin) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "QMS Wallet couldn't confirm this app's website");
+      if (!origin) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "PQ Wallet couldn't confirm this app's website");
       const known = sessions.find((s) => s.topic === m.topic);
       if (known && !sessionLive(known.expiry, now())) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This WalletConnect session expired");
       const hash = await deps.host.internal.sendTransaction(origin, tx, "walletconnect", wcInfo(m, [m.chainId], [m.method]));

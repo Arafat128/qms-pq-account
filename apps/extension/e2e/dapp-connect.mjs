@@ -73,7 +73,7 @@ try {
   await page.waitForFunction(() => window.__announced.length > 0, null, { timeout: 10000 }).catch(() => undefined);
   const disc = await page.evaluate(() => ({ announced: window.__announced, qms: typeof window.qmsEthereum?.request, eth: window.ethereum === window.qmsEthereum, chain: window.qmsEthereum?.chainId }));
   const info = disc.announced[0]?.info ?? {};
-  check("EIP-6963 announces QMS Wallet", info.rdns === "finance.qms.wallet" && info.name === "QMS Wallet" && /^data:image\/svg\+xml/.test(info.icon ?? "") && /^[0-9a-f-]{36}$/.test(info.uuid ?? "") && disc.announced[0]?.same === true, JSON.stringify({ rdns: info.rdns, name: info.name, n: disc.announced.length }));
+  check("EIP-6963 announces PQ Wallet", info.rdns === "finance.qms.wallet" && info.name === "PQ Wallet" && /^data:image\/svg\+xml/.test(info.icon ?? "") && /^[0-9a-f-]{36}$/.test(info.uuid ?? "") && disc.announced[0]?.same === true, JSON.stringify({ rdns: info.rdns, name: info.name, n: disc.announced.length }));
   check("window.qmsEthereum is injected (and window.ethereum when no other wallet)", disc.qms === "function" && disc.eth === true && disc.chain === "0x4c18");
   await page.evaluate(() => window.__watch());
 

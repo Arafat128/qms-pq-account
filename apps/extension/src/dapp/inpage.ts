@@ -58,7 +58,7 @@ type Listener = (...args: unknown[]) => void;
     if (d.event === "hello") setAccounts((d.data as { accounts?: unknown } | undefined)?.accounts);
     else if (d.event === "accountsChanged") setAccounts(d.data);
     else if (d.event === "chainChanged") emit("chainChanged", CHAIN);
-    else if (d.event === "disconnect") emit("disconnect", new ProviderRpcError(4900, "Disconnected from QMS Wallet"));
+    else if (d.event === "disconnect") emit("disconnect", new ProviderRpcError(4900, "Disconnected from PQ Wallet"));
   });
 
   const request = (args: unknown): Promise<unknown> => {
@@ -113,8 +113,8 @@ type Listener = (...args: unknown[]) => void;
     try { Object.defineProperty(window, "ethereum", { value: provider, writable: true, configurable: true, enumerable: false }); } catch { /* another wallet owns it */ }
   }
 
-  // EIP-6963: announce QMS Wallet next to any other installed wallets.
-  const info = Object.freeze({ uuid: "6f1f3c1e-4b9a-4c55-9a0e-5d1a2b3c4d5e", name: "QMS Wallet", icon: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2M1Y2ZmIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMjJkM2VlIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9Ijk2IiBoZWlnaHQ9Ijk2IiByeD0iMjIiIGZpbGw9IiMwYjEwMjAiLz48Y2lyY2xlIGN4PSI0OCIgY3k9IjQ4IiByPSIyNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ1cmwoI2cpIiBzdHJva2Utd2lkdGg9IjgiLz48cGF0aCBkPSJNNjAgNjBsMTQgMTQiIHN0cm9rZT0idXJsKCNnKSIgc3Ryb2tlLXdpZHRoPSI4IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48Y2lyY2xlIGN4PSI0OCIgY3k9IjQ4IiByPSI3IiBmaWxsPSIjMjJkM2VlIi8+PC9zdmc+", rdns: "finance.qms.wallet" });
+  // EIP-6963: announce PQ Wallet next to any other installed wallets.
+  const info = Object.freeze({ uuid: "6f1f3c1e-4b9a-4c55-9a0e-5d1a2b3c4d5e", name: "PQ Wallet", icon: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2M1Y2ZmIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMjJkM2VlIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9Ijk2IiBoZWlnaHQ9Ijk2IiByeD0iMjIiIGZpbGw9IiMwYjEwMjAiLz48Y2lyY2xlIGN4PSI0OCIgY3k9IjQ4IiByPSIyNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ1cmwoI2cpIiBzdHJva2Utd2lkdGg9IjgiLz48cGF0aCBkPSJNNjAgNjBsMTQgMTQiIHN0cm9rZT0idXJsKCNnKSIgc3Ryb2tlLXdpZHRoPSI4IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48Y2lyY2xlIGN4PSI0OCIgY3k9IjQ4IiByPSI3IiBmaWxsPSIjMjJkM2VlIi8+PC9zdmc+", rdns: "finance.qms.wallet" });
   const detail = Object.freeze({ info, provider });
   const announce = () => { window.dispatchEvent(new CustomEvent("eip6963:announceProvider", { detail })); };
   window.addEventListener("eip6963:requestProvider", announce);
