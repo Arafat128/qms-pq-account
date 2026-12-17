@@ -34,6 +34,8 @@ contract V2Handler is Test {
     uint16 public mUsed;
     uint8 public mPending; // key index + 1, 0 = none
     uint48 public mPendingAfter;
+    /// R5: one included finalize per proposal; a later finalize of the same proposal is rejected in validation.
+    bool internal mFinalizeTried;
     bool[3] internal mRetired;
 
     uint256 public violations;
@@ -204,6 +206,7 @@ contract V2Handler is Test {
         if (!expectOk) violate("bad proposal validated");
         spendLeaf(cls);
         (mPending, mPendingAfter) = (k + 1, 0);
+        mFinalizeTried = false;
         // exec = false models an execution phase that never ran (for example out of gas)
         if (exec) {
             account.proposeKeyRotation(keyI[k], keyRoot[k]);
@@ -225,6 +228,7 @@ contract V2Handler is Test {
         if (!expectOk) violate("cancel without pending validated");
         spendLeaf(cls);
         (mPending, mPendingAfter) = (0, 0);
+        mFinalizeTried = false;
         if (exec) account.cancelKeyRotation();
     }
 
@@ -270,6 +274,7 @@ contract V2Handler is Test {
             if (block.timestamp < mPendingAfter) violate("rotation took effect early");
             mRetired[mActive] = true;
             (mActive, mEpoch, mUsed, mPending, mPendingAfter) = (k, mEpoch + 1, 1, 0, 0);
+            mFinalizeTried = false;
             (usedNormal, usedPropose, usedCancelOnly) = (1, 0, 0);
             successfulRotations++;
         } catch {
@@ -316,8 +321,12 @@ contract V2Handler is Test {
             if (vd != 0) violate("valid op from the active key rejected");
             spendLeaf(0);
             acceptedSignatures++;
+        } else if (epochOff == 1 && mPending == k + 1 && mPendingAfter != 0 && sigOk && fin && mFinalizeTried) {
+            // R5: only the first finalize of a proposal validates; a later one must be rejected.
+            if (vd != 1) violate("second finalize of the same proposal validated");
         } else if (epochOff == 1 && mPending == k + 1 && mPendingAfter != 0 && sigOk && fin) {
             if (uint160(vd) != 0) violate("pending key activation rejected");
+            else mFinalizeTried = true;
             if (uint48(vd >> 208) < mPendingAfter) violate("pending key valid before executeAfter");
             if (uint48(vd >> 160) != 0) violate("unexpected validUntil");
             acceptedSignatures++;
