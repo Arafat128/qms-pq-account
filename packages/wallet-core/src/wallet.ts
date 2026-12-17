@@ -524,11 +524,13 @@ export class WalletCore {
   private async persistVault(): Promise<void> {
     const s = this.session();
     await withLock("vault", async () => {
+      if (this.s !== s) fail("LOCKED", "wallet is locked");
       const head = { ...s.head, meta: { ...s.head.meta, writeCounter: s.head.meta.writeCounter + 1, updatedAt: now() } };
       const pt = encodeVault(s.data);
       try {
         const env = await sealData(head, s.dek, pt);
         const raw = serializeEnvelope(env);
+        if (this.s !== s) fail("LOCKED", "wallet is locked");
         await this.storage.set(STORAGE_KEYS.vault, raw);
         if ((await this.storage.get(STORAGE_KEYS.vault)) !== raw) fail("CONCURRENT_WRITE", "vault write could not be confirmed");
         s.head = head;
@@ -582,6 +584,7 @@ export class WalletCore {
     const s = this.session();
     const n = appName(name);
     const raw = await this.storage.get(STORAGE_KEYS.app(n));
+    if (this.s !== s) fail("LOCKED", "wallet is locked");
     return raw ? openAppData(s.dek, n, raw) : null;
   }
 
@@ -607,8 +610,15 @@ export class WalletCore {
     const s = this.session();
     return withLock("app:" + RECOVERY_RECORD, async () => {
       if (await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD))) fail("INVALID_INPUT", "this wallet already has a recovery phrase");
+      // W1-01: lock() wipes s.dek in place; seal with a copy and refuse to write once the session is gone.
+      if (this.s !== s) fail("LOCKED", "wallet is locked");
+      const dek = s.dek.slice();
       const words = newRecoveryPhrase();
-      await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), await sealAppData(s.dek, RECOVERY_RECORD, words));
+      try {
+        const sealed = await sealAppData(dek, RECOVERY_RECORD, words);
+        if (this.s !== s) fail("LOCKED", "wallet is locked");
+        await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), sealed);
+      } finally { zeroize(dek); }
       return words;
     });
   }
@@ -617,6 +627,7 @@ export class WalletCore {
     const s = this.session();
     const raw = await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD));
     if (!raw) return null;
+    if (this.s !== s) fail("LOCKED", "wallet is locked");
     const p = normalizeRecoveryPhrase(await openAppData(s.dek, RECOVERY_RECORD, raw));
     if (!p) fail("CORRUPTED", "the stored recovery phrase is invalid");
     return p;
@@ -626,7 +637,14 @@ export class WalletCore {
     const s = this.session();
     await withLock("app:" + RECOVERY_RECORD, async () => {
       if (await this.storage.get(STORAGE_KEYS.app(RECOVERY_RECORD))) return;
-      await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), await sealAppData(s.dek, RECOVERY_RECORD, phrase));
+      // W1-01: never seal under a dek that lock() zeroized while this waited on storage.
+      if (this.s !== s) fail("LOCKED", "wallet is locked");
+      const dek = s.dek.slice();
+      try {
+        const sealed = await sealAppData(dek, RECOVERY_RECORD, phrase);
+        if (this.s !== s) fail("LOCKED", "wallet is locked");
+        await this.storage.set(STORAGE_KEYS.app(RECOVERY_RECORD), sealed);
+      } finally { zeroize(dek); }
     });
   }
 
@@ -1511,6 +1529,7 @@ export class WalletCore {
     const raw = await this.storage.get(STORAGE_KEYS.app(n));
     if (!raw) return [];
     const corrupted = (): never => fail("CORRUPTED", "the pending-send record of " + account + " failed authentication, so sends that may still land cannot be counted; nothing was signed. If none can still land, clear it with releasePendingSends");
+    if (this.s !== s) fail("LOCKED", "wallet is locked");
     let text: string;
     try { text = await openAppData(s.dek, n, raw); } catch { return corrupted(); }
     return decodeLedger(text) ?? corrupted();
@@ -2464,8 +2483,8 @@ export class WalletCore {
     if (typeof blob !== "string" || typeof secret !== "string") fail("INVALID_INPUT", "backup and recovery phrase must be strings");
     if (opts.password !== undefined && typeof opts.password !== "string") fail("INVALID_INPUT", "password must be a string");
     // A 12-word recovery phrase is matched however it was typed (case, spacing); anything else is a legacy passphrase.
-    const phrase = normalizeRecoveryPhrase(secret);
-    const pass = phrase ?? secret;
+    let phrase = normalizeRecoveryPhrase(secret);
+    let pass = phrase ?? secret;
     const asBackupError = (e: unknown): never => {
       if (e instanceof CoreError && (e.code === "CORRUPTED" || e.code === "BAD_PASSPHRASE")) throw new CoreError("BAD_BACKUP", "backup rejected: " + e.message);
       throw e;
@@ -2485,7 +2504,21 @@ export class WalletCore {
         if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "backup belongs to another chain");
         backup = decodeVault(plaintext, { allowLeaves: true });
       } finally { zeroize(plaintext); }
-    } catch (e) { return asBackupError(e); }
+    } catch (e) {
+      // W1-02: older builds sealed with the passphrase as typed. A legacy passphrase that happens to be a valid
+      // 12-word phrase with capitals fails as the lower-cased phrase; retry it as typed before rejecting.
+      if (!phrase || secret === phrase) return asBackupError(e);
+      try {
+        const { envelope, dek, plaintext } = await openWithPass(blob, "qms-pq-backup", secret, this.onKdfProgress);
+        zeroize(dek);
+        try {
+          if (envelope.meta.chainId !== this.chainId) fail("CORRUPTED", "backup belongs to another chain");
+          backup = decodeVault(plaintext, { allowLeaves: true });
+        } finally { zeroize(plaintext); }
+        phrase = null;
+        pass = secret;
+      } catch (e2) { return asBackupError(e2); }
+    }
     const backupLedgers = new Map<Address, PendingCharge[]>();
     for (const [addr, items] of Object.entries(backup.pending ?? {})) {
       const list = decodeLedger(JSON.stringify({ v: 1, items }));

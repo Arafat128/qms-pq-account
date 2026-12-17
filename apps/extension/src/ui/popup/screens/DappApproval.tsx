@@ -188,7 +188,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
       <div className="card tight">
         <Row k="From" v={req.account?.label ?? "…"} />
         <div className="row col"><span className="row-k">{knownToken ? knownToken.symbol + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
-        {erc20 && <Row k={erc20.kind === "approve" ? "Spender" : "Recipient"} v={shortAddress(erc20.target)} mono />}
+        {erc20 && <div className="row col"><span className="row-k">{erc20.kind === "approve" ? "Spender" : "Recipient"}</span><span data-testid="dapp-tx-spender"><AddressBlock address={erc20.target} /></span></div>}
       </div>
       {isCall && (
         <Notice tone="warn" title={erc20 && knownToken ? (erc20.kind === "approve" ? "Token spending approval" : "Token transfer") : "Contract call"} icon="alert">

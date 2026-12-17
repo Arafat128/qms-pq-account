@@ -1,7 +1,7 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
-import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, type TokenInfo } from "../shared/tokens";
+import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, type TokenInfo } from "../shared/tokens";
 import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
@@ -328,6 +328,10 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
     : fundsProblem === "insufficient"
       ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
       : 0n;
+  // The ERC-20 spender / recipient inside approve/transfer calldata gets the same look-alike check as tx.to.
+  const erc20 = decodeErc20Call(data);
+  const spender = erc20?.target.toLowerCase() ?? null;
+  const spenderLookalike = !!spender && !known.includes(spender) && !own.includes(spender) && isLookalike(spender, [...known, ...own]);
   const reviewId = randomHex(16);
   const expiresAt = Date.now() + REVIEW_TTL_MS;
   reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
@@ -336,7 +340,7 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
     valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
     totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
     deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
-    warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: !self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own]) },
+    warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: (!self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own])) || spenderLookalike },
   };
 
 }

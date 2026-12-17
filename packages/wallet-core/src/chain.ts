@@ -288,9 +288,10 @@ export class JsonRpc {
       if (chunk.length > 1 && errs.some((m) => BATCH_TOO_BIG.test(m))) {
         const said = /(\d+)/.exec(errs.find((m) => BATCH_TOO_BIG.test(m)) ?? "");
         const limit = said && Number(said[1]) >= 1 && Number(said[1]) < chunk.length ? Number(said[1]) : Math.ceil(chunk.length / 2);
-        this.maxBatch = Math.max(1, Math.min(this.maxBatch, limit));
+        const step = Math.max(1, Math.min(this.maxBatch, limit));
+        this.maxBatch = step;
         const parts: T[] = [];
-        for (let k = 0; k < chunk.length; k += this.maxBatch) parts.push(...await this.batchOnce<T>(chunk.slice(k, k + this.maxBatch), deadline));
+        for (let k = 0; k < chunk.length; k += step) parts.push(...await this.batchOnce<T>(chunk.slice(k, k + step), deadline));
         return parts;
       }
       if (res.ok && Array.isArray(j) && j.length === chunk.length && j.every((r) => r && r.error === undefined && r.result !== undefined)) {
@@ -542,23 +543,21 @@ export class RpcChainReader implements ChainReader {
     const c = this.landedCache.get(key);
     let logs: LandedUserOp[] = [];
     let from = 0n;
-    if (c && c.scannedTo <= latest) {
-      const b = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
+    if (c) {
+      const b = c.scannedTo <= latest ? await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]) : null;
       if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
+      else { this.landedCache.delete(key); this.deployFloor.delete(key); }
     }
     if (from === 0n && latest > 1_000n) {
       const floor = await this.findDeployFloor(account, latest);
-      if (floor === null) {
-        this.landedCache.set(key, { scannedTo: latest, scannedHash: String(head.hash).toLowerCase(), logs: [] });
-        return [];
-      }
-      from = floor;
+      from = floor === null ? latest + 1n : floor;
     }
     if (from <= latest) logs.push(...await this.logsIn(account, from, latest));
     // R5: the scanned head must still be canonical, or the logs may mix two forks.
     const at = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
     if (!at || String(at.hash).toLowerCase() !== String(head.hash).toLowerCase()) {
       this.landedCache.delete(key);
+      this.deployFloor.delete(key);
       throw new LogScanError("the chain reorganised while its logs were read; try again", -1n);
     }
     this.landedCache.set(key, { scannedTo: latest, scannedHash: String(at.hash).toLowerCase(), logs });
@@ -756,18 +755,18 @@ export class RpcChainReader implements ChainReader {
   }
 
   async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint; pendingLimit?: bigint; pendingExecuteAfter?: number }> {
-    const [l, r, p] = await this.rpc.batch<Hex>([
+    const [l, r] = await this.rpc.batch<Hex>([
       this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "dailyLimit" })),
       this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "remainingToday" })),
-      this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "pendingDailyLimit" })),
     ]);
     let pendingVal: bigint | undefined, execAfter = 0;
-    if (typeof p === "string" && p.length >= 2 + 128) {
-      try {
+    try {
+      const p = await this.rpc.call<Hex>("eth_call", [{ to: account, data: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "pendingDailyLimit" }) }, "latest"]);
+      if (typeof p === "string" && p.length >= 2 + 128) {
         const [pv, pa] = decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "pendingDailyLimit", data: p }) as readonly [bigint, number | bigint];
         pendingVal = pv; execAfter = Number(pa);
-      } catch { /* older account version without pendingDailyLimit */ }
-    }
+      }
+    } catch { /* older account version without pendingDailyLimit */ }
     return {
       dailyLimit: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "dailyLimit", data: l }) as bigint,
       remainingToday: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "remainingToday", data: r }) as bigint,
