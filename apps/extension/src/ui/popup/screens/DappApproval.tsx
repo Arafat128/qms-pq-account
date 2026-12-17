@@ -1,0 +1,179 @@
+import { useCallback, useEffect, useState } from "react";
+import type { DappRequestView, ReviewView, SentView } from "../../../shared/messages";
+import { CHAIN_ID, txUrl } from "../../../shared/constants";
+import { formatUnits, shortHash } from "../../../shared/validate";
+import { api, ApiError, errorText } from "../../api";
+import { Icon } from "../../components/Icon";
+import { AddressBlock, Button, Notice, Row } from "../../components/ui";
+import { useNow } from "../../hooks";
+import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
+
+const closeWindow = () => window.close();
+const DATA_PREVIEW_BYTES = 512;
+
+export function SiteCard({ req }: { req: DappRequestView }) {
+  return (
+    <div className="card tight dapp-site" data-testid="dapp-site">
+      <span className="eyebrow">{req.source === "walletconnect" ? "App via WalletConnect" : "Website"}</span>
+      <strong className="mono dapp-origin" data-testid="dapp-origin">{req.origin}</strong>
+      <span className="micro">{req.source === "site" ? "Address checked by your browser, not by the site." : "Domain reported by the app and checked by WalletConnect Verify."}</span>
+    </div>
+  );
+}
+
+export function DappApproval({ requestId }: { requestId: string }) {
+  const [req, setReq] = useState<DappRequestView | null>(null);
+  const [gone, setGone] = useState<string | null>(null);
+  useEffect(() => {
+    api({ type: "dappGetRequest", requestId }).then((v) => {
+      if (v.done && v.kind === "connect") { closeWindow(); return; }
+      setReq(v);
+    }, (e) => setGone(errorText(e)));
+  }, [requestId]);
+  if (gone) {
+    return (
+      <div className="screen stack" data-testid="dapp-gone">
+        <Notice tone="warn" title="Request closed">{gone}</Notice>
+        <Button onClick={closeWindow}>Close</Button>
+      </div>
+    );
+  }
+  if (!req) return <div className="screen stack"><p className="micro center-text">Loading request…</p></div>;
+  return req.kind === "connect" ? <ConnectApproval req={req} /> : <TxApproval req={req} />;
+}
+
+const reject = async (requestId: string) => {
+  await api({ type: "dappReject", requestId }).catch(() => undefined);
+  closeWindow();
+};
+
+function ConnectApproval({ req }: { req: DappRequestView }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const approve = async () => {
+    setBusy(true); setError(null);
+    try { await api({ type: "dappApprove", requestId: req.requestId }); closeWindow(); }
+    catch (e) { setError(errorText(e)); setBusy(false); }
+  };
+  return (
+    <div className="screen stack" data-testid="dapp-connect">
+      <div className="screen-head"><h2>Connect to this site?</h2></div>
+      <SiteCard req={req} />
+      <div className="card tight">
+        <Row k="Account" v={req.account?.label ?? "…"} />
+        {req.account && <div className="row col"><span className="row-k">Address the site will see</span><AddressBlock address={req.account.address} /></div>}
+        <Row k="Network" v={"QMS Testnet 2 · " + CHAIN_ID} />
+      </div>
+      <Notice tone="info" title="What this allows" icon="shield">
+        The site can see this address and ask you to approve transactions. Nothing is sent without your approval each time. Message signing stays off.
+      </Notice>
+      <p className="micro">Access lasts 7 days. Disconnect any time in Settings, Connected sites.</p>
+      {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
+      <div className="grow" />
+      <div className="btn-row">
+        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+        <Button icon="check" busy={busy} onClick={approve} data-testid="dapp-approve">Connect</Button>
+      </div>
+    </div>
+  );
+}
+
+function TxApproval({ req }: { req: DappRequestView }) {
+  const tx = req.tx!;
+  const [review, setReview] = useState<ReviewView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState<SentView | null>(null);
+  const [ack, setAck] = useState(false);
+  const now = useNow();
+
+  const load = useCallback(async () => {
+    setLoading(true); setError(null); setCode("");
+    try { setReview(await api({ type: "dappReviewTx", requestId: req.requestId })); setAck(false); }
+    catch (e) { setReview(null); setError(errorText(e)); setCode(e instanceof ApiError ? e.code : ""); }
+    finally { setLoading(false); }
+  }, [req.requestId]);
+  useEffect(() => { void load(); }, [load]);
+
+  const confirm = async () => {
+    if (!review) return;
+    setBusy(true); setError(null);
+    try { setSent(await api({ type: "dappSendTx", requestId: req.requestId, reviewId: review.reviewId })); }
+    catch (e) { setReview(null); setError(errorText(e)); setCode(e instanceof ApiError ? e.code : ""); }
+    finally { setBusy(false); }
+  };
+
+  if (sent) {
+    return (
+      <div className="screen stack" data-testid="dapp-sent">
+        <div className="success-badge"><Icon name="check" size={34} /></div>
+        <h2 className="center-text">{sent.status === "included" ? "Confirmed on chain" : sent.status === "reverted" ? "Included, but the call failed" : "Waiting for inclusion"}</h2>
+        <p className="lead center-text">Signed with LMS key #{sent.leaf}. The site has been told the result.</p>
+        {sent.status === "pending" && <Notice tone="warn" title="Not confirmed yet">{sent.warning ?? "Check Activity before trying again, so you don't pay twice."}</Notice>}
+        <div className="card tight">
+          {sent.txHash && <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />}
+          <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />
+        </div>
+        <div className="grow" />
+        <Button onClick={closeWindow} data-testid="dapp-done">Done</Button>
+      </div>
+    );
+  }
+
+  const isCall = tx.dataBytes > 0;
+  const needsAck = !!review && (isCall || review.warnings.newRecipient || review.warnings.lookalike);
+  const secs = review ? Math.max(0, Math.ceil((review.expiresAt - now) / 1000)) : 0;
+  const expired = !!review && secs === 0;
+  const funds = review ? fundsNotice(review) : null;
+  const preview = tx.data.slice(0, 2 + DATA_PREVIEW_BYTES * 2);
+
+  return (
+    <div className="screen stack" data-testid="dapp-tx">
+      <div className="screen-head"><h2>Transaction request</h2></div>
+      <SiteCard req={req} />
+      <div className="review-amount">
+        <span className="eyebrow">You send</span>
+        <div className="big-amt" data-testid="dapp-tx-value">{formatUnits(BigInt(tx.valueWei), 18)}<span className="unit">QMS</span></div>
+      </div>
+      <div className="card tight">
+        <Row k="From" v={req.account?.label ?? "…"} />
+        <div className="row col"><span className="row-k">To</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
+      </div>
+      {isCall && (
+        <Notice tone="warn" title="Contract call" icon="alert">
+          <span data-testid="dapp-calldata">This calls a contract function ({tx.selector}) with {tx.dataBytes} bytes of data. QMS Wallet can't decode it, so approve only if you trust this site.</span>
+          <details><summary>Show data</summary><code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code></details>
+        </Notice>
+      )}
+      {review?.warnings.lookalike && <Notice tone="danger" title="Look-alike address" icon="alert">{LOOKALIKE_WARNING}</Notice>}
+      {review?.warnings.newRecipient && !isCall && <Notice tone="warn" title="New recipient" icon="alert">You haven't sent to this address before. Check it against a trusted source.</Notice>}
+      {review && (
+        <div className="card tight">
+          <Row k="Network fee (max)" v={formatUnits(BigInt(review.feeWei), 6) + " QMS"} mono />
+          <Row k="Signature" v={"LMS one-time key #" + review.nextLeaf} />
+          <div className="divider" />
+          <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 6)} QMS</strong>} mono />
+        </div>
+      )}
+      {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
+      {loading && <p className="micro" data-testid="dapp-checking">Checking the transaction…</p>}
+      {error && <p className="err" role="alert" data-testid="dapp-error" data-code={code}>{error}</p>}
+      {needsAck && (
+        <label className="check" data-testid="dapp-ack">
+          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+          <span>{isCall ? "I trust this site and want to run this contract call" : "I've checked this address"}</span>
+        </label>
+      )}
+      <div className="grow" />
+      <div className="btn-row">
+        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+        {review && !expired
+          ? <Button icon="key" busy={busy} disabled={(needsAck && !ack) || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
+          : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
+      </div>
+      {review && <p className="micro center-text">{expired ? "This review expired. Check again for a fresh quote." : "This review is valid for " + secs + "s."}</p>}
+    </div>
+  );
+}

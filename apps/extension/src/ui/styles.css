@@ -300,3 +300,12 @@ body.page { min-height: 100vh; }
 .tips div { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; color: var(--muted); padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: rgba(4, 8, 20, 0.4); }
 .tips svg { color: var(--mint); flex: none; margin-top: 2px; }
 @media (max-width: 620px) { .features { grid-template-columns: 1fr; } .panel { padding: 22px; } .display { font-size: 28px; } .stepper li span:last-child { display: none; } }
+
+/* Site connections */
+.dapp-site { display: flex; flex-direction: column; gap: 3px; }
+.dapp-origin { font-size: 13px; word-break: break-all; }
+.dapp-data { display: block; margin-top: 6px; max-height: 120px; overflow: auto; word-break: break-all; font-size: 10.5px; }
+.site-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.site-row:last-of-type { border-bottom: 0; }
+.site-row > button { flex: none; width: auto; padding-inline: 12px; }
+.site-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; word-break: break-all; font-size: 12.5px; }

@@ -8,6 +8,20 @@ import { checkManifestCsp, scanCode } from "./buildGuard";
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
+/** Entries the manifest names directly. inpage and content load as classic scripts, so they must be self-contained. */
+const FIXED_ENTRIES = new Set(["background", "inpage", "content"]);
+const CLASSIC_SCRIPTS = new Set(["inpage.js", "content.js"]);
+const selfContained = (): Plugin => ({
+  name: "qms-self-contained-content-scripts",
+  apply: "build",
+  generateBundle(_, bundle) {
+    for (const f of Object.values(bundle)) {
+      if (f.type !== "chunk" || !CLASSIC_SCRIPTS.has(f.fileName)) continue;
+      if (f.imports.length || f.dynamicImports.length || f.exports.length || /^\s*(?:import|export)\b/m.test(f.code)) this.error(f.fileName + " must be a self-contained classic script (no imports or exports)");
+    }
+  },
+});
+
 // QMS-03: a production build must never contain a mock wallet core. Fails the build if one is imported or bundled.
 const MOCK = /mock(wallet)?core/i;
 const noMockCore = (): Plugin => ({
@@ -51,7 +65,7 @@ const noRemoteCode = (): Plugin => ({
 });
 
 export default defineConfig({
-  plugins: [react(), noMockCore(), noRemoteCode()],
+  plugins: [react(), noMockCore(), noRemoteCode(), selfContained()],
   base: "/",
   build: {
     outDir: "dist",
@@ -65,9 +79,11 @@ export default defineConfig({
         popup: here("./popup.html"),
         onboarding: here("./onboarding.html"),
         background: here("./src/background/index.ts"),
+        inpage: here("./src/dapp/inpage.ts"),
+        content: here("./src/dapp/content.ts"),
       },
       output: {
-        entryFileNames: (c) => (c.name === "background" ? "background.js" : "assets/[name]-[hash].js"),
+        entryFileNames: (c) => (FIXED_ENTRIES.has(c.name) ? c.name + ".js" : "assets/[name]-[hash].js"),
         chunkFileNames: "assets/[name]-[hash].js",
         assetFileNames: "assets/[name]-[hash][extname]",
       },

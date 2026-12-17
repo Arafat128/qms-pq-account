@@ -5,13 +5,15 @@ import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wall
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView,
+  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView,
 } from "../shared/messages";
 import { isAcceptablePassphrase } from "../shared/passphrase";
 import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
+import { createDappHost, DappUserError } from "./dappHost";
+import { DAPP_PORT, type SiteGrant } from "../shared/dapp";
 import { createWatchChain, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
 import {
@@ -54,6 +56,8 @@ const onKdfProgress = (f: number) => {
   for (const p of kdfPorts) { try { p.postMessage({ kdf: f }); } catch { kdfPorts.delete(p); } }
 };
 chrome.runtime.onConnect.addListener((port) => {
+  // Sites reach the wallet only through this port, from the content-script bridge; dapp.onPort checks the sender.
+  if (port.name === DAPP_PORT) { dapp.onPort(port); return; }
   if (port.name !== KDF_PORT || !port.sender || !isTrustedSender(port.sender)) { port.disconnect(); return; }
   kdfPorts.add(port);
   port.onDisconnect.addListener(() => kdfPorts.delete(port));
@@ -122,6 +126,7 @@ async function lockNow() {
   clearTimeout(lockTimer);
   reviews.clear();
   core.lock();
+  dapp.onLock();
 }
 async function enforceIdle() {
   if (core.isLocked()) return;
@@ -278,6 +283,52 @@ async function checkedExtraUrls(raw: string[], main: string, kind: "rpc" | "bund
 // ---- handlers ----------------------------------------------------------------
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
+/** The review step behind the Send screen and site requests: same checks, quote and warnings. data "0x": a plain transfer. */
+async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promise<ReviewView> {
+  await adoptLandedRotations();
+  const id = await activeAccountId();
+  if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
+  const check = validateAddress(to);
+  if (!check.ok) throw new UserError("BAD_ADDRESS", check.error);
+  if (valueWei === null || (data === "0x" ? valueWei <= 0n : valueWei < 0n)) throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero");
+  const from = core.getAddress(id);
+  const [leaf, status, known] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id), knownRecipients()]);
+  if (leaf.mustRotate) throw new CoreError("KEYS_EXHAUSTED", "ordinary leaves used up");
+  if (status.rotation.phase === "foreign-pending" || status.rotation.phase === "foreign-half-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
+  if (!status.keyHeld) throw new CoreError("KEY_MISMATCH", "chain key not held");
+  const params: SendParams = { accountId: id, to: check.address, valueWei, data };
+  const [balance, quote, contract] = await Promise.all([
+    chain.getBalance(from).catch(() => null),
+    exclusive(() => core.estimate(params)),
+    chain.isContract(check.address).catch(() => false),
+  ]);
+  const lower = check.address.toLowerCase();
+  const own = core.listAccounts().map((a) => a.address.toLowerCase());
+  const self = lower === from.toLowerCase();
+  const total = valueWei + quote.maxCostWei;
+  // The core's prefund check is authoritative: it counts the EntryPoint deposit and this account's sends that may
+  // still land. The send itself runs the same check again before signing.
+  const fundsProblem = classifyPrefund(quote.prefund);
+  const insufficient = fundsProblem !== null;
+  // When short, the core's refusal does not report the held amount, so read the pending sends it counted.
+  const pendingHeldWei = quote.prefund.ok
+    ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei
+    : fundsProblem === "insufficient"
+      ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
+      : 0n;
+  const reviewId = randomHex(16);
+  const expiresAt = Date.now() + REVIEW_TTL_MS;
+  reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
+  return {
+    reviewId, from, fromLabel: labelOf(id), to: check.address,
+    valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
+    totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
+    deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
+    warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: !self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own]) },
+  };
+
+}
+
 const handlers: Handlers = {
   getState: () => stateView(),
 
@@ -365,48 +416,7 @@ const handlers: Handlers = {
   },
 
   async reviewSend({ to, amount }) {
-    await adoptLandedRotations();
-    const id = await activeAccountId();
-    if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
-    const check = validateAddress(to);
-    if (!check.ok) throw new UserError("BAD_ADDRESS", check.error);
-    const valueWei = parseAmount(amount);
-    if (valueWei === null || valueWei <= 0n) throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero");
-    const from = core.getAddress(id);
-    const [leaf, status, known] = await Promise.all([core.getLeafStatus(id), core.getAccountStatus(id), knownRecipients()]);
-    if (leaf.mustRotate) throw new CoreError("KEYS_EXHAUSTED", "ordinary leaves used up");
-    if (status.rotation.phase === "foreign-pending" || status.rotation.phase === "foreign-half-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
-    if (!status.keyHeld) throw new CoreError("KEY_MISMATCH", "chain key not held");
-    const params: SendParams = { accountId: id, to: check.address, valueWei, data: "0x" };
-    const [balance, quote, contract] = await Promise.all([
-      chain.getBalance(from).catch(() => null),
-      exclusive(() => core.estimate(params)),
-      chain.isContract(check.address).catch(() => false),
-    ]);
-    const lower = check.address.toLowerCase();
-    const own = core.listAccounts().map((a) => a.address.toLowerCase());
-    const self = lower === from.toLowerCase();
-    const total = valueWei + quote.maxCostWei;
-    // The core's prefund check is authoritative: it counts the EntryPoint deposit and this account's sends that may
-    // still land. The send itself runs the same check again before signing.
-    const fundsProblem = classifyPrefund(quote.prefund);
-    const insufficient = fundsProblem !== null;
-    // When short, the core's refusal does not report the held amount, so read the pending sends it counted.
-    const pendingHeldWei = quote.prefund.ok
-      ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei
-      : fundsProblem === "insufficient"
-        ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
-        : 0n;
-    const reviewId = randomHex(16);
-    const expiresAt = Date.now() + REVIEW_TTL_MS;
-    reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
-    return {
-      reviewId, from, fromLabel: labelOf(id), to: check.address,
-      valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
-      totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
-      deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
-      warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: !self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own]) },
-    };
+    return reviewCall(to, parseAmount(amount), "0x");
   },
 
   async send({ reviewId }) {
@@ -687,7 +697,34 @@ const handlers: Handlers = {
     touch();
     return { ...settings };
   },
+
+  // ---- sites (EIP-1193) ------------------------------------------------------
+  // Only the wallet's own pages send these. A site's request is answered only after one of them approves it here.
+  dappGetRequest: ({ requestId }) => dapp.view(requestId),
+  dappApprove: ({ requestId }) => dapp.approveConnect(requestId),
+  dappReject: ({ requestId }) => dapp.reject(requestId),
+  dappReviewTx: ({ requestId }) => dapp.reviewTx(requestId),
+  dappSendTx: ({ requestId, reviewId }) => dapp.sendTx(requestId, reviewId),
+  async listConnections() { return { sites: await dapp.listSites() }; },
+  disconnectSite: ({ origin }) => dapp.disconnectSite(origin),
+  disconnectAllSites: () => dapp.disconnectAllSites(),
 };
+
+const dapp = createDappHost({
+  isLocked: () => core.isLocked(),
+  async activeAccount() {
+    if (core.isLocked()) return null;
+    const id = await activeAccountId();
+    return { address: core.getAddress(id), label: labelOf(id) };
+  },
+  readSites: () => readSealed<SiteGrant[]>("dapp-sites", []),
+  writeSites: (sites) => core.putAppData("dapp-sites", JSON.stringify(sites)),
+  reviewCall: (tx) => reviewCall(tx.to, tx.valueWei, tx.data),
+  // The exact send path of the Send screen: backup gate, review expiry, funds and every R5 safety check, no override.
+  send: (reviewId) => handlers.send({ type: "send", reviewId }),
+  rpcUrl: () => settings.rpcUrl,
+});
+chrome.windows?.onRemoved?.addListener((windowId) => dapp.onWindowRemoved(windowId));
 
 
 // ---- R-01 security watch ------------------------------------------------------
@@ -1037,18 +1074,22 @@ chrome.notifications.onClicked.addListener((nid) => {
 });
 
 // Passive reads (polling) never count as activity for the auto-lock.
-const PASSIVE = new Set<Request["type"]>(["getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity", "getPendingSends", "getForeignLeafAlert"]);
+const PASSIVE = new Set<Request["type"]>(["dappGetRequest", "listConnections", "getState", "getAccountView", "getActivity", "listAccounts", "getSettings", "getRotation", "getSecurityAlerts", "checkSecurity", "getPendingSends", "getForeignLeafAlert"]);
+
+/** After these, connected sites get accountsChanged (the active account changed, or the wallet locked or unlocked). */
+const ACCOUNT_EVENTS = new Set<Request["type"]>(["unlock", "lock", "switchAccount", "createAccount", "createVault", "importBackup"]);
 
 async function handle(req: Request): Promise<unknown> {
   await ready;
   await enforceIdle();
   const result = await (handlers[req.type] as (r: Request) => Promise<unknown>)(req);
   if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
+  if (ACCOUNT_EVENTS.has(req.type)) void dapp.notifyAccounts();
   return result;
 }
 
 function toError(e: unknown): Response {
-  if (e instanceof UserError) return { ok: false, code: e.code, error: e.message };
+  if (e instanceof UserError || e instanceof DappUserError) return { ok: false, code: e.code, error: e.message };
   if (e instanceof CoreError) { const d = describeCoreError(e.code, e.message); return { ok: false, code: d.code, error: d.message }; }
   return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again." };
 }

@@ -31,7 +31,15 @@ export type Request =
   | { type: "getPendingSends" }
   | { type: "releasePendingSends"; confirm: true }
   | { type: "getForeignLeafAlert" }
-  | { type: "acknowledgeForeignLeaves"; leaves: number[]; confirm: true };
+  | { type: "acknowledgeForeignLeaves"; leaves: number[]; confirm: true }
+  | { type: "dappGetRequest"; requestId: string }
+  | { type: "dappApprove"; requestId: string }
+  | { type: "dappReject"; requestId: string }
+  | { type: "dappReviewTx"; requestId: string }
+  | { type: "dappSendTx"; requestId: string; reviewId: string }
+  | { type: "listConnections" }
+  | { type: "disconnectSite"; origin: string }
+  | { type: "disconnectAllSites" };
 
 export type RequestType = Request["type"];
 
@@ -135,6 +143,19 @@ export interface SecurityAlertsView { alerts: SecurityAlertView[]; checkedAt: nu
  */
 export interface SettingsView { autoLockMinutes: number; rpcUrl: string; bundlerUrl: string; watchAfterRestart: boolean; rpcFallbackUrls: string[]; bundlerUrls: string[] }
 
+/** A transaction a site asked the wallet to send. dataBytes > 0: it calls a contract (selector: its first 4 bytes). */
+export interface DappTxView { from: string | null; to: string; valueWei: string; data: string; dataBytes: number; selector: string | null }
+/**
+ * A site's request waiting for approval. origin is the browser-verified site origin (never page-supplied).
+ * done: already answered (the window can close).
+ */
+export interface DappRequestView {
+  requestId: string; kind: "connect" | "tx"; source: "site" | "walletconnect"; origin: string; createdAt: number; expiresAt: number;
+  account: { label: string; address: string } | null; tx: DappTxView | null; done: boolean;
+}
+export interface ConnectedSiteView { origin: string; connectedAt: number; expiresAt: number }
+export interface ConnectionsView { sites: ConnectedSiteView[] }
+
 export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
@@ -145,6 +166,8 @@ export interface ResponseMap {
   getSecurityAlerts: SecurityAlertsView; checkSecurity: SecurityAlertsView; dismissSecurityAlert: SecurityAlertsView; cancelRotationFor: RotationStepView;
   getPendingSends: PendingSendsView; releasePendingSends: { released: number };
   getForeignLeafAlert: ForeignLeafView; acknowledgeForeignLeaves: { cleared: number };
+  dappGetRequest: DappRequestView; dappApprove: null; dappReject: null; dappReviewTx: ReviewView; dappSendTx: SentView;
+  listConnections: ConnectionsView; disconnectSite: null; disconnectAllSites: null;
 }
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
@@ -160,6 +183,8 @@ const amount = str(1, 40, /^[0-9]+(\.[0-9]+)?$/);
 const reviewId = str(32, 32, /^[0-9a-f]+$/);
 const url = str(8, 200, /^https?:\/\/[^\s]+$/);
 const blob = str(2, 1_000_000);
+const requestId = str(32, 32, /^[0-9a-f]+$/);
+const origin = str(8, 200, /^https?:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/);
 const bool: Check = (v) => typeof v === "boolean";
 /** At most this many backup RPCs and extra bundlers each. */
 export const MAX_EXTRA_URLS = 3;
@@ -178,6 +203,14 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   releasePendingSends: { confirm: { check: (v) => v === true } },
   getForeignLeafAlert: {},
   acknowledgeForeignLeaves: { leaves: { check: leaves }, confirm: { check: (v) => v === true } },
+  dappGetRequest: { requestId: { check: requestId } },
+  dappApprove: { requestId: { check: requestId } },
+  dappReject: { requestId: { check: requestId } },
+  dappReviewTx: { requestId: { check: requestId } },
+  dappSendTx: { requestId: { check: requestId }, reviewId: { check: reviewId } },
+  listConnections: {},
+  disconnectSite: { origin: { check: origin } },
+  disconnectAllSites: {},
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },

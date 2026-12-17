@@ -40,7 +40,7 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
   vi.resetModules();
   const net = opts.restart?.net ?? new FakeNet();
   const hooks: Hooks = { leafScanError: null, accountReadError: null, landedReadError: null };
-  const listeners = { message: [] as Listener[], alarm: [] as Listener[], button: [] as Listener[], click: [] as Listener[], startup: [] as Listener[], installed: [] as Listener[], connect: [] as Listener[] };
+  const listeners = { message: [] as Listener[], alarm: [] as Listener[], button: [] as Listener[], click: [] as Listener[], startup: [] as Listener[], installed: [] as Listener[], connect: [] as Listener[], windowRemoved: [] as Listener[] };
   const alarms = new Map<string, { name: string; periodInMinutes?: number; delayInMinutes?: number }>();
   const badge = { text: "", color: "", title: "" };
   const notifications: { id: string; title: string; message: string }[] = [];
@@ -48,6 +48,7 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
   const local = opts.restart?.local ?? area(), session = area();
   const ev = (arr: Listener[]) => ({ addListener: (f: Listener) => arr.push(f) });
   const noop = { addListener: () => undefined };
+  const windows = { created: [] as string[], removed: [] as number[], next: 1 };
   (globalThis as any).chrome = {
     storage: { local, session },
     runtime: { id: "extid", getURL: (p: string) => "chrome-extension://extid/" + p, onConnect: ev(listeners.connect), onMessage: ev(listeners.message), onInstalled: ev(listeners.installed), onStartup: ev(listeners.startup) },
@@ -63,6 +64,11 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
     },
     permissions: { contains: async () => true },
     tabs: { create: async () => undefined },
+    windows: {
+      create: async (o: { url: string }) => { windows.created.push(o.url); return { id: windows.next++ }; },
+      remove: async (id: number) => { windows.removed.push(id); },
+      onRemoved: ev(listeners.windowRemoved),
+    },
     action: {
       openPopup: async () => undefined,
       setBadgeText: async (o: { text: string }) => { badge.text = o.text; },
@@ -184,5 +190,36 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
     await ok({ type: "confirmBackup" });
     return ok<any>({ type: "executeRotation" });
   };
-  return { alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
+  /** A site's content-script port. origin and the rest of sender come from the browser in real use. */
+  const site = (origin: string, over: Record<string, unknown> = {}) => {
+    const msgL: Listener[] = [], discL: Listener[] = [];
+    const posted: any[] = [];
+    const state = { disconnected: false };
+    const port = {
+      name: "qms-dapp", sender: { id: "extid", origin, url: origin + "/app", tab: { id: 7 }, frameId: 0, ...over },
+      postMessage: (m: any) => { posted.push(structuredClone(m)); },
+      disconnect: () => { state.disconnected = true; },
+      onMessage: ev(msgL), onDisconnect: ev(discL),
+    };
+    for (const l of listeners.connect) l(port);
+    let n = 0;
+    const request = (method: string, params?: unknown, extra: Record<string, unknown> = {}) => new Promise<any>((resolve) => {
+      const id = "r" + ++n;
+      const t = setInterval(() => { const r = posted.find((p) => p.id === id); if (r) { clearInterval(t); resolve(r); } }, 2);
+      for (const l of msgL) l({ id, method, params, ...extra });
+    });
+    const send = (msg: unknown) => { for (const l of msgL) l(msg); };
+    const events = (name: string) => posted.filter((p) => p.event === name);
+    return { port, posted, request, send, events, state };
+  };
+  let seenWindows = 0;
+  /** The request id of the next approval window the background opens (waits for one newer than the last seen). */
+  const lastRequestId = async () => {
+    for (let i = 0; i < 1000 && windows.created.length <= seenWindows; i++) await new Promise((r) => setTimeout(r, 2));
+    seenWindows = windows.created.length;
+    const url = windows.created[windows.created.length - 1] ?? "";
+    return new URL(url).searchParams.get("request") ?? "";
+  };
+  const closeWindow = (id: number) => { for (const l of listeners.windowRemoved) l(id); };
+  return { windows, site, lastRequestId, closeWindow, alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
 }

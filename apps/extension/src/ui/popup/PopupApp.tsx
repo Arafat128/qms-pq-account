@@ -16,12 +16,14 @@ import { ForeignSigner } from "./screens/ForeignSigner";
 import { Review, SendForm, Sent } from "./screens/Send";
 import { Settings } from "./screens/Settings";
 import { Unlock } from "./screens/Unlock";
+import { ConnectedSites } from "./screens/ConnectedSites";
+import { DappApproval } from "./screens/DappApproval";
 import { SecurityAlerts } from "../components/SecurityAlerts";
 
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" };
 export type Nav = (r: Route) => void;
 
 const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
@@ -30,6 +32,9 @@ const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconNam
   { name: "accounts", icon: "users", label: "Accounts" },
   { name: "settings", icon: "settings", label: "Settings" },
 ];
+
+/** Set when the background opened this window to approve a site's request. */
+const REQUEST_ID = (() => { const id = new URLSearchParams(location.search).get("request"); return id && /^[0-9a-f]{32}$/.test(id) ? id : null; })();
 
 export function PopupApp() {
   const [state, setState] = useState<StateView | null>(null);
@@ -75,6 +80,15 @@ export function PopupApp() {
   if (!state.hasVault) return <NoVault />;
   if (state.locked) return <Unlock state={state} onUnlocked={(s) => { setState(s); setRoute({ name: "home" }); }} />;
 
+  if (REQUEST_ID) {
+    return (
+      <div className="app">
+        <main className="content"><DappApproval requestId={REQUEST_ID} /></main>
+        <ToastHost />
+      </div>
+    );
+  }
+
   const nav: Nav = (r) => setRoute(r);
   const lock = async () => setState(await api({ type: "lock" }));
   const tab = TABS.some((t) => t.name === route.name) ? route.name : null;
@@ -105,6 +119,7 @@ export function PopupApp() {
         {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
         {route.name === "foreign" && <ForeignSigner nav={nav} />}
+        {route.name === "sites" && <ConnectedSites nav={nav} />}
         {route.name === "security" && (
           <div className="screen stack" data-testid="security-screen">
             <SecurityAlerts locked={false} onCancelled={() => { void refresh(); void loadView(); }} />

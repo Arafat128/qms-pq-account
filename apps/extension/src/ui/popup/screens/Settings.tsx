@@ -141,7 +141,8 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
           <input type="checkbox" checked={s?.watchAfterRestart ?? true} disabled={!s} onChange={(e) => void setWatch(e.target.checked)} />
           <span>Keep watching after a browser restart<br /><span className="micro">{WATCH_RESTART_HINT}</span></span>
         </label>
-        <div className="sec-line"><Icon name="globeOff" size={16} />No website can connect to this wallet. dApp access is off by design in this version.</div>
+        <div className="sec-line"><Icon name="shield" size={16} />Sites connect only after you approve them, and every transaction needs your approval. Message signing is off.</div>
+        <button className="link" onClick={() => nav({ name: "sites" })} data-testid="open-sites">Connected sites →</button>
         <div className="sec-line"><Icon name="atom" size={16} />Transactions are signed with LMS, a hash-based post-quantum signature.</div>
         <button className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>
       </section>
