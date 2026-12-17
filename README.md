@@ -384,6 +384,7 @@ names. Use fresh testnet-only keys.
 1. Run a tracing bundler (safe mode) once a QMS RPC with `debug_traceCall` is available.
 2. A two-level HSS key, to raise the operation limit beyond 1,024 without a rotation transaction.
 3. A paymaster, so a fresh account does not need to hold QMS for gas.
+4. Future fix, not planned for now: a hybrid second signature. LMS is stateful, and anyone who copies the key can sign exactly like the owner. Requiring a second signature, a passkey or an ECDSA co-signature, on top of LMS would stop a copied LMS key from being enough on its own. This is recorded as a possible future fix for that key-reuse risk; it is not implemented.
 
 ## PQAccountV2.3: rotation fee cap
 
