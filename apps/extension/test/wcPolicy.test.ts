@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WC_PROJECT_ID, parseWcUri, planSession, sessionLive, verifyStatus, wcOrigin } from "../src/shared/wcPolicy";
+import { WC_MAX_SESSION_SEC, WC_PROJECT_ID, capSessionExpiries, parseWcUri, planSession, sessionLive, verifyStatus, wcOrigin } from "../src/shared/wcPolicy";
 import { checkWcRequest, sessionAddress, wcInfo } from "../src/background/wcHost";
 import { ProviderError } from "../src/shared/dapp";
 
@@ -89,5 +89,35 @@ describe("session expiry and requests", () => {
     expect(codeOf(() => checkWcRequest({ ...base, params: [{ from: "0x" + "0".repeat(39) + "9", to: A, value: "0x1" }] }))).toBe(4100);
     expect(codeOf(() => checkWcRequest({ ...base, accounts: ["eip155:1:" + A] }))).toBe(4100);
     expect(sessionAddress(["eip155:1:" + A, "eip155:19480:" + A])).toBe(A);
+  });
+});
+
+
+describe("R5-08: wallet-side session expiry cap", () => {
+  const TOPIC = "c".repeat(64);
+  const DAY = 86400;
+
+  it("a peer that keeps extending cannot push the expiry past the first expiry the wallet saw", () => {
+    const t0 = 1_800_000_000;
+    const first = capSessionExpiries([{ topic: TOPIC, expiry: t0 + 7 * DAY }], null, t0);
+    expect(first.capped.get(TOPIC)).toBe(t0 + 7 * DAY);
+    const d6 = capSessionExpiries([{ topic: TOPIC, expiry: t0 + 13 * DAY }], first.next, t0 + 6 * DAY);
+    expect(d6.capped.get(TOPIC)).toBe(t0 + 7 * DAY);
+    const d8 = capSessionExpiries([{ topic: TOPIC, expiry: t0 + 13 * DAY }], d6.next, t0 + 8 * DAY);
+    expect(sessionLive(d8.capped.get(TOPIC), (t0 + 8 * DAY) * 1000)).toBe(false);
+  });
+
+  it("a session first seen with a far-future expiry is capped at 7 days from first sight", () => {
+    const t0 = 1_800_000_000;
+    const r = capSessionExpiries([{ topic: TOPIC, expiry: t0 + 365 * DAY }], null, t0);
+    expect(r.capped.get(TOPIC)).toBe(t0 + WC_MAX_SESSION_SEC);
+  });
+
+  it("a shorter expiry set by the app is kept, and a forgotten topic starts fresh", () => {
+    const t0 = 1_800_000_000;
+    const r = capSessionExpiries([{ topic: TOPIC, expiry: t0 + DAY }], null, t0);
+    expect(r.capped.get(TOPIC)).toBe(t0 + DAY);
+    const gone = capSessionExpiries([], r.next, t0 + 1);
+    expect(gone.next[TOPIC]).toBeUndefined();
   });
 });

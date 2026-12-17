@@ -75,10 +75,10 @@ export function createDappHost(deps: DappHostDeps) {
   }
 
   // R5-05: while locked the site list is sealed in the vault, so a locked wallet keeps only salted hashes of the
-  // connected origins in session storage (memory only, wallet pages only). A site not in it can't open a window.
+  // connected origins in local storage (salted hashes only), so the hint survives a browser restart (W4-03). A site not in it can't open a window.
   let hintWritten: string | null = null;
   async function hintSalt(): Promise<string | null> {
-    const area = chrome.storage?.session;
+    const area = chrome.storage?.local;
     if (!area) return null;
     const got = (await area.get(HINT_SALT_KEY))[HINT_SALT_KEY];
     if (typeof got === "string" && /^[0-9a-f]{32}$/.test(got)) return got;
@@ -96,7 +96,7 @@ export function createDappHost(deps: DappHostDeps) {
     try {
       const salt = await hintSalt();
       if (!salt) return;
-      await chrome.storage.session.set({ [HINT_KEY]: await Promise.all(list.map((s) => hintOf(salt, s.origin))) });
+      await chrome.storage.local.set({ [HINT_KEY]: await Promise.all(list.map((s) => hintOf(salt, s.origin))) });
       hintWritten = key;
     } catch { /* the locked check then fails closed */ }
   }
@@ -104,7 +104,7 @@ export function createDappHost(deps: DappHostDeps) {
     try {
       const salt = await hintSalt();
       if (!salt) return false;
-      const list = (await chrome.storage.session.get(HINT_KEY))[HINT_KEY];
+      const list = (await chrome.storage.local.get(HINT_KEY))[HINT_KEY];
       return Array.isArray(list) && list.includes(await hintOf(salt, origin));
     } catch { return false; }
   }
@@ -187,6 +187,10 @@ export function createDappHost(deps: DappHostDeps) {
   async function requestAccounts(origin: string): Promise<string[]> {
     const acc = await accountsFor(origin);
     if (acc.length) return acc;
+    // W4: same locked rule as sendTransaction (R5-05): an unconnected site can't open a connect window while locked.
+    if (deps.isLocked() && !(await hintHas(origin))) {
+      throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Unlock PQ Wallet and connect this site first");
+    }
     const same = [...approvals.values()].find((x) => x.kind === "connect" && x.source === "site" && x.origin === origin && !x.settled);
     return (await (same ? same.promise : openApproval("connect", "site", origin, null))) as string[];
   }

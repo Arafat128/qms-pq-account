@@ -1265,7 +1265,15 @@ export class WalletCore {
     }
     if (mode === "normal" && spend && cs.deployed && spend.value > 0n && spend.to !== a.address) {
       const room = await this.chain.spendRoom(a.address, spend.to);
-      if (!room.allowlisted && spend.value > room.remainingToday) fail("DAILY_LIMIT", "value exceeds today's remaining limit of " + room.remainingToday + " wei; nothing was signed");
+      // W4: sends this wallet signed that may still land are not in remainingToday yet; count their value too.
+      let pendValue = 0n;
+      // Read-only on purpose: settling here would flag foreign leaf use before assertNoForeign runs (see W4 report).
+      if (!room.allowlisted) for (const pc of await this.readPending(a.address)) {
+        if (cs.epoch !== undefined && pc.epoch < cs.epoch) continue;
+        const [used] = await this.chain.leafUsage(a.address, pc.epoch, [pc.leaf]);
+        if (!used) pendValue += pc.value;
+      }
+      if (!room.allowlisted && spend.value + pendValue > room.remainingToday) fail("DAILY_LIMIT", "value exceeds today's remaining limit of " + room.remainingToday + " wei" + (pendValue > 0n ? " (" + pendValue + " wei of sends still pending)" : "") + "; nothing was signed");
     }
     const epoch = BigInt(key.epoch);
     const initial = a.keys.find((k) => k.epoch === 0)!;

@@ -261,3 +261,34 @@ describe("R4-09: cancel-only leaves below the counter", () => {
     expect(firsts.size).toBeGreaterThan(2);
   });
 });
+
+
+describe("W4-01: pending sends count toward the daily limit before signing", () => {
+  const outcome = async (p: Promise<unknown>) => { try { const r = await p as any; return r?.status ?? "ok"; } catch (e) { return (e as any).code ?? String(e); } };
+  async function withPending(valueWei: bigint) {
+    const s = await setup();
+    s.net.dropNext = 1;
+    expect((await s.w.buildAndSend({ accountId: s.a.id, to: RECIPIENT, valueWei })).status).toBe("pending");
+    expect(await s.w.pendingSends(s.a.id)).toHaveLength(1);
+    return s;
+  }
+
+  it("refuses a second send that, together with a still-pending send, would exceed today's remaining limit", async () => {
+    const { net, w, a } = await withPending(6n * 10n ** 16n);
+    // 0.06 pending + 0.06 new = 0.12 > the 0.1 daily limit: nothing is signed or submitted.
+    const sent = net.sent.length, used = (await w.getLeafStatus(a.id)).used;
+    expect(await outcome(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 6n * 10n ** 16n }))).toBe("DAILY_LIMIT");
+    expect(net.sent.length).toBe(sent);
+    expect((await w.getLeafStatus(a.id)).used).toBe(used);
+  });
+
+  it("the review (estimate) reports the daily-limit problem too", async () => {
+    const { w, a } = await withPending(6n * 10n ** 16n);
+    expect(await outcome(w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 6n * 10n ** 16n }))).toBe("DAILY_LIMIT");
+  });
+
+  it("still allows a second send that fits within the limit together with the pending one", async () => {
+    const { w, a } = await withPending(3n * 10n ** 16n);
+    expect(await outcome(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 3n * 10n ** 16n }))).not.toBe("DAILY_LIMIT");
+  });
+});

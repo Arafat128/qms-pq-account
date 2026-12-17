@@ -195,7 +195,7 @@ that would revert on the daily limit is never signed. `buildAndSend` cannot call
   peer install ids), so pre-R5 builds refuse to open them. The next rotation key is deliberately not derived from the
   current seed (a thief with the current key would also get the next one); a restored device instead avoids each
   peer install's first proposal and cancel slot. Two devices restored from the same backup that both propose before
-  either lands still collide with a small probability.
+  either lands still collide with a small probability. R4-09 residual: two devices restored from the exact same backup do not know each other's fresh install id, so when both cancel on cancel-only slots (1016-1023) before either cancel lands, they pick the same slot with probability about 1/8 (the 8 slots are walked in each install's own order, avoiding only the source install's first choice). This cannot be removed without coordination between the devices, and its impact is limited to cancels: those slots accept nothing but cancelKeyRotation. The owner should use one device at a time.
 - **V2.3 rotation gas ceilings.** `ROTATION_MAX_VERIFICATION_GAS` 600,000, `ROTATION_MAX_CALL_GAS` 200,000 and
   `ROTATION_MAX_PREVERIFICATION_GAS` 150,000 are enforced on chain for cancel, propose and finalize. Propose and cancel
   use fixed limits well under them. A finalize takes the bundler's estimate (with margins) and clamps each field to its

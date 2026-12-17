@@ -218,3 +218,56 @@ describe("sites: events and disconnect", () => {
     expect(s.events("hello").at(-1)?.data).toEqual({ chainId: "0x4c18", accounts });
   }, T);
 });
+
+
+describe("W4-02 / W4-03: locked wallet, connect requests and the connected-site hint", () => {
+  const settled = (p: Promise<any>) => Promise.race([p, new Promise((r) => setTimeout(() => r("pending"), 300))]);
+
+  it("W4-02: an unconnected site's eth_requestAccounts while locked opens no approval window and gets 4100", async () => {
+    const h = await boot(); await h.setup();
+    await h.ok({ type: "lock" });
+    const before = h.windows.created.length;
+    const r = await settled(h.site("https://stranger.example").request("eth_requestAccounts"));
+    await h.settle();
+    expect(h.windows.created.length - before).toBe(0);
+    expect(r?.error?.code).toBe(4100);
+  }, T);
+
+  it("W4-02: a connected site's send while locked still opens its approval window", async () => {
+    const h = await boot(); await h.setup();
+    await connected(h);
+    await h.ok({ type: "lock" });
+    const before = h.windows.created.length;
+    const p = h.site(O).request("eth_sendTransaction", [{ to: RECIPIENT, value: "0x1" }]);
+    await h.settle();
+    expect(h.windows.created.length - before).toBe(1);
+    void p;
+  }, T);
+
+  it("W4-03: after a browser restart a connected site still opens its approval window while locked", async () => {
+    const h = await boot(); await h.setup();
+    await connected(h);
+    const h2 = await boot({ restart: { net: h.net, local: h.local } });
+    expect((await h2.ok<any>({ type: "getState" })).locked).toBe(true);
+    const before = h2.windows.created.length;
+    const p = h2.site(O).request("eth_sendTransaction", [{ to: RECIPIENT, value: "0x1" }]);
+    await h2.settle();
+    expect(h2.windows.created.length - before).toBe(1);
+    void p;
+  }, T);
+
+  it("W4-03: after a browser restart an unconnected site is still refused while locked, and the hint holds only salted hashes", async () => {
+    const h = await boot(); await h.setup();
+    await connected(h);
+    const h2 = await boot({ restart: { net: h.net, local: h.local } });
+    const before = h2.windows.created.length;
+    const r = await settled(h2.site("https://stranger.example").request("eth_requestAccounts"));
+    await h2.settle();
+    expect(h2.windows.created.length - before).toBe(0);
+    expect(r?.error?.code).toBe(4100);
+    const hint = h2.local.m.get("dappConnectedHint");
+    expect(Array.isArray(hint) && hint.length === 1 && /^[0-9a-f]{64}$/.test(hint[0])).toBe(true);
+    for (const [k, v] of h2.local.m) if (k === "dappConnectedHint" || k === "dappConnectedSalt") expect(JSON.stringify(v)).not.toContain("app.example");
+    expect(h2.session.m.has("dappConnectedHint")).toBe(false);
+  }, T);
+});
