@@ -89,7 +89,7 @@ function Welcome({ onCreate, onRestore }: { onCreate: () => void; onRestore: () 
       <div className="features">
         <Feature icon="atom" title="Post-quantum signatures">1,024 one-time LMS keys per account, tracked so none is ever used twice.</Feature>
         <Feature icon="lock" title="Encrypted on this device">Keys stay encrypted on this device and are only decrypted while unlocked. It auto-locks when idle.</Feature>
-        <Feature icon="globeOff" title="No website access">This version exposes nothing to web pages, so phishing sites have nothing to talk to.</Feature>
+        <Feature icon="shield" title="You approve every site">Websites and WalletConnect apps connect only after you approve them, and each transaction needs your approval. Message signing stays off.</Feature>
       </div>
       <div className="cta-row">
         <Button icon="plus" onClick={onCreate} data-testid="start-create">Create a new wallet</Button>

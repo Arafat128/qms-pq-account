@@ -7,6 +7,12 @@ export const SITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** An approval window that gets no answer in this time is rejected. */
 export const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 export const MAX_PENDING_APPROVALS = 8;
+/** At most this many of the 8 for websites, or for WalletConnect, so one kind can't lock out the other. */
+export const MAX_PENDING_PER_SOURCE = 6;
+/** At most this many waiting per website, WalletConnect session or app (more get -32002, request already pending). */
+export const MAX_PENDING_PER_SITE = 2;
+/** WalletConnect connection requests waiting at once (an app can re-send proposals on its pairing at any time). */
+export const MAX_PENDING_WC_PROPOSALS = 2;
 export const MAX_SITES = 100;
 export const MAX_CALLDATA_BYTES = 64 * 1024;
 export const MAX_PARAMS_CHARS = 256 * 1024;

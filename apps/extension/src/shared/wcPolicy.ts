@@ -48,6 +48,13 @@ export function wcOrigin(v: VerifyInfo | null | undefined, metadataUrl: unknown)
 export interface ProposalNamespace { chains?: unknown; methods?: unknown; events?: unknown }
 type Namespaces = Record<string, ProposalNamespace> | null | undefined;
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+/** An optional list field: absent is fine, anything but an array of strings is malformed. */
+const wellFormed = (v: unknown) => v === undefined || (Array.isArray(v) && v.every((x) => typeof x === "string"));
+/** Event names an app may ask for: short identifiers only, and at most this many are granted. */
+const EVENT_NAME = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
+export const MAX_WC_EVENTS = 8;
+/** The longest a WalletConnect session may live in PQ Wallet, whatever the app asks for (seconds). */
+export const WC_MAX_SESSION_SEC = 7 * 24 * 60 * 60;
 const chainsOf = (key: string, ns: ProposalNamespace) => (key.includes(":") ? [key] : strings(ns.chains));
 
 export type SessionNamespaces = Record<string, { chains: string[]; methods: string[]; events: string[]; accounts: string[] }>;
@@ -62,7 +69,9 @@ export function planSession(required: Namespaces, optional: Namespaces, address:
   const opt = Object.entries(optional ?? {});
   const allChains = new Set<string>(), allMethods = new Set<string>(), reqEvents = new Set<string>();
   for (const [key, ns] of req) {
-    if (!ns || typeof ns !== "object") return { ok: false, reason: "namespaces", message: "This app sent an invalid request" };
+    if (!ns || typeof ns !== "object" || !wellFormed(ns.chains) || !wellFormed(ns.methods) || !wellFormed(ns.events)) {
+      return { ok: false, reason: "namespaces", message: "This app sent an invalid request" };
+    }
     if (key.split(":")[0] !== "eip155") return { ok: false, reason: "namespaces", message: "This app requires a non-EVM network, which PQ Wallet doesn't support" };
     const chains = chainsOf(key, ns);
     if (chains.some((c) => c !== WC_CHAIN)) return { ok: false, reason: "chains", message: "This app requires other networks. PQ Wallet only works on QMS Testnet 2 (chain ID 19480)." };
@@ -75,12 +84,34 @@ export function planSession(required: Namespaces, optional: Namespaces, address:
     chainsOf(key, ns).forEach((c) => allChains.add(c)); strings(ns.methods).forEach((x) => allMethods.add(x));
   }
   if (!allChains.has(WC_CHAIN)) return { ok: false, reason: "chains", message: "This app doesn't support QMS Testnet 2 (chain ID 19480)." };
-  const events = [...new Set([...WC_EVENTS, ...reqEvents])];
+  const extra = [...reqEvents].filter((e) => !(WC_EVENTS as readonly string[]).includes(e));
+  if (extra.some((e) => !EVENT_NAME.test(e)) || extra.length > MAX_WC_EVENTS - WC_EVENTS.length) {
+    return { ok: false, reason: "namespaces", message: "This app sent an invalid request" };
+  }
+  const events = [...WC_EVENTS, ...extra];
   return {
     ok: true,
     requestedChains: [...allChains], requestedMethods: [...allMethods],
     namespaces: { eip155: { chains: [WC_CHAIN], methods: [...WC_METHODS], events, accounts: address ? [WC_CHAIN + ":" + address] : [] } },
   };
+}
+
+/**
+ * R5-08: the wallet's own session expiry. The first expiry seen for a topic is kept (never more than 7 days after it was
+ * first seen), so an app that extends its session with wc_sessionExtend can't keep it alive past that.
+ * saved: topic → first expiry seen (seconds). Returns the capped expiry per topic and the record to save.
+ */
+export function capSessionExpiries(active: { topic: string; expiry: number }[], saved: unknown, nowSec: number): { capped: Map<string, number>; next: Record<string, number> } {
+  const prev = saved && typeof saved === "object" && !Array.isArray(saved) ? (saved as Record<string, unknown>) : {};
+  const next: Record<string, number> = {};
+  const capped = new Map<string, number>();
+  for (const s of active) {
+    const old = prev[s.topic];
+    const first = typeof old === "number" && Number.isFinite(old) ? old : Math.min(s.expiry, nowSec + WC_MAX_SESSION_SEC);
+    next[s.topic] = first;
+    capped.set(s.topic, Math.min(s.expiry, first));
+  }
+  return { capped, next };
 }
 
 /** A session is usable only before its expiry (WalletConnect expiry is in seconds). */

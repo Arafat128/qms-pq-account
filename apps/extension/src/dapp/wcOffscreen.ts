@@ -4,14 +4,29 @@
 import { Core } from "@walletconnect/core";
 import { WalletKit, type WalletKitTypes } from "@reown/walletkit";
 import { getSdkError } from "@walletconnect/utils";
-import { WC_PROJECT_ID, WC_TARGET, sessionLive, type WcAnswer, type WcDecision, type WcProposalMsg, type WcRequestMsg, type WcSessionInfo } from "../shared/wcPolicy";
+import { WC_PROJECT_ID, WC_TARGET, capSessionExpiries, sessionLive, type WcAnswer, type WcDecision, type WcProposalMsg, type WcRequestMsg, type WcSessionInfo } from "../shared/wcPolicy";
 
 type Kit = Awaited<ReturnType<typeof WalletKit.init>>;
 type Item = WcProposalMsg | WcRequestMsg;
 const RETRY_MS = 15_000;
+/** Replies to an app that failed are retried this many times (about 30 minutes), then left to the next restart. */
+const MAX_REPLY_TRIES = 120;
 const BACKGROUND = chrome.runtime.getURL("background.js");
+const EXPIRY_KEY = "pqw:wc-session-expiry";
+/** Hosts the SDK contacts that PQ Wallet doesn't use: telemetry (sent even with telemetry off) and WalletConnect Pay. */
+const BLOCKED_HOSTS = new Set(["pulse.walletconnect.org", "pulse.walletconnect.com", "api.pay.walletconnect.com"]);
 
-const queue = new Map<string, { msg: Item; inflight: boolean }>();
+// WC-07: refuse the SDK's telemetry and Pay requests before they leave the browser.
+const realFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
+if (realFetch) globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+  let host = "";
+  try { host = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).hostname.toLowerCase(); } catch { /* relative or invalid: let fetch decide */ }
+  if (BLOCKED_HOSTS.has(host)) return Promise.reject(new TypeError("Blocked by PQ Wallet"));
+  return realFetch(input, init);
+};
+
+/** answer: the background's decision, kept so a reply that failed is sent again without asking the user twice. */
+const queue = new Map<string, { msg: Item; inflight: boolean; answer?: unknown; tries: number }>();
 let kit: Kit | null = null;
 const ready: Promise<Kit> = (async () => {
   const core = new Core({ projectId: WC_PROJECT_ID, telemetryEnabled: false } as ConstructorParameters<typeof Core>[0]);
@@ -23,6 +38,7 @@ const ready: Promise<Kit> = (async () => {
   k.on("session_proposal", onProposal);
   k.on("session_request", onRequest);
   k.on("session_delete", () => void reportSessions());
+  k.engine.signClient.events.on("session_extend", () => void expire().then(reportSessions));
   for (const r of k.getPendingSessionRequests()) onRequest(r as unknown as WalletKitTypes.SessionRequest);
   await expire();
   await reportSessions();
@@ -54,7 +70,7 @@ function onRequest(e: WalletKitTypes.SessionRequest) {
 
 function enqueue(msg: Item) {
   if (queue.has(msg.key)) return;
-  queue.set(msg.key, { msg, inflight: false });
+  queue.set(msg.key, { msg, inflight: false, tries: 0 });
   deliver(msg.key);
 }
 
@@ -62,10 +78,27 @@ function deliver(key: string) {
   const q = queue.get(key);
   if (!q || q.inflight) return;
   q.inflight = true;
+  if (q.answer !== undefined) { void reply(key, q); return; }
   chrome.runtime.sendMessage(q.msg).then(
-    (answer: unknown) => void settle(q.msg, answer).finally(() => queue.delete(key)),
+    (answer: unknown) => { q.answer = answer ?? null; void reply(key, q); },
     () => { q.inflight = false; },
   );
+}
+
+/**
+ * R5-01: sends the background's answer to the app. If that fails the item stays queued with its answer and the reply
+ * is retried (the SDK keeps the request pending, and the background answers a redelivery from its record).
+ */
+async function reply(key: string, q: { msg: Item; inflight: boolean; answer?: unknown; tries: number }) {
+  const done = await settle(q.msg, q.answer).then(() => true, () => false);
+  q.tries += 1;
+  if (done || q.tries >= MAX_REPLY_TRIES) queue.delete(key);
+  else q.inflight = false;
+}
+
+/** Whether the app is still waiting for an answer to this request. */
+function stillPending(k: Kit, msg: WcRequestMsg): boolean {
+  return k.getPendingSessionRequests().some((r) => r.id === msg.id && r.topic === msg.topic);
 }
 
 async function settle(msg: Item, answer: unknown) {
@@ -80,11 +113,27 @@ async function settle(msg: Item, answer: unknown) {
   }
   const a = answer as WcAnswer;
   const response = "result" in a ? { id: msg.id, jsonrpc: "2.0", result: a.result } : { id: msg.id, jsonrpc: "2.0", error: { code: a.error.code, message: str(a.error.message, 300) } };
-  await k.respondSessionRequest({ topic: msg.topic, response }).catch(() => undefined);
+  try {
+    await k.respondSessionRequest({ topic: msg.topic, response });
+  } catch (e) {
+    if (stillPending(k, msg)) throw e;
+  }
+}
+
+/** R5-08: session expiries capped at the first expiry this wallet saw (see capSessionExpiries). */
+function cappedExpiries(k: Kit): Map<string, number> {
+  let saved: unknown = null;
+  try { saved = JSON.parse(localStorage.getItem(EXPIRY_KEY) ?? "null"); } catch { /* start over */ }
+  const { capped, next } = capSessionExpiries(Object.values(k.getActiveSessions()), saved, Math.floor(Date.now() / 1000));
+  try { localStorage.setItem(EXPIRY_KEY, JSON.stringify(next)); } catch { /* capped from current values only */ }
+  return capped;
 }
 
 function sessions(k: Kit): WcSessionInfo[] {
-  return Object.values(k.getActiveSessions()).map((s) => ({ topic: s.topic, name: str(s.peer.metadata.name, 80), url: str(s.peer.metadata.url), icon: str(s.peer.metadata.icons?.[0]) || null, expiry: s.expiry }));
+  const capped = cappedExpiries(k);
+  return Object.values(k.getActiveSessions()).map((s) => ({
+    topic: s.topic, name: str(s.peer.metadata.name, 80), url: str(s.peer.metadata.url), icon: str(s.peer.metadata.icons?.[0]) || null, expiry: capped.get(s.topic) ?? s.expiry,
+  }));
 }
 async function reportSessions() {
   const k = kit;
@@ -95,8 +144,9 @@ async function reportSessions() {
 async function expire() {
   const k = kit;
   if (!k) return;
+  const capped = cappedExpiries(k);
   for (const s of Object.values(k.getActiveSessions())) {
-    if (!sessionLive(s.expiry, Date.now())) await k.disconnectSession({ topic: s.topic, reason: getSdkError("USER_DISCONNECTED") }).catch(() => undefined);
+    if (!sessionLive(capped.get(s.topic) ?? s.expiry, Date.now())) await k.disconnectSession({ topic: s.topic, reason: getSdkError("USER_DISCONNECTED") }).catch(() => undefined);
   }
 }
 

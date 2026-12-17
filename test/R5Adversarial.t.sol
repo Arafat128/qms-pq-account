@@ -441,17 +441,19 @@ contract R5AdversarialTest is V2TestBase {
     ///      sends a propose, then a bundle [finalize by the pending key, cancel] so the finalize is included, reverts
     ///      and is still paid. Every rotation op declares PVG 150k (the ceiling; PVG is paid in full) and the
     ///      verification/call limits found by a scan to maximize what the account pays, at the highest fee at which the
-    ///      declared cost still fits the 0.05 QMS rotation cap.
+    ///      declared cost still fits the 0.05 QMS rotation cap. The verification limits keep headroom above the
+    ///      measured validation gas on both forge 1.7.1 and 1.10.0 (1.10.0 measures up to ~12k more per op, so the
+    ///      earlier 264k/235k limits hit AA26 there); the fee is recomputed so each op still declares 0.05 QMS.
     function test_worstCaseRotationDrainWithCeilings() public {
         one(signedOp(nextNormal++, lowerCall()));
         uint256 epochPaid;
         for (uint256 p = 0; p < 8; p++) {
-            (, uint256 paidP) = one(gasOp(KEY_DIR, 0, nextPropose++, proposeCall(C_I, C_ROOT), 264_000, 8_000, 150_000, feeFor(264_000, 8_000, 150_000)));
+            (, uint256 paidP) = one(gasOp(KEY_DIR, 0, nextPropose++, proposeCall(C_I, C_ROOT), 280_000, 8_000, 150_000, feeFor(280_000, 8_000, 150_000)));
             epochPaid += paidP;
             vm.warp(block.timestamp + 48 hours + 1);
             PackedUserOperation[] memory ops2 = new PackedUserOperation[](2);
-            ops2[0] = gasOp(KEY_C, 1, p, finalizeCall(C_ROOT), 235_000, 12_000, 150_000, feeFor(235_000, 12_000, 150_000));
-            ops2[1] = gasOp(KEY_DIR, 0, nextCancelOnly++, cancelCall(), 235_000, 12_000, 150_000, feeFor(235_000, 12_000, 150_000));
+            ops2[0] = gasOp(KEY_C, 1, p, finalizeCall(C_ROOT), 250_000, 12_000, 150_000, feeFor(250_000, 12_000, 150_000));
+            ops2[1] = gasOp(KEY_DIR, 0, nextCancelOnly++, cancelCall(), 250_000, 12_000, 150_000, feeFor(250_000, 12_000, 150_000));
             uint256 before = funds();
             vm.recordLogs();
             vm.prank(beneficiary, beneficiary);

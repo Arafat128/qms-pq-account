@@ -5,6 +5,7 @@ import {
   type WcAnswer, type WcDecision, type WcProposalMsg, type WcRequestMsg, type WcSessionInfo,
 } from "../shared/wcPolicy";
 import { DappUserError, type DappHost } from "./dappHost";
+import type { WcAnswerStore } from "./wcAnswers";
 
 export interface WcHostDeps {
   host: DappHost;
@@ -12,6 +13,8 @@ export interface WcHostDeps {
   /** Whether WalletConnect was ever paired here (a plaintext flag only: no topics, domains or addresses). */
   getActive(): Promise<boolean>;
   setActive(v: boolean): Promise<void>;
+  /** Answers already given to WalletConnect requests (R5-01). */
+  answers: WcAnswerStore;
   now?(): number;
 }
 
@@ -93,19 +96,63 @@ export function createWcHost(deps: WcHostDeps) {
     }
   }
 
+  /** The live session for a topic; asks the offscreen page when the background (after a restart) doesn't know it yet. */
+  async function liveSession(topic: string): Promise<WcSessionInfo | null> {
+    let known = sessions.find((s) => s.topic === topic);
+    if (!known) {
+      try { setSessions((await cmd<{ sessions: WcSessionInfo[] }>({ cmd: "sessions" })).sessions); } catch { /* unknown: refused below */ }
+      known = sessions.find((s) => s.topic === topic);
+    }
+    return known ?? null;
+  }
+
   async function onRequest(m: WcRequestMsg): Promise<WcAnswer> {
+    const key = typeof m.topic === "string" && /^[0-9a-f]{64}$/.test(m.topic) && Number.isSafeInteger(m.id) ? m.topic + ":" + m.id : null;
+    if (!key) return { error: { code: RPC_ERR.INVALID_REQUEST, message: "Invalid request" } };
+    const prior = await deps.answers.get(key).catch(() => undefined);
+    // Fail closed: if the record of answered requests can't be read, don't risk sending a request twice.
+    if (prior === undefined) return { error: { code: RPC_ERR.INTERNAL, message: "PQ Wallet couldn't check this request. Try again." } };
+    if (prior) return prior;
+    let answer: WcAnswer;
     try {
       const tx = checkWcRequest(m);
       const origin = wcOrigin(m.verify, m.url);
       if (!origin) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "PQ Wallet couldn't confirm this app's website");
-      const known = sessions.find((s) => s.topic === m.topic);
-      if (known && !sessionLive(known.expiry, now())) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This WalletConnect session expired");
-      const hash = await deps.host.internal.sendTransaction(origin, tx, "walletconnect", wcInfo(m, [m.chainId], [m.method]));
-      return { result: hash };
+      const known = await liveSession(m.topic);
+      if (!known) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This WalletConnect session isn't connected to PQ Wallet");
+      if (!sessionLive(known.expiry, now())) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This WalletConnect session expired");
+      if (verifyStatus(m.verify) === "scam") {
+        // R5-02: a domain on the scam list gets no transaction window, and its session ends.
+        void disconnect(m.topic).catch(() => undefined);
+        throw new ProviderError(RPC_ERR.UNAUTHORIZED, "This app's domain is flagged as a scam, so PQ Wallet disconnected it");
+      }
+      const hash = await deps.host.internal.sendTransaction(origin, tx, "walletconnect", wcInfo(m, [m.chainId], [m.method]), {
+        topic: m.topic,
+        beforeSend: () => deps.answers.markSending(key).catch(() => {
+          throw new DappUserError("WC_ERROR", "PQ Wallet couldn't record this request, so it didn't send it. Try again.");
+        }),
+      });
+      answer = { result: hash };
     } catch (e) {
       const err = toProviderError(e);
-      return { error: { code: err.code, message: err.message } };
+      answer = { error: { code: err.code, message: err.message } };
     }
+    await deps.answers.put(key, answer).catch(() => undefined);
+    return answer;
+  }
+
+  function setSessions(list: unknown) {
+    sessions = Array.isArray(list) ? (list as WcSessionInfo[]).filter((s) => s && typeof s.topic === "string" && /^[0-9a-f]{64}$/.test(s.topic)) : [];
+    // R5-07: approvals of sessions the app ended, or that expired, end too.
+    const live = new Set(sessions.filter((s) => sessionLive(s.expiry, now())).map((s) => s.topic));
+    deps.host.internal.cancelTopics((t) => !live.has(t));
+  }
+
+  async function disconnect(topic: string): Promise<null> {
+    deps.host.internal.cancelTopics((t) => t === topic);
+    const r = await cmd<{ sessions: WcSessionInfo[] }>({ cmd: "disconnect", topic });
+    setSessions(r.sessions ?? sessions.filter((s) => s.topic !== topic));
+    return null;
   }
 
   return {
@@ -115,8 +162,7 @@ export function createWcHost(deps: WcHostDeps) {
       const m = msg as { wc?: unknown; key?: unknown } | null;
       if (!m || typeof m !== "object") return false;
       if (m.wc === "sessions") {
-        const list = (msg as { sessions?: unknown }).sessions;
-        sessions = Array.isArray(list) ? (list as WcSessionInfo[]).filter((s) => s && typeof s.topic === "string" && /^[0-9a-f]{64}$/.test(s.topic)) : [];
+        setSessions((msg as { sessions?: unknown }).sessions);
         return false;
       }
       if (typeof m.key !== "string" || m.key.length > 200) return false;
@@ -133,16 +179,15 @@ export function createWcHost(deps: WcHostDeps) {
     },
     async list(): Promise<WcSessionView[]> {
       if (!(await deps.getActive())) return [];
-      try { sessions = (await cmd<{ sessions: WcSessionInfo[] }>({ cmd: "sessions" })).sessions ?? sessions; } catch { /* show the last known list */ }
+      try {
+        const r = await cmd<{ sessions?: WcSessionInfo[] }>({ cmd: "sessions" });
+        if (r.sessions) setSessions(r.sessions);
+      } catch { /* show the last known list */ }
       return sessions.filter((s) => sessionLive(s.expiry, now())).map((s) => ({
         topic: s.topic, name: s.name || "Unnamed app", origin: wcOrigin(null, s.url), icon: typeof s.icon === "string" && /^https:\/\//.test(s.icon) ? s.icon : null, expiresAt: s.expiry * 1000,
       }));
     },
-    async disconnect(topic: string): Promise<null> {
-      const r = await cmd<{ sessions: WcSessionInfo[] }>({ cmd: "disconnect", topic });
-      sessions = r.sessions ?? sessions.filter((s) => s.topic !== topic);
-      return null;
-    },
+    disconnect,
     /** The active account changed: move every session to it (sites see accountsChanged). */
     async onAccountsChanged() {
       if (!(await deps.getActive().catch(() => false))) return;

@@ -1,6 +1,6 @@
 import { CHAIN_ID_HEX } from "../shared/constants";
 import {
-  APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, ProviderError, RPC_ERR, grantSite, isPlain, liveSites, rejected, routeDappRequest, selectorOf, senderOrigin, toProviderError,
+  APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, MAX_PENDING_PER_SOURCE, MAX_PENDING_PER_SITE, MAX_PENDING_WC_PROPOSALS, ProviderError, RPC_ERR, grantSite, isPlain, liveSites, rejected, routeDappRequest, selectorOf, senderOrigin, toProviderError,
   type DappContext, type DappTx, type SiteGrant,
 } from "../shared/dapp";
 import type { ConnectedSiteView, DappRequestView, DappTxView, ReviewView, SentView, WcInfoView } from "../shared/messages";
@@ -29,13 +29,26 @@ type Kind = DappRequestView["kind"];
 type Source = DappRequestView["source"];
 interface Approval {
   id: string; kind: Kind; source: Source; origin: string; createdAt: number; expiresAt: number;
-  tx: DappTx | null; wc: WcInfoView | null; reviewIds: Set<string>; windowId: number | null; timer: ReturnType<typeof setTimeout>;
+  tx: DappTx | null; wc: WcInfoView | null; windowId: number | null; timer: ReturnType<typeof setTimeout>;
   promise: Promise<unknown>; resolve: (v: unknown) => void; reject: (e: ProviderError) => void;
+  /** The one review that can be sent: a new review replaces it and a send consumes it. */
+  reviewId: string | null;
+  /** True from the moment a send starts until it returns, so a second send can't start meanwhile. */
+  sending: boolean;
   /** Set once a send was signed: the window stays open to show the result, and closing it rejects nothing. */
   settled: boolean;
+  /** Who the per-requester cap counts this against: the site origin, the WalletConnect session topic, or the app's domain. */
+  capKey: string;
+  /** WalletConnect session of a transaction request: its approvals end when that session ends. */
+  topic: string | null;
+  /** Runs right before the wallet signs (WalletConnect records the request as answered first). A throw stops the send. */
+  beforeSend: (() => Promise<void>) | null;
 }
+export interface ApprovalOptions { topic?: string; beforeSend?: () => Promise<void> }
 
 const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const HINT_KEY = "dappConnectedHint";
+const HINT_SALT_KEY = "dappConnectedSalt";
 const RPC_TIMEOUT_MS = 20_000;
 
 export function txView(tx: DappTx): DappTxView {
@@ -52,11 +65,48 @@ export function createDappHost(deps: DappHostDeps) {
     if (deps.isLocked()) { sites = null; return null; }
     if (!sites) sites = liveSites(await deps.readSites().catch(() => []), now());
     sites = liveSites(sites, now());
+    await writeHint(sites);
     return sites;
   }
   async function saveSites(next: SiteGrant[]) {
     sites = next;
     await deps.writeSites(next);
+    await writeHint(next);
+  }
+
+  // R5-05: while locked the site list is sealed in the vault, so a locked wallet keeps only salted hashes of the
+  // connected origins in session storage (memory only, wallet pages only). A site not in it can't open a window.
+  let hintWritten: string | null = null;
+  async function hintSalt(): Promise<string | null> {
+    const area = chrome.storage?.session;
+    if (!area) return null;
+    const got = (await area.get(HINT_SALT_KEY))[HINT_SALT_KEY];
+    if (typeof got === "string" && /^[0-9a-f]{32}$/.test(got)) return got;
+    const salt = randomId();
+    await area.set({ [HINT_SALT_KEY]: salt });
+    return salt;
+  }
+  async function hintOf(salt: string, origin: string): Promise<string> {
+    const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + "|" + origin));
+    return Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  async function writeHint(list: SiteGrant[]) {
+    const key = list.map((s) => s.origin).sort().join(" ");
+    if (key === hintWritten) return;
+    try {
+      const salt = await hintSalt();
+      if (!salt) return;
+      await chrome.storage.session.set({ [HINT_KEY]: await Promise.all(list.map((s) => hintOf(salt, s.origin))) });
+      hintWritten = key;
+    } catch { /* the locked check then fails closed */ }
+  }
+  async function hintHas(origin: string): Promise<boolean> {
+    try {
+      const salt = await hintSalt();
+      if (!salt) return false;
+      const list = (await chrome.storage.session.get(HINT_KEY))[HINT_KEY];
+      return Array.isArray(list) && list.includes(await hintOf(salt, origin));
+    } catch { return false; }
   }
   async function isConnected(origin: string): Promise<boolean | null> {
     const s = await loadSites();
@@ -95,18 +145,31 @@ export function createDappHost(deps: DappHostDeps) {
     }
   }
 
-  function openApproval(kind: Kind, source: Source, origin: string, tx: DappTx | null, wc: WcInfoView | null = null): Promise<unknown> {
-    if ([...approvals.values()].filter((x) => !x.settled).length >= MAX_PENDING_APPROVALS) {
-      return Promise.reject(new ProviderError(RPC_ERR.LIMIT, "Too many requests are waiting for approval in PQ Wallet"));
+  /** R5-04: a global cap, a cap per source (sites / WalletConnect), and a small cap per site, session or app. */
+  function admit(kind: Kind, source: Source, capKey: string): ProviderError | null {
+    const open = [...approvals.values()].filter((x) => !x.settled);
+    const busy = new ProviderError(RPC_ERR.LIMIT, "Too many requests are waiting for approval in PQ Wallet");
+    if (open.length >= MAX_PENDING_APPROVALS || open.filter((x) => x.source === source).length >= MAX_PENDING_PER_SOURCE) return busy;
+    if (kind === "wc-proposal" && open.filter((x) => x.kind === "wc-proposal").length >= MAX_PENDING_WC_PROPOSALS) return busy;
+    if (open.filter((x) => x.capKey === capKey).length >= MAX_PENDING_PER_SITE) {
+      return new ProviderError(RPC_ERR.PENDING, "A request from this site is already waiting in PQ Wallet. Answer it first.");
     }
+    return null;
+  }
+
+  function openApproval(kind: Kind, source: Source, origin: string, tx: DappTx | null, wc: WcInfoView | null = null, opts: ApprovalOptions = {}): Promise<unknown> {
+    const topic = opts.topic ?? null;
+    const capKey = source === "site" ? "site:" + origin : topic ? "wc:" + topic : "wc-app:" + origin;
+    const refused = admit(kind, source, capKey);
+    if (refused) return Promise.reject(refused);
     const id = randomId();
     let resolve!: (v: unknown) => void, reject!: (e: ProviderError) => void;
     const promise = new Promise<unknown>((res, rej) => { resolve = res; reject = rej; });
     const createdAt = now();
     const a: Approval = {
-      id, kind, source, origin, createdAt, expiresAt: createdAt + APPROVAL_TIMEOUT_MS, tx, wc, reviewIds: new Set(), windowId: null,
+      id, kind, source, origin, createdAt, expiresAt: createdAt + APPROVAL_TIMEOUT_MS, tx, wc, windowId: null,
       timer: setTimeout(() => finish(id, { error: rejected("The request timed out.") }), APPROVAL_TIMEOUT_MS),
-      promise, resolve, reject, settled: false,
+      promise, resolve, reject, reviewId: null, sending: false, settled: false, capKey, topic, beforeSend: opts.beforeSend ?? null,
     };
     approvals.set(id, a);
     void showWindow(a);
@@ -128,10 +191,22 @@ export function createDappHost(deps: DappHostDeps) {
     return (await (same ? same.promise : openApproval("connect", "site", origin, null))) as string[];
   }
 
-  async function sendTransaction(origin: string, tx: DappTx, source: Source = "site", wc: WcInfoView | null = null): Promise<string> {
+  async function sendTransaction(origin: string, tx: DappTx, source: Source = "site", wc: WcInfoView | null = null, opts: ApprovalOptions = {}): Promise<string> {
+    if (source === "site" && deps.isLocked() && !(await hintHas(origin))) {
+      throw new ProviderError(RPC_ERR.UNAUTHORIZED, "Unlock PQ Wallet and connect this site first");
+    }
     const a = await deps.activeAccount().catch(() => null);
     if (a && tx.from && tx.from.toLowerCase() !== a.address.toLowerCase()) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "from is not the connected account");
-    return (await openApproval("tx", source, origin, tx, wc)) as string;
+    return (await openApproval("tx", source, origin, tx, wc, opts)) as string;
+  }
+
+  /** R5-07: ends the open approvals of WalletConnect sessions that were disconnected (by the wallet or the app). */
+  function cancelTopics(gone: (topic: string) => boolean) {
+    for (const a of [...approvals.values()]) {
+      if (a.source === "walletconnect" && a.topic !== null && !a.settled && gone(a.topic)) {
+        finish(a.id, { error: new ProviderError(RPC_ERR.UNAUTHORIZED, "This WalletConnect session was disconnected") });
+      }
+    }
   }
 
   async function disconnect(origin: string): Promise<void> {
@@ -139,7 +214,7 @@ export function createDappHost(deps: DappHostDeps) {
     if (s === null) throw new DappUserError("LOCKED", "Your wallet is locked");
     await saveSites(s.filter((x) => x.origin !== origin));
     for (const a of [...approvals.values()]) if (a.source === "site" && a.origin === origin) finish(a.id, { error: new ProviderError(RPC_ERR.UNAUTHORIZED, "This site was disconnected") });
-    for (const [port, o] of ports) if (o === origin) { post(port, { event: "accountsChanged", data: [] }); post(port, { event: "disconnect" }); }
+    for (const [port, o] of ports) if (o === origin) { postAccounts(port, []); post(port, { event: "disconnect" }); }
   }
 
   async function rpc(method: string, params: unknown[]): Promise<unknown> {
@@ -173,7 +248,13 @@ export function createDappHost(deps: DappHostDeps) {
   };
 
   function post(port: chrome.runtime.Port, m: Record<string, unknown>) {
-    try { port.postMessage(m); } catch { ports.delete(port); }
+    try { port.postMessage(m); } catch { ports.delete(port); sentAccounts.delete(port); }
+  }
+  /** The account list each port was last told, so sites that never had access get no lock/unlock/switch events. */
+  const sentAccounts = new Map<chrome.runtime.Port, string>();
+  function postAccounts(port: chrome.runtime.Port, accounts: string[], event = "accountsChanged") {
+    sentAccounts.set(port, JSON.stringify(accounts));
+    post(port, event === "hello" ? { event, data: { chainId: CHAIN_ID_HEX, accounts } } : { event, data: accounts });
   }
 
   function onPort(port: chrome.runtime.Port) {
@@ -181,11 +262,11 @@ export function createDappHost(deps: DappHostDeps) {
     if (!origin) { port.disconnect(); return; }
     ports.set(port, origin);
     let inflight = 0;
-    port.onDisconnect.addListener(() => { ports.delete(port); });
+    port.onDisconnect.addListener(() => { ports.delete(port); sentAccounts.delete(port); });
     port.onMessage.addListener((msg: unknown) => {
       if (!isPlain(msg)) return;
       if (msg.hello === true) {
-        void accountsFor(origin).then((accounts) => post(port, { event: "hello", data: { chainId: CHAIN_ID_HEX, accounts } }));
+        void accountsFor(origin).then((accounts) => postAccounts(port, accounts, "hello"));
         return;
       }
       const id = msg.id;
@@ -200,11 +281,15 @@ export function createDappHost(deps: DappHostDeps) {
   }
 
   async function notifyAccounts() {
+    if (!deps.isLocked()) await loadSites().catch(() => null);
     const seen = new Map<string, string[]>();
     for (const [port, origin] of [...ports]) {
       let acc = seen.get(origin);
       if (!acc) { acc = await accountsFor(origin).catch(() => []); seen.set(origin, acc); }
-      post(port, { event: "accountsChanged", data: acc });
+      const last = sentAccounts.get(port);
+      if (acc.length === 0 && (last === undefined || last === "[]")) continue;
+      if (last === JSON.stringify(acc)) continue;
+      postAccounts(port, acc);
     }
   }
 
@@ -222,7 +307,7 @@ export function createDappHost(deps: DappHostDeps) {
     /** Called when the wallet locks: forget the decrypted site list and tell every site its account is gone. */
     onLock() { sites = null; void notifyAccounts(); },
     /** Hooks for WalletConnect (part 2): its requests use the same approval windows and send path. */
-    internal: { openApproval, finish, approvals, sendTransaction },
+    internal: { openApproval, finish, approvals, sendTransaction, cancelTopics },
 
     async view(requestId: string): Promise<DappRequestView> {
       const a = need(requestId);
@@ -265,17 +350,32 @@ export function createDappHost(deps: DappHostDeps) {
       if (a.tx.from && acct && a.tx.from.toLowerCase() !== acct.address.toLowerCase()) {
         throw new DappUserError("ACCOUNT_MISMATCH", "The site asked to send from a different account. Switch to that account in PQ Wallet, or reject this request.");
       }
+      if (a.wc?.verify === "scam") {
+        finish(a.id, { error: new ProviderError(RPC_ERR.UNAUTHORIZED, "This app's domain is flagged as a scam") });
+        throw new DappUserError("SCAM_DOMAIN", "This app's domain is flagged as a scam, so PQ Wallet refused the request.");
+      }
       const review = await deps.reviewCall(a.tx);
-      a.reviewIds.add(review.reviewId);
+      // R5-03: only the newest review can be sent.
+      a.reviewId = review.reviewId;
       return review;
     },
-    async sendTx(requestId: string, reviewId: string): Promise<SentView> {
+    async sendTx(requestId: string, reviewId: string, acceptMismatch = false): Promise<SentView> {
       requireUnlocked();
       const a = need(requestId, "tx");
-      if (a.settled || !a.reviewIds.has(reviewId)) throw new DappUserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
-      a.reviewIds.delete(reviewId);
-      // Any safety refusal throws here and leaves the request open: the site gets nothing until the user rejects it.
-      const sent = await deps.send(reviewId);
+      if (a.settled || a.sending || a.reviewId !== reviewId) throw new DappUserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
+      // R5-02: WalletConnect Verify is enforced on every transaction, not only when the session was approved.
+      if (a.wc?.verify === "scam") throw new DappUserError("SCAM_DOMAIN", "This app's domain is flagged as a scam, so PQ Wallet won't send its transactions.");
+      if (a.wc?.verify === "mismatch" && !acceptMismatch) {
+        throw new DappUserError("VERIFY_MISMATCH", "This app's domain doesn't match the site it says it is. Confirm the warning to continue.");
+      }
+      a.reviewId = null;
+      a.sending = true;
+      let sent: SentView;
+      try {
+        await a.beforeSend?.();
+        // Any safety refusal throws here and leaves the request open: the site gets nothing until the user rejects it.
+        sent = await deps.send(reviewId);
+      } finally { a.sending = false; }
       if (sent.txHash) finish(a.id, { result: sent.txHash }, false);
       else {
         finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "Sent, but not confirmed yet. Check Activity in PQ Wallet before trying again.", { userOpHash: sent.userOpHash }) }, false);

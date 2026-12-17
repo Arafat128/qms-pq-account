@@ -14,6 +14,7 @@ import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } fro
 import { ChromeStorageAdapter } from "./storageAdapter";
 import { createDappHost, DappUserError } from "./dappHost";
 import { createWcHost } from "./wcHost";
+import { createWcAnswerStore } from "./wcAnswers";
 import { WC_ALARM } from "../shared/wcPolicy";
 import { DAPP_PORT, type SiteGrant } from "../shared/dapp";
 import { createWatchChain, withLeaves } from "../core/watchChain";
@@ -706,7 +707,7 @@ const handlers: Handlers = {
   dappApprove: ({ requestId, acceptMismatch }) => dapp.approveConnect(requestId, acceptMismatch === true),
   dappReject: ({ requestId }) => dapp.reject(requestId),
   dappReviewTx: ({ requestId }) => dapp.reviewTx(requestId),
-  dappSendTx: ({ requestId, reviewId }) => dapp.sendTx(requestId, reviewId),
+  dappSendTx: ({ requestId, reviewId, acceptMismatch }) => dapp.sendTx(requestId, reviewId, acceptMismatch === true),
   async listConnections() {
     const sites = await dapp.listSites();
     return { sites, walletConnect: await wc.list() };
@@ -738,6 +739,7 @@ const wc = createWcHost({
   activeAddress: async () => (core.isLocked() ? null : core.getAddress(await activeAccountId())),
   getActive: async () => (await ext.get<boolean>("wcActive")) === true,
   setActive: (v) => ext.set("wcActive", v),
+  answers: createWcAnswerStore(new ChromeStorageAdapter(chrome.storage.session, "ext:"), ext),
 });
 const OFFSCREEN_URL = chrome.runtime.getURL("offscreen.html");
 

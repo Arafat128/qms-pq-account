@@ -37,7 +37,7 @@ export function ConnectedSites({ nav }: { nav: Nav }) {
             <Button variant="soft" busy={busy === s.origin} onClick={() => void run(s.origin, () => api({ type: "disconnectSite", origin: s.origin }), "Disconnected")} data-testid="site-disconnect">Disconnect</Button>
           </div>
         ))}
-        {v && v.sites.length > 1 && (
+        {v && v.sites.length > 0 && (
           <Button variant="danger" busy={busy === "*"} onClick={() => void run("*", () => api({ type: "disconnectAllSites" }), "All sites disconnected")} data-testid="sites-disconnect-all">Disconnect all</Button>
         )}
         <p className="micro">Connected sites can see your active address and ask you to approve transactions. Message signing is always off.</p>

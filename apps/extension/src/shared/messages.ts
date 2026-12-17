@@ -1,4 +1,5 @@
 import { AUTO_LOCK_OPTIONS } from "./constants";
+import { normalizeOrigin } from "./dapp";
 
 export type Request =
   | { type: "getState" }
@@ -36,7 +37,7 @@ export type Request =
   | { type: "dappApprove"; requestId: string; acceptMismatch?: true }
   | { type: "dappReject"; requestId: string }
   | { type: "dappReviewTx"; requestId: string }
-  | { type: "dappSendTx"; requestId: string; reviewId: string }
+  | { type: "dappSendTx"; requestId: string; reviewId: string; acceptMismatch?: true }
   | { type: "listConnections" }
   | { type: "disconnectSite"; origin: string }
   | { type: "disconnectAllSites" }
@@ -198,7 +199,8 @@ const reviewId = str(32, 32, /^[0-9a-f]+$/);
 const url = str(8, 200, /^https?:\/\/[^\s]+$/);
 const blob = str(2, 1_000_000);
 const requestId = str(32, 32, /^[0-9a-f]+$/);
-const origin = str(8, 200, /^https?:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/);
+/** R5-06: the same rule that admits a site when it connects, so every connected site can also be disconnected. */
+const origin: Check = (v) => typeof v === "string" && normalizeOrigin(v) === v;
 const bool: Check = (v) => typeof v === "boolean";
 /** At most this many backup RPCs and extra bundlers each. */
 export const MAX_EXTRA_URLS = 3;
@@ -221,7 +223,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   dappApprove: { requestId: { check: requestId }, acceptMismatch: { check: (v) => v === true, optional: true } },
   dappReject: { requestId: { check: requestId } },
   dappReviewTx: { requestId: { check: requestId } },
-  dappSendTx: { requestId: { check: requestId }, reviewId: { check: reviewId } },
+  dappSendTx: { requestId: { check: requestId }, reviewId: { check: reviewId }, acceptMismatch: { check: (v) => v === true, optional: true } },
   listConnections: {},
   disconnectSite: { origin: { check: origin } },
   disconnectAllSites: {},

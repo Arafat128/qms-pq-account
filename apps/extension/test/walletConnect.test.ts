@@ -15,8 +15,11 @@ const proposal = (over: Record<string, unknown> = {}) => ({
   required: {}, optional: { eip155: { chains: ["eip155:1", "eip155:19480"], methods: ["eth_sendTransaction", "personal_sign"], events: ["accountsChanged"] } },
   ...over,
 });
-const request = (h: any, over: Record<string, unknown> = {}) => ({
-  wc: "request", key: "r:" + TOPIC + ":7", topic: TOPIC, id: 7, chainId: "eip155:19480", method: "eth_sendTransaction",
+let nextId = 7;
+/** A live session for TOPIC, as the offscreen page reports it (requests from unknown sessions are refused). */
+const withSession = (h: any) => { h.offscreenDoc.sessions = [{ topic: TOPIC, name: "Demo DEX", url: "https://dex.example", icon: null, expiry: Math.floor(Date.now() / 1000) + 3600 }]; };
+const request = (h: any, over: Record<string, unknown> = {}, id = nextId++) => ({
+  wc: "request", key: "r:" + TOPIC + ":" + id, topic: TOPIC, id, chainId: "eip155:19480", method: "eth_sendTransaction",
   params: [{ from: h.addr(), to: RECIPIENT, value: "0xe8d4a51000" }], verify: { origin: "https://dex.example", validation: "VALID" },
   name: "Demo DEX", url: "https://dex.example", accounts: ["eip155:19480:" + h.addr()], ...over,
 });
@@ -105,7 +108,7 @@ describe("WalletConnect: session proposals", () => {
 
 describe("WalletConnect: transaction requests use the same approval and R5-safe send path", () => {
   it("eth_sendTransaction: approval window, review, send, and the tx hash back to the app", async () => {
-    const h = await boot(); await h.setup();
+    const h = await boot(); await h.setup(); withSession(h);
     const answer = h.fromOffscreen(request(h));
     const id = await h.lastRequestId();
     const view = await h.ok<any>({ type: "dappGetRequest", requestId: id });
@@ -117,7 +120,7 @@ describe("WalletConnect: transaction requests use the same approval and R5-safe 
   }, T);
 
   it("signing, other chains and other methods are refused with no window", async () => {
-    const h = await boot(); await h.setup();
+    const h = await boot(); await h.setup(); withSession(h);
     expect((await h.fromOffscreen(request(h, { key: "a", method: "personal_sign", params: ["0x00", h.addr()] }))).error.code).toBe(4200);
     expect((await h.fromOffscreen(request(h, { key: "b", method: "eth_signTypedData_v4" }))).error.code).toBe(4200);
     expect((await h.fromOffscreen(request(h, { key: "c", chainId: "eip155:1" }))).error.code).toBe(4902);
@@ -126,7 +129,7 @@ describe("WalletConnect: transaction requests use the same approval and R5-safe 
   }, T);
 
   it("R5: a foreign key use blocks the app's transaction; rejecting answers 4001", async () => {
-    const h = await boot(); await h.setup();
+    const h = await boot(); await h.setup(); withSession(h);
     await h.thief(700, STEAL);
     await h.ok({ type: "lock" });
     await h.ok({ type: "unlock", passphrase: PASS });

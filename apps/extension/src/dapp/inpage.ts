@@ -65,7 +65,7 @@ type Listener = (...args: unknown[]) => void;
     const a = args as { method?: unknown; params?: unknown } | null;
     if (!a || typeof a !== "object" || typeof a.method !== "string") return Promise.reject(new ProviderRpcError(-32600, "Invalid request"));
     let params: unknown;
-    try { params = a.params === undefined ? undefined : structuredClone(a.params); } catch { return Promise.reject(new ProviderRpcError(-32602, "params must be serializable")); }
+    try { params = a.params === undefined ? undefined : JSON.parse(JSON.stringify(a.params)); } catch { return Promise.reject(new ProviderRpcError(-32602, "params must be JSON")); }
     const method = a.method;
     const id = crypto.randomUUID();
     return new Promise((resolve, reject) => {
@@ -89,7 +89,7 @@ type Listener = (...args: unknown[]) => void;
     once: (event: string, f: Listener) => { const g: Listener = (...x) => { off(event, g); f(...x); }; return on(event, g); },
     removeAllListeners: (event?: string) => { if (event === undefined) listeners.clear(); else listeners.delete(event); return provider; },
     listenerCount: (event: string) => listeners.get(event)?.size ?? 0,
-    isConnected: () => true,
+    isConnected: () => ready,
     enable: () => request({ method: "eth_requestAccounts" }),
     get chainId() { return CHAIN; },
     get networkVersion() { return "19480"; },

@@ -10,6 +10,20 @@ import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 
 const closeWindow = () => window.close();
 const DATA_PREVIEW_BYTES = 512;
+/** Approve buttons stay disabled this long after the window shows or regains focus, so a click meant for the page behind can't land on them. */
+const ARM_DELAY_MS = 600;
+
+function useArmed(): boolean {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => { setArmed(false); clearTimeout(t); t = setTimeout(() => setArmed(true), ARM_DELAY_MS); };
+    arm();
+    window.addEventListener("focus", arm);
+    return () => { clearTimeout(t); window.removeEventListener("focus", arm); };
+  }, []);
+  return armed;
+}
 
 const VERIFY: Record<WcInfoView["verify"], { label: string; tone: "ok" | "warn" | "danger" | "info"; text: string }> = {
   verified: { label: "Verified", tone: "ok", text: "WalletConnect Verify confirmed this app runs on the domain shown." },
@@ -62,6 +76,7 @@ const reject = async (requestId: string) => {
 };
 
 function ConnectApproval({ req }: { req: DappRequestView }) {
+  const armed = useArmed();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const approve = async () => {
@@ -86,7 +101,7 @@ function ConnectApproval({ req }: { req: DappRequestView }) {
       <div className="grow" />
       <div className="btn-row">
         <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
-        <Button icon="check" busy={busy} onClick={approve} data-testid="dapp-approve">Connect</Button>
+        <Button icon="check" busy={busy} disabled={!armed} onClick={approve} data-testid="dapp-approve">Connect</Button>
       </div>
     </div>
   );
@@ -101,7 +116,10 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<SentView | null>(null);
   const [ack, setAck] = useState(false);
+  const [mismatchAck, setMismatchAck] = useState(false);
+  const armed = useArmed();
   const now = useNow();
+  const wc = req.walletConnect;
 
   const load = useCallback(async () => {
     setLoading(true); setError(null); setCode("");
@@ -114,7 +132,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const confirm = async () => {
     if (!review) return;
     setBusy(true); setError(null);
-    try { setSent(await api({ type: "dappSendTx", requestId: req.requestId, reviewId: review.reviewId })); }
+    try { setSent(await api({ type: "dappSendTx", requestId: req.requestId, reviewId: review.reviewId, ...(wc?.verify === "mismatch" ? { acceptMismatch: true as const } : {}) })); }
     catch (e) { setReview(null); setError(errorText(e)); setCode(e instanceof ApiError ? e.code : ""); }
     finally { setBusy(false); }
   };
@@ -137,7 +155,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
   }
 
   const isCall = tx.dataBytes > 0;
-  const needsAck = !!review && (isCall || review.warnings.newRecipient || review.warnings.lookalike);
+  const needsAck = !!review && (isCall || review.warnings.newRecipient || review.warnings.lookalike || review.warnings.self);
   const secs = review ? Math.max(0, Math.ceil((review.expiresAt - now) / 1000)) : 0;
   const expired = !!review && secs === 0;
   const funds = review ? fundsNotice(review) : null;
@@ -162,6 +180,8 @@ function TxApproval({ req }: { req: DappRequestView }) {
         </Notice>
       )}
       {review?.warnings.lookalike && <Notice tone="danger" title="Look-alike address" icon="alert">{LOOKALIKE_WARNING}</Notice>}
+      {wc && wc.verify !== "verified" && <Notice tone={VERIFY[wc.verify].tone} title={VERIFY[wc.verify].label} icon="alert"><span data-testid="wc-verify-text">{VERIFY[wc.verify].text}</span></Notice>}
+      {review?.warnings.self && <Notice tone="warn" title="Sending to yourself" icon="alert"><span data-testid="dapp-self">This sends to your own PQ Wallet account. It still uses one of your one-time keys and pays a network fee.</span></Notice>}
       {review?.warnings.newRecipient && !isCall && <Notice tone="warn" title="New recipient" icon="alert">You haven't sent to this address before. Check it against a trusted source.</Notice>}
       {review && (
         <div className="card tight">
@@ -180,11 +200,17 @@ function TxApproval({ req }: { req: DappRequestView }) {
           <span>{isCall ? "I trust this site and want to run this contract call" : "I've checked this address"}</span>
         </label>
       )}
+      {wc?.verify === "mismatch" && (
+        <label className="check" data-testid="wc-mismatch-ack">
+          <input type="checkbox" checked={mismatchAck} onChange={(e) => setMismatchAck(e.target.checked)} />
+          <span>I opened this app myself and trust it despite the warning</span>
+        </label>
+      )}
       <div className="grow" />
       <div className="btn-row">
         <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
         {review && !expired
-          ? <Button icon="key" busy={busy} disabled={(needsAck && !ack) || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
+          ? <Button icon="key" busy={busy} disabled={!armed || (needsAck && !ack) || (wc?.verify === "mismatch" && !mismatchAck) || wc?.verify === "scam" || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
           : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
       </div>
       {review && <p className="micro center-text">{expired ? "This review expired. Check again for a fresh quote." : "This review is valid for " + secs + "s."}</p>}
@@ -194,6 +220,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
 
 function WcProposalApproval({ req }: { req: DappRequestView }) {
   const wc = req.walletConnect!;
+  const armed = useArmed();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ack, setAck] = useState(false);
@@ -230,7 +257,7 @@ function WcProposalApproval({ req }: { req: DappRequestView }) {
       <div className="grow" />
       <div className="btn-row">
         <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
-        <Button icon="check" busy={busy} disabled={blocked || (wc.verify === "mismatch" && !ack)} onClick={approve} data-testid="dapp-approve">Connect</Button>
+        <Button icon="check" busy={busy} disabled={!armed || blocked || (wc.verify === "mismatch" && !ack)} onClick={approve} data-testid="dapp-approve">Connect</Button>
       </div>
     </div>
   );

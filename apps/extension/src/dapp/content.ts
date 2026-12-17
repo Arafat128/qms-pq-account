@@ -41,11 +41,26 @@
     if (inflight.size >= MAX_INFLIGHT) { toPage({ id: d.id, error: { code: -32005, message: "Too many requests waiting" } }); return; }
     inflight.add(d.id);
     const msg = { id: d.id, method: d.method, params: d.params };
-    try { (port ?? open()).postMessage(msg); } catch {
-      try { open().postMessage(msg); } catch {
-        inflight.delete(d.id);
-        toPage({ id: d.id, error: { code: 4900, message: "PQ Wallet is not available. Reload the page and try again." } });
-      }
+    // Extension messaging is JSON only: a request it can't carry is refused here, and never costs a new port.
+    try { JSON.stringify(msg); } catch {
+      inflight.delete(d.id);
+      toPage({ id: d.id, error: { code: -32602, message: "params must be JSON" } });
+      return;
+    }
+    const fail = () => {
+      inflight.delete(d.id as string);
+      toPage({ id: d.id, error: { code: 4900, message: "PQ Wallet is not available. Reload the page and try again." } });
+    };
+    const live = port;
+    try { (live ?? open()).postMessage(msg); } catch {
+      // Reopen only once, and only after dropping the old port, so ports can't pile up.
+      if (live === null) { fail(); return; }
+      try { live.disconnect(); } catch { /* already closed */ }
+      if (port === live) port = null;
+      for (const id of inflight) if (id !== d.id) toPage({ id, error: { code: 4900, message: "PQ Wallet restarted. Please try again." } });
+      inflight.clear();
+      inflight.add(d.id);
+      try { open().postMessage(msg); } catch { fail(); }
     }
   });
   toPage({ ready: true });
