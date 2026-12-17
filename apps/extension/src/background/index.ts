@@ -13,6 +13,8 @@ import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
 import { createDappHost, DappUserError } from "./dappHost";
+import { createWcHost } from "./wcHost";
+import { WC_ALARM } from "../shared/wcPolicy";
 import { DAPP_PORT, type SiteGrant } from "../shared/dapp";
 import { createWatchChain, withLeaves } from "../core/watchChain";
 import { readSignedLeaves } from "./signedLeaves";
@@ -701,11 +703,16 @@ const handlers: Handlers = {
   // ---- sites (EIP-1193) ------------------------------------------------------
   // Only the wallet's own pages send these. A site's request is answered only after one of them approves it here.
   dappGetRequest: ({ requestId }) => dapp.view(requestId),
-  dappApprove: ({ requestId }) => dapp.approveConnect(requestId),
+  dappApprove: ({ requestId, acceptMismatch }) => dapp.approveConnect(requestId, acceptMismatch === true),
   dappReject: ({ requestId }) => dapp.reject(requestId),
   dappReviewTx: ({ requestId }) => dapp.reviewTx(requestId),
   dappSendTx: ({ requestId, reviewId }) => dapp.sendTx(requestId, reviewId),
-  async listConnections() { return { sites: await dapp.listSites() }; },
+  async listConnections() {
+    const sites = await dapp.listSites();
+    return { sites, walletConnect: await wc.list() };
+  },
+  wcPair: ({ uri }) => { requireUnlocked(); return wc.pair(uri); },
+  wcDisconnect: ({ topic }) => wc.disconnect(topic),
   disconnectSite: ({ origin }) => dapp.disconnectSite(origin),
   disconnectAllSites: () => dapp.disconnectAllSites(),
 };
@@ -725,6 +732,14 @@ const dapp = createDappHost({
   rpcUrl: () => settings.rpcUrl,
 });
 chrome.windows?.onRemoved?.addListener((windowId) => dapp.onWindowRemoved(windowId));
+
+const wc = createWcHost({
+  host: dapp,
+  activeAddress: async () => (core.isLocked() ? null : core.getAddress(await activeAccountId())),
+  getActive: async () => (await ext.get<boolean>("wcActive")) === true,
+  setActive: (v) => ext.set("wcActive", v),
+});
+const OFFSCREEN_URL = chrome.runtime.getURL("offscreen.html");
 
 
 // ---- R-01 security watch ------------------------------------------------------
@@ -1042,6 +1057,8 @@ async function onWake() {
     const r = await chrome.alarms.get(RECONCILE_ALARM);
     if (!r || r.periodInMinutes !== RECONCILE_PERIOD_MIN) scheduleReconcile();
   } catch { scheduleReconcile(); }
+  void chrome.alarms.create(WC_ALARM, { periodInMinutes: 1 });
+  void wc.keepAlive();
   const snap = await readSnapshot().catch(() => null);
   if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
 }
@@ -1053,6 +1070,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === WATCH_ALARM) void runWatch();
   // Runs only while unlocked; never counts as activity for the auto-lock.
   else if (alarm.name === RECONCILE_ALARM) void reconcilePending();
+  // Keeps the WalletConnect offscreen page open while sessions exist (it reconnects to the relay if it was closed).
+  else if (alarm.name === WC_ALARM) void wc.keepAlive();
 });
 
 async function openWallet(accountId: string, action: "cancel" | "review") {
@@ -1084,7 +1103,7 @@ async function handle(req: Request): Promise<unknown> {
   await enforceIdle();
   const result = await (handlers[req.type] as (r: Request) => Promise<unknown>)(req);
   if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
-  if (ACCOUNT_EVENTS.has(req.type)) void dapp.notifyAccounts();
+  if (ACCOUNT_EVENTS.has(req.type)) { void dapp.notifyAccounts(); void wc.onAccountsChanged(); }
   return result;
 }
 
@@ -1096,6 +1115,8 @@ function toError(e: unknown): Response {
 
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+  // The WalletConnect offscreen page forwards app proposals and requests; they are answered only after approval.
+  if (sender.id === chrome.runtime.id && sender.url === OFFSCREEN_URL) return wc.onOffscreen(message, sendResponse);
   if (!isTrustedSender(sender)) return false;
   const req = parseRequest(message);
   if (!req) {

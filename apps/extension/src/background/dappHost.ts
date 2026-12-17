@@ -3,7 +3,7 @@ import {
   APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, ProviderError, RPC_ERR, grantSite, isPlain, liveSites, rejected, routeDappRequest, selectorOf, senderOrigin, toProviderError,
   type DappContext, type DappTx, type SiteGrant,
 } from "../shared/dapp";
-import type { ConnectedSiteView, DappRequestView, DappTxView, ReviewView, SentView } from "../shared/messages";
+import type { ConnectedSiteView, DappRequestView, DappTxView, ReviewView, SentView, WcInfoView } from "../shared/messages";
 
 /** A refusal shown in the wallet's own UI (the background maps it to an { ok: false, code } response). */
 export class DappUserError extends Error {
@@ -29,7 +29,7 @@ type Kind = DappRequestView["kind"];
 type Source = DappRequestView["source"];
 interface Approval {
   id: string; kind: Kind; source: Source; origin: string; createdAt: number; expiresAt: number;
-  tx: DappTx | null; reviewIds: Set<string>; windowId: number | null; timer: ReturnType<typeof setTimeout>;
+  tx: DappTx | null; wc: WcInfoView | null; reviewIds: Set<string>; windowId: number | null; timer: ReturnType<typeof setTimeout>;
   promise: Promise<unknown>; resolve: (v: unknown) => void; reject: (e: ProviderError) => void;
   /** Set once a send was signed: the window stays open to show the result, and closing it rejects nothing. */
   settled: boolean;
@@ -95,7 +95,7 @@ export function createDappHost(deps: DappHostDeps) {
     }
   }
 
-  function openApproval(kind: Kind, source: Source, origin: string, tx: DappTx | null): Promise<unknown> {
+  function openApproval(kind: Kind, source: Source, origin: string, tx: DappTx | null, wc: WcInfoView | null = null): Promise<unknown> {
     if ([...approvals.values()].filter((x) => !x.settled).length >= MAX_PENDING_APPROVALS) {
       return Promise.reject(new ProviderError(RPC_ERR.LIMIT, "Too many requests are waiting for approval in QMS Wallet"));
     }
@@ -104,7 +104,7 @@ export function createDappHost(deps: DappHostDeps) {
     const promise = new Promise<unknown>((res, rej) => { resolve = res; reject = rej; });
     const createdAt = now();
     const a: Approval = {
-      id, kind, source, origin, createdAt, expiresAt: createdAt + APPROVAL_TIMEOUT_MS, tx, reviewIds: new Set(), windowId: null,
+      id, kind, source, origin, createdAt, expiresAt: createdAt + APPROVAL_TIMEOUT_MS, tx, wc, reviewIds: new Set(), windowId: null,
       timer: setTimeout(() => finish(id, { error: rejected("The request timed out.") }), APPROVAL_TIMEOUT_MS),
       promise, resolve, reject, settled: false,
     };
@@ -128,10 +128,10 @@ export function createDappHost(deps: DappHostDeps) {
     return (await (same ? same.promise : openApproval("connect", "site", origin, null))) as string[];
   }
 
-  async function sendTransaction(origin: string, tx: DappTx, source: Source = "site"): Promise<string> {
+  async function sendTransaction(origin: string, tx: DappTx, source: Source = "site", wc: WcInfoView | null = null): Promise<string> {
     const a = await deps.activeAccount().catch(() => null);
     if (a && tx.from && tx.from.toLowerCase() !== a.address.toLowerCase()) throw new ProviderError(RPC_ERR.UNAUTHORIZED, "from is not the connected account");
-    return (await openApproval("tx", source, origin, tx)) as string;
+    return (await openApproval("tx", source, origin, tx, wc)) as string;
   }
 
   async function disconnect(origin: string): Promise<void> {
@@ -232,15 +232,22 @@ export function createDappHost(deps: DappHostDeps) {
       const acct = await deps.activeAccount().catch(() => null);
       return {
         requestId: a.id, kind: a.kind, source: a.source, origin: a.origin, createdAt: a.createdAt, expiresAt: a.expiresAt,
-        account: acct, tx: a.tx ? txView(a.tx) : null, done: a.settled || !approvals.has(a.id),
+        account: acct, tx: a.tx ? txView(a.tx) : null, done: a.settled || !approvals.has(a.id), walletConnect: a.wc,
       };
     },
-    async approveConnect(requestId: string): Promise<null> {
+    async approveConnect(requestId: string, acceptMismatch = false): Promise<null> {
       requireUnlocked();
-      const a = need(requestId, "connect");
-      if (a.source !== "site") throw new DappUserError("BAD_REQUEST", "Invalid request");
+      const a = need(requestId);
       const acct = await deps.activeAccount();
       if (!acct) throw new DappUserError("LOCKED", "Your wallet is locked");
+      if (a.kind === "wc-proposal" && a.wc && !a.settled) {
+        // The WalletConnect host builds the session from this address; it grants only chain 19480 and eth_sendTransaction.
+        if (a.wc.verify === "scam") throw new DappUserError("SCAM_DOMAIN", "This app's domain is flagged as a scam, so it can't be connected.");
+        if (a.wc.verify === "mismatch" && !acceptMismatch) throw new DappUserError("VERIFY_MISMATCH", "This app's domain doesn't match the site it says it is. Confirm the warning to continue.");
+        finish(a.id, { result: acct.address });
+        return null;
+      }
+      if (a.kind !== "connect" || a.source !== "site") throw new DappUserError("BAD_REQUEST", "Invalid request");
       await saveSites(grantSite((await loadSites()) ?? [], a.origin, now()));
       finish(a.id, { result: [acct.address] });
       void notifyAccounts();

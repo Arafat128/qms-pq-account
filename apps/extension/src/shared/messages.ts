@@ -33,13 +33,15 @@ export type Request =
   | { type: "getForeignLeafAlert" }
   | { type: "acknowledgeForeignLeaves"; leaves: number[]; confirm: true }
   | { type: "dappGetRequest"; requestId: string }
-  | { type: "dappApprove"; requestId: string }
+  | { type: "dappApprove"; requestId: string; acceptMismatch?: true }
   | { type: "dappReject"; requestId: string }
   | { type: "dappReviewTx"; requestId: string }
   | { type: "dappSendTx"; requestId: string; reviewId: string }
   | { type: "listConnections" }
   | { type: "disconnectSite"; origin: string }
-  | { type: "disconnectAllSites" };
+  | { type: "disconnectAllSites" }
+  | { type: "wcPair"; uri: string }
+  | { type: "wcDisconnect"; topic: string };
 
 export type RequestType = Request["type"];
 
@@ -150,11 +152,23 @@ export interface DappTxView { from: string | null; to: string; valueWei: string;
  * done: already answered (the window can close).
  */
 export interface DappRequestView {
-  requestId: string; kind: "connect" | "tx"; source: "site" | "walletconnect"; origin: string; createdAt: number; expiresAt: number;
+  requestId: string; kind: "connect" | "tx" | "wc-proposal"; source: "site" | "walletconnect"; origin: string; createdAt: number; expiresAt: number;
   account: { label: string; address: string } | null; tx: DappTxView | null; done: boolean;
+  /** WalletConnect only: the app's own description and Verify's verdict on its domain. */
+  walletConnect: WcInfoView | null;
 }
+/**
+ * verify: Reown Verify's verdict on the app's domain. chains / methods: what the app asked for; QMS Wallet grants only
+ * eip155:19480 and eth_sendTransaction.
+ */
+export interface WcInfoView {
+  name: string; url: string; icon: string | null; description: string; verify: "verified" | "mismatch" | "unverified" | "scam";
+  chains: string[]; methods: string[];
+}
+/** expiresAt in ms. */
+export interface WcSessionView { topic: string; name: string; origin: string | null; icon: string | null; expiresAt: number }
 export interface ConnectedSiteView { origin: string; connectedAt: number; expiresAt: number }
-export interface ConnectionsView { sites: ConnectedSiteView[] }
+export interface ConnectionsView { sites: ConnectedSiteView[]; walletConnect: WcSessionView[] }
 
 export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
@@ -167,7 +181,7 @@ export interface ResponseMap {
   getPendingSends: PendingSendsView; releasePendingSends: { released: number };
   getForeignLeafAlert: ForeignLeafView; acknowledgeForeignLeaves: { cleared: number };
   dappGetRequest: DappRequestView; dappApprove: null; dappReject: null; dappReviewTx: ReviewView; dappSendTx: SentView;
-  listConnections: ConnectionsView; disconnectSite: null; disconnectAllSites: null;
+  listConnections: ConnectionsView; disconnectSite: null; disconnectAllSites: null; wcPair: null; wcDisconnect: null;
 }
 
 export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
@@ -204,13 +218,15 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   getForeignLeafAlert: {},
   acknowledgeForeignLeaves: { leaves: { check: leaves }, confirm: { check: (v) => v === true } },
   dappGetRequest: { requestId: { check: requestId } },
-  dappApprove: { requestId: { check: requestId } },
+  dappApprove: { requestId: { check: requestId }, acceptMismatch: { check: (v) => v === true, optional: true } },
   dappReject: { requestId: { check: requestId } },
   dappReviewTx: { requestId: { check: requestId } },
   dappSendTx: { requestId: { check: requestId }, reviewId: { check: reviewId } },
   listConnections: {},
   disconnectSite: { origin: { check: origin } },
   disconnectAllSites: {},
+  wcPair: { uri: { check: str(10, 1000, /^\s*wc:/) } },
+  wcDisconnect: { topic: { check: str(64, 64, /^[0-9a-f]+$/) } },
   createVault: { passphrase: { check: passphrase } },
   unlock: { passphrase: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },

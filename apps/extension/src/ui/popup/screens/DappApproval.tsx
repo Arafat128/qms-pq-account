@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { DappRequestView, ReviewView, SentView } from "../../../shared/messages";
+import type { DappRequestView, ReviewView, SentView, WcInfoView } from "../../../shared/messages";
 import { CHAIN_ID, txUrl } from "../../../shared/constants";
 import { formatUnits, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
@@ -11,10 +11,23 @@ import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 const closeWindow = () => window.close();
 const DATA_PREVIEW_BYTES = 512;
 
+const VERIFY: Record<WcInfoView["verify"], { label: string; tone: "ok" | "warn" | "danger" | "info"; text: string }> = {
+  verified: { label: "Verified", tone: "ok", text: "WalletConnect Verify confirmed this app runs on the domain shown." },
+  unverified: { label: "Unverified", tone: "warn", text: "WalletConnect Verify couldn't check this domain. Make sure you opened the app yourself." },
+  mismatch: { label: "Domain mismatch", tone: "danger", text: "The app's domain doesn't match where the request came from. This is a common phishing sign." },
+  scam: { label: "Known scam", tone: "danger", text: "This domain is on WalletConnect's scam list. QMS Wallet won't connect it." },
+};
+
+export function VerifyBadge({ wc }: { wc: WcInfoView }) {
+  const v = VERIFY[wc.verify];
+  return <span className={"verify-badge verify-" + v.tone} data-testid="wc-verify" data-status={wc.verify}>{v.label}</span>;
+}
+
 export function SiteCard({ req }: { req: DappRequestView }) {
   return (
     <div className="card tight dapp-site" data-testid="dapp-site">
       <span className="eyebrow">{req.source === "walletconnect" ? "App via WalletConnect" : "Website"}</span>
+      {req.walletConnect && <span className="wc-name"><strong>{req.walletConnect.name}</strong> <VerifyBadge wc={req.walletConnect} /></span>}
       <strong className="mono dapp-origin" data-testid="dapp-origin">{req.origin}</strong>
       <span className="micro">{req.source === "site" ? "Address checked by your browser, not by the site." : "Domain reported by the app and checked by WalletConnect Verify."}</span>
     </div>
@@ -39,6 +52,7 @@ export function DappApproval({ requestId }: { requestId: string }) {
     );
   }
   if (!req) return <div className="screen stack"><p className="micro center-text">Loading request…</p></div>;
+  if (req.kind === "wc-proposal") return <WcProposalApproval req={req} />;
   return req.kind === "connect" ? <ConnectApproval req={req} /> : <TxApproval req={req} />;
 }
 
@@ -174,6 +188,50 @@ function TxApproval({ req }: { req: DappRequestView }) {
           : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
       </div>
       {review && <p className="micro center-text">{expired ? "This review expired. Check again for a fresh quote." : "This review is valid for " + secs + "s."}</p>}
+    </div>
+  );
+}
+
+function WcProposalApproval({ req }: { req: DappRequestView }) {
+  const wc = req.walletConnect!;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [ack, setAck] = useState(false);
+  const v = VERIFY[wc.verify];
+  const blocked = wc.verify === "scam";
+  const asksSigning = wc.methods.filter((m) => m !== "eth_sendTransaction");
+  const otherChains = wc.chains.filter((c) => c !== "eip155:" + CHAIN_ID);
+  const approve = async () => {
+    setBusy(true); setError(null);
+    try { await api({ type: "dappApprove", requestId: req.requestId, ...(wc.verify === "mismatch" ? { acceptMismatch: true as const } : {}) }); closeWindow(); }
+    catch (e) { setError(errorText(e)); setBusy(false); }
+  };
+  return (
+    <div className="screen stack" data-testid="wc-proposal">
+      <div className="screen-head"><h2>Connect this app?</h2></div>
+      <SiteCard req={req} />
+      <Notice tone={v.tone} title={v.label} icon={v.tone === "ok" ? "shieldCheck" : "alert"}><span data-testid="wc-verify-text">{v.text}</span></Notice>
+      {wc.description && <p className="micro">{wc.description}</p>}
+      <div className="card tight">
+        <Row k="Account" v={req.account?.label ?? "…"} />
+        <Row k="Network granted" v={"QMS Testnet 2 · " + CHAIN_ID} />
+        <Row k="Allowed" v="Send transactions (each one needs your approval)" />
+        {otherChains.length > 0 && <Row k="Not granted" v={otherChains.length + " other network" + (otherChains.length === 1 ? "" : "s")} />}
+        {asksSigning.length > 0 && <Row k="Not granted" v={<span className="mono" data-testid="wc-denied">{asksSigning.slice(0, 4).join(", ")}</span>} />}
+      </div>
+      <p className="micro">Message signing is never granted: each signature would use up one of your one-time post-quantum keys.</p>
+      {wc.verify === "mismatch" && (
+        <label className="check" data-testid="wc-mismatch-ack">
+          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+          <span>I opened this app myself and trust it despite the warning</span>
+        </label>
+      )}
+      {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
+      <div className="grow" />
+      <div className="btn-row">
+        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+        <Button icon="check" busy={busy} disabled={blocked || (wc.verify === "mismatch" && !ack)} onClick={approve} data-testid="dapp-approve">Connect</Button>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,100 @@
+import { CHAIN_ID } from "./constants";
+import { normalizeOrigin } from "./dapp";
+
+/** Built-in Reown (WalletConnect) project ID of QMS Wallet. Public by design: it identifies the app to the relay. */
+export const WC_PROJECT_ID = "2de341ab1d507664e35f2000ba32f2c1";
+export const WC_CHAIN = "eip155:" + CHAIN_ID;
+/** The only method a WalletConnect session is ever granted. Message signing is never granted. */
+export const WC_METHODS = ["eth_sendTransaction"] as const;
+export const WC_EVENTS = ["accountsChanged", "chainChanged"] as const;
+export const WC_ALARM = "qms-wc-keepalive";
+export const WC_TARGET = "qms-offscreen";
+
+export type VerifyStatus = "verified" | "mismatch" | "unverified" | "scam";
+
+/** Checks a pairing link: wc:<64-hex topic>@2?relay-protocol=irn&symKey=<64 hex>[&expiryTimestamp=<unix s>]. */
+export function parseWcUri(raw: unknown, nowMs = Date.now()): { ok: true; topic: string } | { ok: false; error: string } {
+  if (typeof raw !== "string") return { ok: false, error: "Paste a WalletConnect link that starts with wc:" };
+  const uri = raw.trim();
+  if (uri.length > 1000) return { ok: false, error: "That link is too long" };
+  const m = /^wc:([0-9a-f]{64})@(\d+)\?([^\s#]+)$/.exec(uri);
+  if (!m) return { ok: false, error: "Paste a WalletConnect link that starts with wc:" };
+  if (m[2] !== "2") return { ok: false, error: "This WalletConnect version isn't supported. Ask the app for a new link." };
+  const q = new URLSearchParams(m[3]);
+  if (q.get("relay-protocol") !== "irn") return { ok: false, error: "This link uses an unknown relay" };
+  if (!/^[0-9a-f]{64}$/.test(q.get("symKey") ?? "")) return { ok: false, error: "This link is incomplete" };
+  const exp = q.get("expiryTimestamp");
+  if (exp !== null) {
+    if (!/^\d{1,12}$/.test(exp)) return { ok: false, error: "This link is malformed" };
+    if (Number(exp) * 1000 <= nowMs) return { ok: false, error: "This link expired. Ask the app for a new one." };
+  }
+  return { ok: true, topic: m[1]! };
+}
+
+export interface VerifyInfo { origin?: unknown; validation?: unknown; isScam?: unknown; verifyUrl?: unknown }
+export function verifyStatus(v: VerifyInfo | null | undefined): VerifyStatus {
+  if (!v || typeof v !== "object") return "unverified";
+  if (v.isScam === true) return "scam";
+  if (v.validation === "VALID") return "verified";
+  if (v.validation === "INVALID") return "mismatch";
+  return "unverified";
+}
+
+/** The domain shown for an app: Verify's origin when it checked one, else the app's own claimed URL. */
+export function wcOrigin(v: VerifyInfo | null | undefined, metadataUrl: unknown): string | null {
+  return normalizeOrigin(v?.origin) ?? normalizeOrigin(metadataUrl);
+}
+
+export interface ProposalNamespace { chains?: unknown; methods?: unknown; events?: unknown }
+type Namespaces = Record<string, ProposalNamespace> | null | undefined;
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+const chainsOf = (key: string, ns: ProposalNamespace) => (key.includes(":") ? [key] : strings(ns.chains));
+
+export type SessionNamespaces = Record<string, { chains: string[]; methods: string[]; events: string[]; accounts: string[] }>;
+export type SessionPlan = { ok: true; namespaces: SessionNamespaces; requestedMethods: string[]; requestedChains: string[] } | { ok: false; reason: "chains" | "methods" | "namespaces"; message: string };
+
+/**
+ * What QMS Wallet grants an app: only QMS Testnet 2 and only eth_sendTransaction, never message signing.
+ * Refuses a proposal that requires anything else, or that doesn't ask for chain 19480 at all.
+ */
+export function planSession(required: Namespaces, optional: Namespaces, address: string | null): SessionPlan {
+  const req = Object.entries(required ?? {});
+  const opt = Object.entries(optional ?? {});
+  const allChains = new Set<string>(), allMethods = new Set<string>(), reqEvents = new Set<string>();
+  for (const [key, ns] of req) {
+    if (!ns || typeof ns !== "object") return { ok: false, reason: "namespaces", message: "This app sent an invalid request" };
+    if (key.split(":")[0] !== "eip155") return { ok: false, reason: "namespaces", message: "This app requires a non-EVM network, which QMS Wallet doesn't support" };
+    const chains = chainsOf(key, ns);
+    if (chains.some((c) => c !== WC_CHAIN)) return { ok: false, reason: "chains", message: "This app requires other networks. QMS Wallet only works on QMS Testnet 2 (chain ID 19480)." };
+    const bad = strings(ns.methods).filter((x) => !(WC_METHODS as readonly string[]).includes(x));
+    if (bad.length) return { ok: false, reason: "methods", message: "This app requires " + bad.slice(0, 3).join(", ") + ". QMS Wallet keeps message signing off to protect your one-time keys." };
+    chains.forEach((c) => allChains.add(c)); strings(ns.methods).forEach((x) => allMethods.add(x)); strings(ns.events).forEach((x) => reqEvents.add(x));
+  }
+  for (const [key, ns] of opt) {
+    if (!ns || typeof ns !== "object" || key.split(":")[0] !== "eip155") continue;
+    chainsOf(key, ns).forEach((c) => allChains.add(c)); strings(ns.methods).forEach((x) => allMethods.add(x));
+  }
+  if (!allChains.has(WC_CHAIN)) return { ok: false, reason: "chains", message: "This app doesn't support QMS Testnet 2 (chain ID 19480)." };
+  const events = [...new Set([...WC_EVENTS, ...reqEvents])];
+  return {
+    ok: true,
+    requestedChains: [...allChains], requestedMethods: [...allMethods],
+    namespaces: { eip155: { chains: [WC_CHAIN], methods: [...WC_METHODS], events, accounts: address ? [WC_CHAIN + ":" + address] : [] } },
+  };
+}
+
+/** A session is usable only before its expiry (WalletConnect expiry is in seconds). */
+export const sessionLive = (expirySec: unknown, nowMs: number) => typeof expirySec === "number" && Number.isFinite(expirySec) && expirySec * 1000 > nowMs;
+
+/** What the offscreen page forwards for each app request and proposal (the background re-checks all of it). */
+export interface WcProposalMsg {
+  wc: "proposal"; key: string; id: number; name: string; url: string; icon: string | null; description: string;
+  verify: VerifyInfo | null; required: Namespaces; optional: Namespaces;
+}
+export interface WcRequestMsg {
+  wc: "request"; key: string; topic: string; id: number; chainId: string; method: string; params: unknown;
+  verify: VerifyInfo | null; name: string; url: string; accounts: string[];
+}
+export interface WcSessionInfo { topic: string; name: string; url: string; icon: string | null; expiry: number }
+export type WcDecision = { approve: SessionNamespaces } | { reject: string };
+export type WcAnswer = { result: unknown } | { error: { code: number; message: string } };

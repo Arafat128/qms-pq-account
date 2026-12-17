@@ -64,9 +64,26 @@ const noRemoteCode = (): Plugin => ({
   },
 });
 
+/**
+ * WalletConnect Core keeps a process-wide instance under a computed globalThis key. The offscreen page runs one Core,
+ * so that sharing is cut out of the pinned SDK at build time (the guard keeps refusing computed global access).
+ * Fails the build if the pinned code changes shape.
+ */
+const wcNoGlobalCore = (): Plugin => ({
+  name: "qms-wc-no-global-core",
+  enforce: "pre",
+  transform(code, id) {
+    if (!/[\/]@walletconnect[\/]core[\/]dist[\/]index.js$/.test(id)) return null;
+    const a = code.indexOf('getGlobalCore(t=""){'), b = code.indexOf("isGlobalCoreDisabled(){");
+    if (a < 0 || b < a) this.error("@walletconnect/core changed: review the global-core patch in vite.config.ts");
+    return { code: code.slice(0, a) + 'getGlobalCore(t=""){}setGlobalCore(t){}' + code.slice(b), map: null };
+  },
+});
 export default defineConfig({
-  plugins: [react(), noMockCore(), noRemoteCode(), selfContained()],
+  plugins: [react(), wcNoGlobalCore(), noMockCore(), noRemoteCode(), selfContained()],
   base: "/",
+  // The WalletConnect SDK reads globals with window[name]; this shim does the same with fixed names (see the file).
+  resolve: { alias: { "@walletconnect/window-getters": here("./src/dapp/shims/windowGetters.ts") } },
   build: {
     outDir: "dist",
     emptyOutDir: true,
@@ -78,6 +95,7 @@ export default defineConfig({
       input: {
         popup: here("./popup.html"),
         onboarding: here("./onboarding.html"),
+        offscreen: here("./offscreen.html"),
         background: here("./src/background/index.ts"),
         inpage: here("./src/dapp/inpage.ts"),
         content: here("./src/dapp/content.ts"),

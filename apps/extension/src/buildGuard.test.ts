@@ -74,5 +74,13 @@ describe("R5 build guard: manifest CSP", () => {
   it("rejects a missing object-src when default-src allows objects", () => {
     expect(checkManifestCsp(withCsp("default-src 'self'; script-src 'self'")).length).toBeGreaterThan(0);
   });
+  it("connect-src allows only the reviewed WalletConnect hosts besides the RPC policy", () => {
+    expect(base).toContain("wss://relay.walletconnect.com");
+    expect(base).toContain("wss://relay.walletconnect.org");
+    expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' wss://evil.example"))).join()).toMatch(/unreviewed/);
+    expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' wss:"))).join()).toMatch(/unreviewed/);
+    expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' https://explorer-api.walletconnect.com"))).join()).toMatch(/unreviewed/);
+    expect(checkManifestCsp(withCsp(base.replace("connect-src 'self'", "connect-src 'self' wss://*.walletconnect.com"))).length).toBeGreaterThan(0);
+  });
   it("rejects a loose worker-src", () => { expect(checkManifestCsp(withCsp(base + "; worker-src https:")).length).toBeGreaterThan(0); });
 });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ConnectionsView } from "../../../shared/messages";
+import { parseWcUri } from "../../../shared/wcPolicy";
 import { api, errorText } from "../../api";
 import { Button, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
@@ -11,6 +12,8 @@ export function ConnectedSites({ nav }: { nav: Nav }) {
   const [v, setV] = useState<ConnectionsView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [uri, setUri] = useState("");
+  const uriCheck = uri.trim() ? parseWcUri(uri) : null;
   const load = useCallback(() => api({ type: "listConnections" }).then(setV, (e) => setError(errorText(e))), []);
   useEffect(() => { void load(); }, [load]);
 
@@ -38,6 +41,27 @@ export function ConnectedSites({ nav }: { nav: Nav }) {
           <Button variant="danger" busy={busy === "*"} onClick={() => void run("*", () => api({ type: "disconnectAllSites" }), "All sites disconnected")} data-testid="sites-disconnect-all">Disconnect all</Button>
         )}
         <p className="micro">Connected sites can see your active address and ask you to approve transactions. Message signing is always off.</p>
+      </section>
+      <section className="card tight stack-sm" data-testid="wc-section">
+        <span className="eyebrow">WalletConnect</span>
+        <label className="field">
+          <span className="field-label">Connect an app: paste its WalletConnect link</span>
+          <input className="mono sm" value={uri} onChange={(e) => setUri(e.target.value)} placeholder="wc:…" spellCheck={false} autoComplete="off" data-testid="wc-uri" />
+          {uriCheck && !uriCheck.ok && <span className="field-err" data-testid="wc-uri-error">{uriCheck.error}</span>}
+        </label>
+        <Button variant="soft" icon="plus" busy={busy === "pair"} disabled={!uriCheck?.ok} onClick={() => void run("pair", async () => { await api({ type: "wcPair", uri: uri.trim() }); setUri(""); }, "Waiting for the app. Approve it in the window that opens.")} data-testid="wc-pair">Connect app</Button>
+        {v && v.walletConnect.length === 0 && <p className="micro" data-testid="wc-empty">No WalletConnect sessions.</p>}
+        {v?.walletConnect.map((w) => (
+          <div className="site-row" key={w.topic} data-testid="wc-session">
+            <span className="site-meta">
+              <strong>{w.name}</strong>
+              <span className="mono micro">{w.origin ?? "unknown domain"}</span>
+              <span className="micro">Expires {day(w.expiresAt)}</span>
+            </span>
+            <Button variant="soft" busy={busy === w.topic} onClick={() => void run(w.topic, () => api({ type: "wcDisconnect", topic: w.topic }), "Disconnected")} data-testid="wc-disconnect">Disconnect</Button>
+          </div>
+        ))}
+        <p className="micro">Apps get QMS Testnet 2 and transaction requests only. You approve every transaction here.</p>
       </section>
       {error && <p className="err" role="alert" data-testid="sites-error">{error}</p>}
     </div>

@@ -49,9 +49,22 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
   const ev = (arr: Listener[]) => ({ addListener: (f: Listener) => arr.push(f) });
   const noop = { addListener: () => undefined };
   const windows = { created: [] as string[], removed: [] as number[], next: 1 };
+  /** Commands the background sent to the WalletConnect offscreen page, and that page's fake state. */
+  const offscreenDoc = { open: false, created: 0, cmds: [] as any[], sessions: [] as any[] };
   (globalThis as any).chrome = {
     storage: { local, session },
-    runtime: { id: "extid", getURL: (p: string) => "chrome-extension://extid/" + p, onConnect: ev(listeners.connect), onMessage: ev(listeners.message), onInstalled: ev(listeners.installed), onStartup: ev(listeners.startup) },
+    offscreen: {
+      hasDocument: async () => offscreenDoc.open,
+      createDocument: async () => { offscreenDoc.open = true; offscreenDoc.created += 1; },
+    },
+    runtime: {
+      sendMessage: async (m: any) => {
+        offscreenDoc.cmds.push(structuredClone(m));
+        if (m?.target !== "qms-offscreen" || !offscreenDoc.open) return undefined;
+        if (m.cmd === "disconnect") offscreenDoc.sessions = offscreenDoc.sessions.filter((s: any) => s.topic !== m.topic);
+        return { ok: true, sessions: structuredClone(offscreenDoc.sessions) };
+      },
+      id: "extid", getURL: (p: string) => "chrome-extension://extid/" + p, onConnect: ev(listeners.connect), onMessage: ev(listeners.message), onInstalled: ev(listeners.installed), onStartup: ev(listeners.startup) },
     alarms: {
       create: async (name: string, o: any) => { alarms.set(name, { name, ...o }); },
       get: async (name: string) => alarms.get(name),
@@ -220,6 +233,12 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
     const url = windows.created[windows.created.length - 1] ?? "";
     return new URL(url).searchParams.get("request") ?? "";
   };
+  /** A message from the WalletConnect offscreen page; resolves with the background's answer (undefined if none). */
+  const fromOffscreen = (msg: Record<string, unknown>) => new Promise<any>((resolve) => {
+    let async = false;
+    for (const l of listeners.message) if (l(msg, { id: "extid", url: "chrome-extension://extid/offscreen.html" }, resolve) === true) async = true;
+    if (!async) resolve(undefined);
+  });
   const closeWindow = (id: number) => { for (const l of listeners.windowRemoved) l(id); };
-  return { windows, site, lastRequestId, closeWindow, alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
+  return { windows, site, lastRequestId, closeWindow, offscreenDoc, fromOffscreen, alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
 }

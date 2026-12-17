@@ -53,6 +53,16 @@ export function scanCode(code: string): GuardHit[] {
 
 const list = (v: string | undefined) => (v ?? "").trim().split(/\s+/).filter(Boolean);
 
+/**
+ * Every source extension pages may connect to: the wallet's own RPC / bundler policy (any https URL the user
+ * configures, local bundler and dev hosts) and the reviewed WalletConnect relay and Verify hosts. Nothing else.
+ */
+export const CONNECT_SRC_ALLOWED: ReadonlySet<string> = new Set([
+  "'self'", "https:", "http://127.0.0.1:*", "http://localhost:*",
+  "wss://relay.walletconnect.com", "wss://relay.walletconnect.org", "https://relay.walletconnect.com", "https://relay.walletconnect.org",
+  "https://verify.walletconnect.com", "https://verify.walletconnect.org",
+]);
+
 /** Problems with an extension manifest's CSP. Empty when it is strict. */
 export function checkManifestCsp(manifest: unknown): string[] {
   const problems: string[] = [];
@@ -75,6 +85,11 @@ export function checkManifestCsp(manifest: unknown): string[] {
   void list;
   if ((dirs.get("object-src") ?? def ?? []).join(" ") !== "'none'") problems.push("object-src must be 'none'");
   if (/unsafe-eval|wasm-unsafe-eval|unsafe-inline|unsafe-hashes|\*/.test(pages.toLowerCase().replace(/https:|http:\/\/127\.0\.0\.1:\*|http:\/\/localhost:\*/g, ""))) problems.push("the CSP must not allow eval, inline code or wildcards");
+  const connect = dirs.get("connect-src");
+  if (connect) {
+    const extra = connect.filter((x) => !CONNECT_SRC_ALLOWED.has(x));
+    if (extra.length) problems.push("connect-src lists unreviewed sources: " + extra.join(" "));
+  }
   if (typeof csp?.sandbox === "string" && /allow-scripts/.test(csp.sandbox) && !/'self'/.test(csp.sandbox)) problems.push("sandbox pages must not run scripts from elsewhere");
   return problems;
 }
