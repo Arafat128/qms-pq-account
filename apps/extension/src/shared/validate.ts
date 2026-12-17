@@ -44,7 +44,9 @@ export function formatUnits(wei: bigint, maxFraction = 6, decimals = 18): string
   const abs = neg ? -wei : wei;
   const base = 10n ** BigInt(decimals);
   const whole = abs / base;
-  const frac = (abs % base).toString().padStart(decimals, "0").slice(0, maxFraction).replace(/0+$/, "");
+  const fullFrac = (abs % base).toString().padStart(decimals, "0");
+  let frac = fullFrac.slice(0, maxFraction).replace(/0+$/, "");
+  if (whole === 0n && abs > 0n && !frac) frac = fullFrac.replace(/0+$/, "");
   const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return (neg ? "-" : "") + wholeStr + (frac ? "." + frac : "");
 }

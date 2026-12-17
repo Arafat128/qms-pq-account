@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DappRequestView, ReviewView, SentView, WcInfoView } from "../../../shared/messages";
 import { CHAIN_ID, txUrl } from "../../../shared/constants";
-import { formatUnits, shortHash } from "../../../shared/validate";
+import { decodeErc20Call, findKnownToken } from "../../../shared/tokens";
+import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, Notice, Row } from "../../components/ui";
@@ -160,22 +161,42 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const expired = !!review && secs === 0;
   const funds = review ? fundsNotice(review) : null;
   const preview = tx.data.slice(0, 2 + DATA_PREVIEW_BYTES * 2);
+  const erc20 = isCall ? decodeErc20Call(tx.data) : null;
+  const knownToken = erc20 ? findKnownToken(tx.to) : null;
+  const nativeExact = formatUnits(BigInt(tx.valueWei), 18);
+  const tokenAmt = erc20 && knownToken ? (erc20.unlimited ? "Unlimited" : formatUnits(erc20.amount, knownToken.decimals, knownToken.decimals)) : null;
 
   return (
     <div className="screen stack" data-testid="dapp-tx">
       <div className="screen-head"><h2>Transaction request</h2></div>
       <SiteCard req={req} />
       <div className="review-amount">
-        <span className="eyebrow">You send</span>
-        <div className="big-amt" data-testid="dapp-tx-value">{formatUnits(BigInt(tx.valueWei), 18)}<span className="unit">QMS</span></div>
+        {erc20 && knownToken && BigInt(tx.valueWei) === 0n ? (
+          <>
+            <span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "You send"}</span>
+            <div className="big-amt" data-testid="dapp-tx-value">{tokenAmt}<span className="unit">{knownToken.symbol}</span></div>
+            <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
+          </>
+        ) : (
+          <>
+            <span className="eyebrow">You send</span>
+            <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
+            {erc20 && knownToken && <span className="micro" data-testid="dapp-tx-token">{erc20.kind === "approve" ? "Approves " : "Transfers "}{tokenAmt} {knownToken.symbol}</span>}
+          </>
+        )}
       </div>
       <div className="card tight">
         <Row k="From" v={req.account?.label ?? "…"} />
-        <div className="row col"><span className="row-k">To</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
+        <div className="row col"><span className="row-k">{knownToken ? knownToken.symbol + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
+        {erc20 && <Row k={erc20.kind === "approve" ? "Spender" : "Recipient"} v={shortAddress(erc20.target)} mono />}
       </div>
       {isCall && (
-        <Notice tone="warn" title="Contract call" icon="alert">
-          <span data-testid="dapp-calldata">This calls a contract function ({tx.selector}) with {tx.dataBytes} bytes of data. PQ Wallet can't decode it, so approve only if you trust this site.</span>
+        <Notice tone="warn" title={erc20 && knownToken ? (erc20.kind === "approve" ? "Token spending approval" : "Token transfer") : "Contract call"} icon="alert">
+          <span data-testid="dapp-calldata">{erc20 && knownToken
+            ? (erc20.kind === "approve"
+              ? "Lets " + shortAddress(erc20.target) + " spend up to " + tokenAmt + " " + knownToken.symbol + " from your account (" + tx.selector + "). Approve only if you trust this site."
+              : "Sends " + tokenAmt + " " + knownToken.symbol + " to " + shortAddress(erc20.target) + " (" + tx.selector + ").")
+            : "This calls a contract function (" + tx.selector + ") with " + tx.dataBytes + " bytes of data. PQ Wallet can't decode it, so approve only if you trust this site."}</span>
           <details><summary>Show data</summary><code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code></details>
         </Notice>
       )}
@@ -185,10 +206,10 @@ function TxApproval({ req }: { req: DappRequestView }) {
       {review?.warnings.newRecipient && !isCall && <Notice tone="warn" title="New recipient" icon="alert">You haven't sent to this address before. Check it against a trusted source.</Notice>}
       {review && (
         <div className="card tight">
-          <Row k="Network fee (max)" v={formatUnits(BigInt(review.feeWei), 6) + " QMS"} mono />
+          <Row k="Network fee (max)" v={formatUnits(BigInt(review.feeWei), 8) + " QMS"} mono />
           <Row k="Signature" v={"LMS one-time key #" + review.nextLeaf} />
           <div className="divider" />
-          <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 6)} QMS</strong>} mono />
+          <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 8)} QMS</strong>} mono />
         </div>
       )}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}

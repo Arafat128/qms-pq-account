@@ -33,7 +33,7 @@ export interface ChainReader {
   /** Native QMS the account may still send today to this target (Infinity-like max when allowlisted). */
   spendRoom(account: Address, to: Address): Promise<{ remainingToday: bigint; allowlisted: boolean }>;
   /** Current daily limit for native QMS and what is left of it today (deployed accounts only). */
-  spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }>;
+  spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint; pendingLimit?: bigint; pendingExecuteAfter?: number }>;
   /**
    * The account's native balance and its EntryPoint deposit, separately. Required in practice: when a reader does not
    * provide it, the core refuses to sign (PREFUND_UNAVAILABLE) instead of skipping the prefund check.
@@ -318,6 +318,13 @@ export const USER_OPERATION_EVENT_TOPIC: Hex = "0x49628fd1471006c1482da88028e9ce
 /** Blocks per eth_getLogs request; halved when the endpoint refuses a range or a request fails, grown back after successes. */
 const LOG_RANGE_BLOCKS = 50_000n;
 const RANGE_REFUSED = /range|too many|limit|exceed|more than|too large|response size|query timeout|timed out/i;
+/** Extracts an explicit block-range cap from RPC errors like "ranges over 100 blocks are not supported". */
+function parseRangeLimit(message: string): bigint | null {
+  const m = /(?:over|more than|max(?:imum)?|limit(?:\s+of)?|exceeds?)\s+(\d+)\s*blocks?/i.exec(message) ?? /(\d+)\s+blocks?\b/i.exec(message);
+  if (!m) return null;
+  const n = BigInt(m[1]!);
+  return n >= 1n && n < LOG_RANGE_BLOCKS ? n : null;
+}
 /** Smallest chunk a failing (not range-refused) request is shrunk to before the endpoint counts as failed. */
 const MIN_RETRY_SPAN = 1_000n;
 /** FailedOp(uint256,string) and FailedOpWithRevert(uint256,string,bytes) selectors. */
@@ -341,7 +348,11 @@ export class RpcChainReader implements ChainReader {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly entryPoint: Address;
   /** R4-03: per account, logs up to a scanned block, so later calls only read newer blocks. Memory only. */
-  private readonly landedCache = new Map<string, LandedCache >();
+  private readonly landedCache = new Map<string, LandedCache>();
+  /** Learned per-request eth_getLogs block span cap (e.g. 100 on free RPC plans) so we never double past it. */
+  private maxLogSpan = LOG_RANGE_BLOCKS;
+  /** Lower bound (<= deploy block) where the account had no code yet, so cold scans skip empty history. */
+  private readonly deployFloor = new Map<string, bigint>();
   private readonly factory: Address;
   constructor(url: string, fetchFn?: FetchFn, entryPoint: Address = ENTRYPOINT_V07, factory: Address = PQ_ACCOUNT_FACTORY, retry: RpcRetryOptions = {}, opts: ChainReaderOptions = {}) {
     this.rpc = new JsonRpc(url, fetchFn, "CHAIN", retry);
@@ -394,18 +405,24 @@ export class RpcChainReader implements ChainReader {
    */
   private async scanWith(rpc: JsonRpc, account: Address, from: bigint, to: bigint): Promise<LandedUserOp[]> {
     const out: LandedUserOp[] = [];
-    let span = LOG_RANGE_BLOCKS, failures = 0;
+    let cap = this.maxLogSpan;
+    let span = cap, failures = 0;
     for (let start = from; start <= to; ) {
       const end = start + span - 1n < to ? start + span - 1n : to;
       try {
         out.push(...await this.getLogs(rpc, account, start, end));
         start = end + 1n;
         failures = 0;
-        if (span < LOG_RANGE_BLOCKS) span = span * 2n > LOG_RANGE_BLOCKS ? LOG_RANGE_BLOCKS : span * 2n;
+        if (span < cap) span = span * 2n > cap ? cap : span * 2n;
       } catch (e) {
         // R5: "rate limiting" / "too many requests" contain "limit" but are not a refused range: retry smaller, then fail over.
         const refused = e instanceof WalletError && RANGE_REFUSED.test(e.message) && !RATE_LIMITED.test(e.message);
-        if (refused && span > 1n) { span = span / 2n; continue; }
+        if (refused && span > 1n) {
+          const parsed = parseRangeLimit(e.message);
+          span = parsed !== null && parsed < span ? parsed : span / 2n;
+          if (span < cap) { cap = span; if (rpc === this.logRpc && span < this.maxLogSpan) this.maxLogSpan = span; }
+          continue;
+        }
         failures += 1;
         if (failures >= this.logRetries) throw new LogScanError("eth_getLogs for blocks " + start + "-" + end + " failed " + failures + " times (" + errText(e) + ")", start - 1n, out);
         if (span > MIN_RETRY_SPAN) span = span / 2n > MIN_RETRY_SPAN ? span / 2n : MIN_RETRY_SPAN;
@@ -413,6 +430,47 @@ export class RpcChainReader implements ChainReader {
       }
     }
     return out;
+  }
+
+  /**
+   * Finds a proven lower bound (<= deploy block) for an account using 3 batched eth_getCode probes, or returns null
+   * when eth_getCode proves the account is undeployed at latest. Falls back to 0n on pruned nodes or mocks so no
+   * block with a UserOperationEvent is ever skipped.
+   */
+  private async findDeployFloor(account: Address, latest: bigint): Promise<bigint | null> {
+    const key = account.toLowerCase();
+    const cached = this.deployFloor.get(key);
+    if (cached !== undefined && cached <= latest) return cached;
+    if (latest <= 1_000n) return 0n;
+    try {
+      const hasCode = (c: unknown) => typeof c === "string" && /^0x[0-9a-fA-F]+$/.test(c) && c.length > 2;
+      const isEmpty = (c: unknown) => c === "0x" || c === "0x0";
+      const [codeLatest, codeZero] = await this.rpc.batch<string>([
+        { method: "eth_getCode", params: [account, "0x" + latest.toString(16)] },
+        { method: "eth_getCode", params: [account, "0x0"] },
+      ]);
+      if (isEmpty(codeLatest)) return null;
+      if (!hasCode(codeLatest) || !isEmpty(codeZero)) return 0n;
+      let lo = 0n, hi = latest;
+      for (let round = 0; round < 3 && hi - lo > 64n; round++) {
+        const step = (hi - lo) / 16n;
+        if (step <= 0n) break;
+        const probes: bigint[] = [];
+        for (let i = 1n; i < 16n; i++) { const b = lo + step * i; if (b < hi) probes.push(b); }
+        const codes = await this.rpc.batch<string>(probes.map((b) => ({ method: "eth_getCode", params: [account, "0x" + b.toString(16)] })));
+        let nextLo = lo, nextHi = hi;
+        for (let i = 0; i < probes.length; i++) {
+          if (hasCode(codes[i])) { nextHi = probes[i]!; break; }
+          if (isEmpty(codes[i])) nextLo = probes[i]!;
+          else return 0n;
+        }
+        lo = nextLo; hi = nextHi;
+      }
+      this.deployFloor.set(key, lo);
+      return lo;
+    } catch {
+      return 0n;
+    }
   }
 
   /** R5: a fallback is used only once it answered eth_chainId with the expected chain. */
@@ -487,6 +545,14 @@ export class RpcChainReader implements ChainReader {
     if (c && c.scannedTo <= latest) {
       const b = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + c.scannedTo.toString(16), false]);
       if (b && String(b.hash).toLowerCase() === c.scannedHash) { logs = [...c.logs]; from = c.scannedTo + 1n; }
+    }
+    if (from === 0n && latest > 1_000n) {
+      const floor = await this.findDeployFloor(account, latest);
+      if (floor === null) {
+        this.landedCache.set(key, { scannedTo: latest, scannedHash: String(head.hash).toLowerCase(), logs: [] });
+        return [];
+      }
+      from = floor;
     }
     if (from <= latest) logs.push(...await this.logsIn(account, from, latest));
     // R5: the scanned head must still be canonical, or the logs may mix two forks.
@@ -689,14 +755,23 @@ export class RpcChainReader implements ChainReader {
     }
   }
 
-  async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint }> {
-    const [l, r] = await this.rpc.batch<Hex>([
+  async spendInfo(account: Address): Promise<{ dailyLimit: bigint; remainingToday: bigint; pendingLimit?: bigint; pendingExecuteAfter?: number }> {
+    const [l, r, p] = await this.rpc.batch<Hex>([
       this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "dailyLimit" })),
       this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "remainingToday" })),
+      this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "pendingDailyLimit" })),
     ]);
+    let pendingVal: bigint | undefined, execAfter = 0;
+    if (typeof p === "string" && p.length >= 2 + 128) {
+      try {
+        const [pv, pa] = decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "pendingDailyLimit", data: p }) as readonly [bigint, number | bigint];
+        pendingVal = pv; execAfter = Number(pa);
+      } catch { /* older account version without pendingDailyLimit */ }
+    }
     return {
       dailyLimit: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "dailyLimit", data: l }) as bigint,
       remainingToday: decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "remainingToday", data: r }) as bigint,
+      ...(execAfter > 0 ? { pendingLimit: pendingVal, pendingExecuteAfter: execAfter } : {}),
     };
   }
 }

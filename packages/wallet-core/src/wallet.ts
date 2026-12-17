@@ -79,6 +79,8 @@ export interface AccountStatus {
   /** Current daily limit for native QMS (on chain once deployed, else the limit the address commits to). */
   dailyLimitWei: bigint;
   remainingTodayWei: bigint;
+  /** Pending daily-limit increase (48-hour security delay), when one is scheduled and not yet active. */
+  pendingDailyLimit?: { valueWei: bigint; executeAfter: number } | null;
   /** The chain's key is one this wallet holds. false means signing is refused (KEY_MISMATCH). */
   keyHeld: boolean;
   rotation: { phase: RotationPhase; executeAfter?: number; chainTime: number };
@@ -669,10 +671,18 @@ export class WalletCore {
         : cs.pending.executeAfter === 0 ? "half-pending" : chainTime >= cs.pending.executeAfter ? "ready" : "proposed";
     }
     let dailyLimitWei = BigInt(a.dailyLimit), remainingTodayWei = BigInt(a.dailyLimit);
-    if (cs.deployed) ({ dailyLimit: dailyLimitWei, remainingToday: remainingTodayWei } = await this.chain.spendInfo(a.address));
+    let pendingDailyLimit: { valueWei: bigint; executeAfter: number } | null = null;
+    if (cs.deployed) {
+      const si = await this.chain.spendInfo(a.address);
+      dailyLimitWei = si.dailyLimit;
+      remainingTodayWei = si.remainingToday;
+      if (si.pendingExecuteAfter && si.pendingExecuteAfter > chainTime && si.pendingLimit !== undefined) {
+        pendingDailyLimit = { valueWei: si.pendingLimit, executeAfter: si.pendingExecuteAfter };
+      }
+    }
     return {
       accountId: a.id, address: a.address, deployed: cs.deployed, epoch: cs.deployed ? Number(cs.epoch) : active.epoch,
-      dailyLimitWei, remainingTodayWei, keyHeld: !cs.deployed || held(cs.I, cs.root),
+      dailyLimitWei, remainingTodayWei, pendingDailyLimit, keyHeld: !cs.deployed || held(cs.I, cs.root),
       rotation: { phase, ...(cs.pending ? { executeAfter: cs.pending.executeAfter } : {}), chainTime },
     };
   }
@@ -1301,6 +1311,32 @@ export class WalletCore {
   async buildAndSend(req: SendRequest): Promise<SendResult> {
     const { a, callData, to, value } = this.validateCall(req);
     return this.sendCall(a, callData, "normal", { to, value });
+  }
+
+  /**
+   * Changes the account's on-chain daily spending limit via a UserOp. Lowering takes effect immediately (and cancels
+   * any pending increase); raising schedules an increase after the contract's 48-hour security delay.
+   */
+  async setDailyLimit(accountId: string, newLimitWei: bigint | string | number): Promise<SendResult> {
+    this.session();
+    let limit: bigint;
+    try { limit = BigInt(newLimitWei); } catch { return fail("INVALID_INPUT", "dailyLimitWei must be an integer"); }
+    if (limit < 0n || limit >= 1n << 128n) fail("INVALID_INPUT", "dailyLimitWei out of uint128 range");
+    const a = this.acct(accountId);
+    const cs = await this.chain.accountState(a.address);
+    if (!cs.deployed) fail("INVALID_INPUT", "this account is not deployed yet; its initial daily limit is built into its address. Deploy it first, then change the daily limit on chain.");
+    const callData = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "setDailyLimit", args: [limit] });
+    return this.sendCall(a, callData, "normal");
+  }
+
+  /** Cancels a pending on-chain daily-limit increase. */
+  async cancelDailyLimitIncrease(accountId: string): Promise<SendResult> {
+    this.session();
+    const a = this.acct(accountId);
+    const cs = await this.chain.accountState(a.address);
+    if (!cs.deployed) fail("INVALID_INPUT", "this account is not deployed yet");
+    const callData = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelDailyLimitIncrease" });
+    return this.sendCall(a, callData, "normal");
   }
 
   /**

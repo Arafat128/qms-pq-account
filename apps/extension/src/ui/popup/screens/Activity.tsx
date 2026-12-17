@@ -38,7 +38,7 @@ export function Activity() {
                 <strong>{TITLES[it.kind]}{it.status && it.status !== "included" ? ` (${it.status})` : ""}</strong>
                 <span className="muted">{it.kind === "send" && it.to ? `To ${shortAddress(it.to)}` : SUBTITLES[it.kind]} · {ago(it.at)}</span>
               </span>
-              <span className="act-amt mono">{it.kind === "send" ? `−${formatUnits(BigInt(it.valueWei), 4)}` : ""}<Icon name="external" size={12} /></span>
+              <span className="act-amt mono">{it.kind === "send" ? `−${formatUnits(BigInt(it.valueWei), 8)}` : ""}<Icon name="external" size={12} /></span>
             </a>
           </li>
         ))}

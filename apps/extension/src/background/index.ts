@@ -1,6 +1,7 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
-import { checkBundler, fetchChainId } from "../core/chain";
+import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
+import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, type TokenInfo } from "../shared/tokens";
 import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
@@ -202,6 +203,7 @@ async function recordActivity(accountId: string, item: ActivityItem) {
 const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, urgent: l.urgent, remaining: l.remaining, mustRotate: l.mustRotate });
 const statusView = (s: AccountStatus): StatusView => ({
   deployed: s.deployed, dailyLimitWei: s.dailyLimitWei.toString(), remainingTodayWei: s.remainingTodayWei.toString(), keyHeld: s.keyHeld,
+  pendingDailyLimit: s.pendingDailyLimit ? { valueWei: s.pendingDailyLimit.valueWei.toString(), executeAfter: s.pendingDailyLimit.executeAfter } : null,
   rotation: { phase: s.rotation.phase, executeAfter: s.rotation.executeAfter ?? null, chainTime: s.rotation.chainTime },
 });
 
@@ -214,7 +216,7 @@ function parseDailyLimit(raw: string | undefined): bigint | undefined {
 
 /** Builds the active account's signing tree shortly after unlock, so the first Sign & Send doesn't wait for it. */
 function prewarm() {
-  setTimeout(() => { if (!core.isLocked()) void activeAccountId().then((id) => core.prewarmKeys(id), () => undefined); }, 250);
+  setTimeout(() => { if (!core.isLocked()) void activeAccountId().then((id) => core.prewarmKeys(id), () => undefined); }, 1500);
 }
 
 async function afterVaultReady(patch: Partial<Meta>) {
@@ -406,6 +408,64 @@ const handlers: Handlers = {
     return null;
   },
 
+  async setDailyLimit({ dailyLimit }) {
+    const id = await activeAccountId();
+    const meta = await getMeta();
+    if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
+    const wei = parseDailyLimit(dailyLimit)!;
+    const res = await exclusive(() => core.setDailyLimit(id, wei));
+    await recordActivity(id, { kind: "send", txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
+  },
+
+  async cancelDailyLimitIncrease() {
+    const id = await activeAccountId();
+    const meta = await getMeta();
+    if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
+    const res = await exclusive(() => core.cancelDailyLimitIncrease(id));
+    await recordActivity(id, { kind: "send", txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
+  },
+
+  async listTokenBalances() {
+    const id = await activeAccountId();
+    const address = core.getAddress(id);
+    const custom = (await readSealed<TokenInfo[]>("tokens", [])).map((t) => ({ ...t, custom: true }));
+    const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
+    const all: TokenInfo[] = [...DEFAULT_TOKENS, ...custom.filter((t) => !seen.has(t.address.toLowerCase()))];
+    const bals = await fetchTokenBalances(settings.rpcUrl, address, all.map((t) => t.address));
+    return all.map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }));
+  },
+
+  async addToken({ address }) {
+    const id = await activeAccountId();
+    const check = validateAddress(address);
+    if (!check.ok) throw new UserError("BAD_ADDRESS", check.error);
+    const low = check.address.toLowerCase();
+    const existing = DEFAULT_TOKENS.find((t) => t.address.toLowerCase() === low);
+    const custom = await readSealed<TokenInfo[]>("tokens", []);
+    if (existing || custom.some((t) => t.address.toLowerCase() === low)) throw new UserError("DUPLICATE_TOKEN", "This token is already in your list");
+    if (custom.length >= MAX_CUSTOM_TOKENS) throw new UserError("LIMIT", "You can track at most " + MAX_CUSTOM_TOKENS + " custom tokens");
+    let meta: { symbol: string; name: string; decimals: number };
+    try { meta = await fetchTokenMeta(settings.rpcUrl, check.address); }
+    catch (e) { throw new UserError("BAD_TOKEN", e instanceof Error ? e.message : "Couldn't read token metadata from chain"); }
+    const entry: TokenInfo = { address: check.address, ...meta, custom: true };
+    await core.putAppData("tokens", JSON.stringify([...custom, entry]));
+    const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(id), [entry.address]);
+    return { ...entry, balanceRaw: bals[low] ?? null };
+  },
+
+  async removeToken({ address }) {
+    const id = await activeAccountId();
+    const low = address.toLowerCase();
+    const custom = (await readSealed<TokenInfo[]>("tokens", [])).filter((t) => t.address.toLowerCase() !== low);
+    await core.putAppData("tokens", JSON.stringify(custom));
+    const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
+    const all: TokenInfo[] = [...DEFAULT_TOKENS, ...custom.map((t) => ({ ...t, custom: true })).filter((t) => !seen.has(t.address.toLowerCase()))];
+    const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(id), all.map((t) => t.address));
+    return all.map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }));
+  },
+
   async switchAccount({ id }) {
     requireUnlocked();
     if (!core.listAccounts().some((a) => a.id === id)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
@@ -472,7 +532,7 @@ const handlers: Handlers = {
   async newRecoveryPhrase() {
     requireUnlocked();
     if (await core.hasRecoveryPhrase()) throw new UserError("RECOVERY_PHRASE_EXISTS", "This wallet already has a recovery phrase. Show it with your password.");
-    const words = await exclusive(() => core.createRecoveryPhrase());
+    const words = await core.createRecoveryPhrase();
     touch();
     return { words: words.split(" ") };
   },
@@ -483,7 +543,7 @@ const handlers: Handlers = {
     if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
     let words: string;
     try {
-      words = await exclusive(() => core.revealRecoveryPhrase(password));
+      words = await core.revealRecoveryPhrase(password);
     } catch (e) {
       if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
         const fails = guard.fails + 1;

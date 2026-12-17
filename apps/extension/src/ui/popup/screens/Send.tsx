@@ -160,11 +160,11 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
       {review.warnings.self && <Notice tone="info" title="Sending to yourself">This is the same account you're sending from.</Notice>}
       {review.warnings.contract && <Notice tone="warn" title="Contract address">This recipient is a smart contract. Make sure it can accept QMS.</Notice>}
       <div className="card tight">
-        <Row k="Network fee (max)" v={`${formatUnits(BigInt(review.feeWei), 6)} QMS`} mono />
+        <Row k="Network fee (max)" v={`${formatUnits(BigInt(review.feeWei), 8)} QMS`} mono />
         <Row k="Gas limit" v={Number(review.gasLimit).toLocaleString("en-US")} mono />
         <Row k="Signature" v={`LMS one-time key #${review.nextLeaf}`} />
         <div className="divider" />
-        <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 6)} QMS</strong>} mono />
+        <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 8)} QMS</strong>} mono />
       </div>
       {review.deploysAccount && (
         <Notice tone="info" title="First send deploys your account" icon="atom">

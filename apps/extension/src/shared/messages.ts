@@ -10,6 +10,11 @@ export type Request =
   | { type: "listAccounts" }
   | { type: "createAccount"; label: string; dailyLimit?: string }
   | { type: "renameAccount"; id: string; label: string }
+  | { type: "setDailyLimit"; dailyLimit: string }
+  | { type: "cancelDailyLimitIncrease" }
+  | { type: "listTokenBalances" }
+  | { type: "addToken"; address: string }
+  | { type: "removeToken"; address: string }
   | { type: "switchAccount"; id: string }
   | { type: "getAccountView" }
   | { type: "reviewSend"; to: string; amount: string }
@@ -67,8 +72,10 @@ export interface AccountSummary { id: string; label: string; address: string; ac
 export const urgencyOf = (l: { warn: boolean; urgent: boolean }): "none" | "soon" | "now" => (l.urgent ? "now" : l.warn ? "soon" : "none");
 export interface LeafView { used: number; total: number; warn: boolean; urgent: boolean; remaining: number; mustRotate: boolean }
 export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
+export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean }
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
+  pendingDailyLimit?: { valueWei: string; executeAfter: number } | null;
   rotation: { phase: RotationPhase; executeAfter: number | null; chainTime: number };
 }
 export interface AccountView { id: string; label: string; address: string; balanceWei: string | null; leaf: LeafView; status: StatusView | null }
@@ -178,6 +185,8 @@ export interface ConnectionsView { sites: ConnectedSiteView[]; walletConnect: Wc
 export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
+  setDailyLimit: SentView; cancelDailyLimitIncrease: SentView;
+  listTokenBalances: TokenBalanceView[]; addToken: TokenBalanceView; removeToken: TokenBalanceView[];
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; newRecoveryPhrase: RecoveryPhraseView; revealRecoveryPhrase: RecoveryPhraseView; confirmBackup: StateView; importBackup: StateView;
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView; recoverPendingLedger: { rebuilt: boolean; held: number; cleared: number };
@@ -240,6 +249,11 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   unlock: { password: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },
   renameAccount: { id: { check: id }, label: { check: label } },
+  setDailyLimit: { dailyLimit: { check: amount } },
+  cancelDailyLimitIncrease: {},
+  listTokenBalances: {},
+  addToken: { address: { check: address } },
+  removeToken: { address: { check: address } },
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
   send: { reviewId: { check: reviewId } },

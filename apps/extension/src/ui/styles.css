@@ -329,3 +329,15 @@ body.page { min-height: 100vh; }
 .wc-input:focus, .quiz-grid input:focus { outline: none; border-color: var(--cyan); }
 .wc-steps { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
 @media (max-width: 380px) { .phrase-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Tokens & inline limit edit */
+.token-list { display: grid; gap: 6px; }
+.token-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 2px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.token-row:first-child { border-top: none; padding-top: 2px; }
+.token-meta { display: flex; flex-direction: column; min-width: 0; }
+.token-sym { font-size: 13px; }
+.token-right { display: flex; align-items: center; gap: 6px; }
+.token-bal { font-size: 13px; font-weight: 600; }
+.limit-head { display: inline-flex; align-items: center; gap: 8px; }
+.inline-form input { width: 100%; box-sizing: border-box; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; color: var(--text); padding: 8px 10px; font: inherit; }
+.inline-form input:focus { outline: none; border-color: var(--cyan); }

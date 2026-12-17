@@ -8,7 +8,7 @@ import { CANCEL_ONLY_LEAVES_START, ENTRYPOINT_V07, NORMAL_LEAVES, PQ_ACCOUNT_FAC
 interface Acct {
   epoch: bigint; I: Hex; root: Hex; leavesUsed: number; pending: { I: Hex; root: Hex; executeAfter: number } | null;
   retired: Set<string>;
-  dailyLimit: bigint; spent: bigint; gasCapWei: bigint; delay: number;
+  dailyLimit: bigint; pendingLimit?: { value: bigint; executeAfter: number } | null; spent: bigint; gasCapWei: bigint; delay: number;
   /** R5: set to emulate PQAccountV2.3 (rotationGasCostCapGwei = max(gasCostCap, 0.05 QMS)); unset = V2.2. */
   rotationFloorWei?: bigint;
 }
@@ -84,7 +84,13 @@ export class FakeNet implements ChainReader, BundlerClient {
   async spendInfo(a: Address) {
     this.up();
     const x = this.accounts.get(getAddress(a))!;
-    return { dailyLimit: x.dailyLimit, remainingToday: x.dailyLimit > x.spent ? x.dailyLimit - x.spent : 0n };
+    const pl = x.pendingLimit;
+    const eff = pl && pl.executeAfter > 0 && this.now >= pl.executeAfter ? pl.value : x.dailyLimit;
+    return {
+      dailyLimit: eff,
+      remainingToday: eff > x.spent ? eff - x.spent : 0n,
+      ...(pl && pl.executeAfter > 0 ? { pendingLimit: pl.value, pendingExecuteAfter: pl.executeAfter } : {}),
+    };
   }
   async supportedEntryPoints() { return [] as Address[]; }
   async gasPrice(): Promise<GasPrice> { this.up(); return { maxFeePerGas: this.maxFee, maxPriorityFeePerGas: this.maxFee }; }
@@ -181,6 +187,14 @@ export class FakeNet implements ChainReader, BundlerClient {
     } else if (call.functionName === "finalizeKeyRotation") {
       if (this.failNextFinalizeExecution) { this.failNextFinalizeExecution = false; success = false; reason = "NoPendingRotation"; acct.pending = null; }
       else activate(acct.pending!.I, acct.pending!.root, 1);
+    } else if (call.functionName === "setDailyLimit") {
+      const [newLimit] = call.args as [bigint];
+      if (acct.pendingLimit && this.now >= acct.pendingLimit.executeAfter) { acct.dailyLimit = acct.pendingLimit.value; acct.pendingLimit = null; }
+      if (newLimit <= acct.dailyLimit) { acct.dailyLimit = newLimit; acct.pendingLimit = null; }
+      else { acct.pendingLimit = { value: newLimit, executeAfter: this.now + acct.delay }; }
+    } else if (call.functionName === "cancelDailyLimitIncrease") {
+      if (acct.pendingLimit && this.now >= acct.pendingLimit.executeAfter) { acct.dailyLimit = acct.pendingLimit.value; acct.pendingLimit = null; }
+      if (!acct.pendingLimit) { success = false; reason = "NothingPending"; } else acct.pendingLimit = null;
     } else { success = false; reason = "unsupported in fake"; }
     this.block += 1n;
     this.landed.push({ sender, userOpHash: hash.toLowerCase() as Hex, nonce: op.nonce, success, blockNumber: this.block });
