@@ -57,7 +57,7 @@ export const emptyIncoming = (): IncomingState => ({ v: 1, start: null, scannedT
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const WITHDRAWAL = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
 const USEROP_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
-const HANDLE_OPS = "0x765e827f";
+const HANDLE_OPS = "765e827f";
 const EXECUTE = "b61d27f6";
 const EXECUTE_BATCH = "47e1da2a";
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -371,7 +371,7 @@ async function scanChunk(rpc: ScanRpc, o: ScanOptions, account: string, from: nu
           const ev = (rc.logs ?? []).find((l: Json) => low(l.address) === ep && low(l.topics?.[0]) === USEROP_EVENT && topicAddr(l.topics?.[2]) === op.sender);
           if (ev && isHex(ev.data) && ev.data.length >= 2 + 128 && BigInt("0x" + ev.data.slice(2 + 64, 2 + 128)) === 0n) continue; // that UserOp failed
           if (!ev) continue;
-          found.push({ kind: "receive", txHash: low(tx.hash), userOpHash: null, to: null, from: op.sender, valueWei: nativeToAccount(op.callData, acct).toString(), token: null, logIndex: null, blockNumber: bn, leaf: null, at, status: "included" });
+          found.push({ kind: "receive", txHash: low(tx.hash), userOpHash: null, to: null, from: op.sender, valueWei: nativeToAccount(op.callData, acct).toString(), token: null, logIndex: num(ev.logIndex ?? "0x0"), blockNumber: bn, leaf: null, at, status: "included" });
         }
       }
     }
@@ -410,7 +410,10 @@ export async function scanIncoming(rpc: ScanRpc, o: ScanOptions, account: string
   try {
     const latest = num(await rpc.call("eth_blockNumber", []));
     if (st.start === null) {
-      const dep = await deployBlock(rpc, account, latest);
+      // A pruned (non-archive) RPC refuses eth_getCode at old blocks. Fall back to the bounded lookback from the head
+      // instead of failing every scan before any progress is saved (wallet-core's deploy floor does the same).
+      let dep: number | null;
+      try { dep = await deployBlock(rpc, account, latest); } catch { dep = latest; }
       st.start = Math.max(0, (dep ?? latest) - PRE_DEPLOY_LOOKBACK);
     }
     let from = st.scannedTo === null ? st.start : st.scannedTo + 1;

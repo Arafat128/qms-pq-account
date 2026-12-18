@@ -34,12 +34,24 @@ function sendJson(res, status, payload, extraHeaders = {}, headOnly = false) {
   res.end(headOnly ? undefined : body);
 }
 
+function singleIp(value) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== "string") return null;
+  const ip = raw.trim();
+  return /^[0-9a-fA-F:.]{2,45}$/.test(ip) && (ip.includes(".") || ip.includes(":")) ? ip.toLowerCase() : null;
+}
+
 /**
- * Extracts client IP. Behind Render's reverse proxy, the edge appends the true peer IP as the
- * rightmost entry of X-Forwarded-For, so taking the rightmost entry prevents client spoofing.
+ * Extracts client IP. Render sits behind Cloudflare: the app receives `CF-Connecting-IP` (and
+ * `True-Client-IP`) set by the edge to the real client, while X-Forwarded-For ends with the
+ * Cloudflare edge IP and a private Render proxy IP (e.g. "<client>, 172.70.x.x, 10.x.x.x").
+ * The rightmost X-Forwarded-For entry is therefore an infrastructure hop shared by many clients,
+ * so prefer the edge-set client IP headers and fall back to X-Forwarded-For / the socket address.
  */
 export function extractClientIp(req, trustProxy = true) {
   if (trustProxy) {
+    const cf = singleIp(req.headers["cf-connecting-ip"]) || singleIp(req.headers["true-client-ip"]);
+    if (cf) return cf;
     const xff = req.headers["x-forwarded-for"];
     const raw = Array.isArray(xff) ? xff.join(",") : xff;
     if (typeof raw === "string" && raw.trim().length > 0) {

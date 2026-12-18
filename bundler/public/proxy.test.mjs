@@ -230,3 +230,70 @@ describe("bundler/public/proxy.mjs", () => {
     assert.equal(limiter.size, 3);
   });
 });
+
+// BH-7 W1: per-IP rate limiting behind Render's edge (Cloudflare -> Render proxy -> app).
+// Observed Render header shape (arcjet live check, Nov 2025):
+//   cf-connecting-ip: <client>
+//   x-forwarded-for:  [<client-supplied spoof>,] <client>, <cloudflare edge 172.70.x>, <render internal 10.x>
+// Invariant: two different real clients must not share one rate-limit bucket, and a client must not
+// escape its bucket by varying a header it controls.
+
+const listen2 = (s) => new Promise((r) => s.listen(0, "127.0.0.1", () => r(s.address().port)));
+const close2 = (s) => new Promise((r) => s.close(() => r()));
+function post(port, headers) {
+  return new Promise((resolve, reject) => {
+    const q = http.request({ host: "127.0.0.1", port, method: "POST", path: "/", headers: { "content-type": "application/json", ...headers } }, (res) => {
+      res.resume(); res.on("end", () => resolve(res.statusCode));
+    });
+    q.on("error", reject);
+    q.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }));
+  });
+}
+const renderHeaders = (client, spoof) => ({
+  "cf-connecting-ip": client,
+  "true-client-ip": client,
+  "x-forwarded-for": [spoof, client, "172.70.247.28", "10.19.6.53"].filter(Boolean).join(", "),
+});
+
+describe("W1 proxy client IP behind Render", () => {
+  let up, px, port;
+  before(async () => {
+    up = http.createServer((q, s) => { const c = []; q.on("data", (d) => c.push(d)); q.on("end", () => { const p = JSON.parse(Buffer.concat(c).toString()); s.writeHead(200, { "content-type": "application/json" }); s.end(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: "0x4c18" })); }); });
+    const upPort = await listen2(up);
+    px = createProxyServer({ upstreamPort: upPort, readRateLimit: 3, sendRateLimit: 2 });
+    port = await listen2(px);
+  });
+  after(async () => { await close2(px); await close2(up); });
+
+  it("client B is not limited because client A used up its quota (shared rightmost XFF hop)", async () => {
+    const a = [];
+    for (let i = 0; i < 4; i++) a.push(await post(port, renderHeaders("198.51.100.10")));
+    assert.deepEqual(a, [200, 200, 200, 429], "client A exhausts its own quota");
+    const b = await post(port, renderHeaders("203.0.113.77"));
+    assert.equal(b, 200, "client B must get its own bucket");
+  });
+
+  it("control: same client rotating a spoofed XFF prefix stays limited", async () => {
+    // Same real client, rotating a client-supplied XFF prefix: must stay limited.
+    const s1 = await post(port, renderHeaders("198.51.100.10", "9.9.9.9"));
+    assert.equal(s1, 429);
+  });
+});
+
+describe("BH-7 W1: extractClientIp prefers edge-set client IP headers", () => {
+  const socket = { remoteAddress: "127.0.0.1" };
+  it("uses cf-connecting-ip, then true-client-ip, over the shared rightmost X-Forwarded-For hop", () => {
+    const xff = "198.51.100.10, 172.70.247.28, 10.19.6.53";
+    assert.equal(extractClientIp({ headers: { "cf-connecting-ip": "198.51.100.10", "x-forwarded-for": xff }, socket }, true), "198.51.100.10");
+    assert.equal(extractClientIp({ headers: { "true-client-ip": "203.0.113.77", "x-forwarded-for": xff }, socket }, true), "203.0.113.77");
+    assert.equal(extractClientIp({ headers: { "cf-connecting-ip": "2001:DB8::1", "x-forwarded-for": xff }, socket }, true), "2001:db8::1");
+  });
+  it("ignores malformed edge headers and falls back to X-Forwarded-For", () => {
+    const headers = { "cf-connecting-ip": "not an ip, <script>", "true-client-ip": "", "x-forwarded-for": "spoofed, 198.51.100.9" };
+    assert.equal(extractClientIp({ headers, socket }, true), "198.51.100.9");
+  });
+  it("ignores proxy headers entirely when trustProxy is false", () => {
+    const headers = { "cf-connecting-ip": "198.51.100.10", "true-client-ip": "198.51.100.10", "x-forwarded-for": "203.0.113.1" };
+    assert.equal(extractClientIp({ headers, socket }, false), "127.0.0.1");
+  });
+});
