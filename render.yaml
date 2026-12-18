@@ -3,7 +3,7 @@ services:
     name: qms-pq-bundler
     runtime: node
     plan: free
-    region: singapore
+    region: frankfurt
     autoDeploy: false
     buildCommand: cd bundler && npm ci
     startCommand: node bundler/public/start.mjs
