@@ -6,7 +6,7 @@ import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, Notice, Row } from "../../components/ui";
-import { useNow } from "../../hooks";
+import { useNow, useSlowAfter } from "../../hooks";
 import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 
 const closeWindow = () => window.close();
@@ -129,6 +129,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
     finally { setLoading(false); }
   }, [req.requestId]);
   useEffect(() => { void load(); }, [load]);
+  const waking = useSlowAfter(loading);
 
   const confirm = async () => {
     if (!review) return;
@@ -218,7 +219,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
         </div>
       )}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {loading && <p className="micro" data-testid="dapp-checking">Checking the transaction…</p>}
+      {loading && <p className="micro" data-testid="dapp-checking">{waking ? "Waking up the bundler…" : "Checking the transaction…"}</p>}
       {error && <p className="err" role="alert" data-testid="dapp-error" data-code={code}>{error}</p>}
       {needsAck && (
         <label className="check" data-testid="dapp-ack">

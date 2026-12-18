@@ -5,7 +5,7 @@ import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../s
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
-import { useNow } from "../../hooks";
+import { useNow, useSlowAfter } from "../../hooks";
 import type { Nav } from "../PopupApp";
 import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 
@@ -38,6 +38,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
   const addr = useMemo(() => (to.trim() ? validateAddress(to) : null), [to]);
   const wei = useMemo(() => (amount.trim() ? parseAmount(amount) : null), [amount]);
   const amountError = amount.trim() && (wei === null || wei === 0n) ? "Enter a positive amount with up to 18 decimals" : null;
+  const waking = useSlowAfter(busy);
 
   if (!state.backupDone) {
     return (
@@ -92,6 +93,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
       </label>
       {error && <p className="err" role="alert" data-testid="send-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button type="button" className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="grow" />
+      {busy && waking && <p className="micro" role="status" data-testid="send-waking">Waking up the bundler…</p>}
       <Button type="submit" icon="shieldCheck" busy={busy} disabled={!addr?.ok || !wei} data-testid="review">Review</Button>
     </form>
   );

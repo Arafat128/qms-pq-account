@@ -363,7 +363,7 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
         <Notice tone="danger" title="Back up this wallet first">Unlock this wallet and download a current backup before adding another one.</Notice>
       )}
       <Notice tone="warn" title="One device at a time" icon="alert">
-        After restoring, stop signing on any other device that has this backup. Two devices signing with the same one-time keys can reuse a key. The wallet starts this copy on fresh random keys to make that unlikely, but it can't rule it out.
+        This wallet's one-time keys should only be active on one device at a time. After restoring, stop signing on any other device that has this backup. Two devices signing with the same one-time keys can reuse a key. The wallet starts this copy on fresh random keys to make that unlikely, but it can't rule it out.
         <label className="check"><input type="checkbox" checked={replaceOk} onChange={(e) => setReplaceOk(e.target.checked)} data-testid="restore-ack" /><span>I'll use only this device</span></label>
       </Notice>
       <div className={"drop" + (drag ? " drag" : "") + (blob ? " has" : "")} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop} onClick={() => input.current?.click()} role="button" tabIndex={0}>

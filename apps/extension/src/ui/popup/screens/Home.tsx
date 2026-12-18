@@ -48,7 +48,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
       )}
       {foreign.length > 0 && (
         <Notice tone="danger" title="Sends paused: key used elsewhere" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-cta-home">Open security review →</button>}>
-          <span data-testid="foreign-home">The chain shows {foreignSlotsText(foreign)} of this key used by a transaction this wallet didn't sign. Ordinary sends are paused; key rotation still works.</span>
+          <span data-testid="foreign-home">Sends are paused because this wallet was used on another device: the chain shows {foreignSlotsText(foreign)} of this key used by a transaction this wallet didn't sign. If that was your other device, open Security review and choose "It was my other device" to resume safely. Key rotation still works.</span>
         </Notice>
       )}
       {(phase === "foreign-pending" || phase === "foreign-half-pending") && (

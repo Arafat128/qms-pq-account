@@ -327,24 +327,30 @@ export function landedIsOurs(landed: Set<string> | undefined, bound: string | un
   if (!landed || landed.size !== 1 || !bound || !/^[0-9a-f]{64}$/.test(bound)) return false;
   return landed.has(bound);
 }
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// Pre-signing bundler cold-start errors (Render Free plan waking up: 502/503/504 or request timeout). Never used for eth_sendUserOperation.
-const COLD_START_BUNDLER_ERR = /^(?:eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): (?:HTTP 50[234]\b|.*did not answer before the timeout)/;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+let retrySleep: (ms: number) => Promise<void> = sleep;
+/** Lets tests replace the pre-sign retry delay so they don't wait in real time. Pass null to restore the real timer. */
+export function setPreSignRetrySleep(fn: ((ms: number) => Promise<void>) | null): void { retrySleep = fn ?? sleep; }
+// Pre-signing bundler cold-start errors (Render Free plan waking up: 502/503/504, a request timeout, or an unreachable
+// endpoint). Never used for eth_sendUserOperation.
+const COLD_START_BUNDLER_ERR = /^(?:eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): (?:HTTP 50[234]\b|.*did not answer before the timeout|could not reach the endpoint)/;
+/** Waits before each cold-start retry: 8 retries spread over 64 s, long enough for a sleeping free-tier host to wake. */
+const COLD_START_RETRY_DELAYS_MS = [2000, 4000, 6000, 8000, 10000, 10000, 12000, 12000];
 const ESTIMATE_5XX_ERR = /^eth_estimateUserOperationGas: HTTP 5\d\d/;
 async function retryPreSignBundler<T>(fn: () => Promise<T>, allow5xxRetry = false): Promise<T> {
-  let attempts = 0;
+  let coldRetries = 0;
+  let serverErrorRetried = false;
   while (true) {
     try { return await fn(); }
     catch (e) {
       if (!(e instanceof CoreError) || e.code !== "BUNDLER") throw e;
-      if (COLD_START_BUNDLER_ERR.test(e.message) && attempts < 2) {
-        attempts++;
-        await sleep(attempts === 1 ? 1500 : 3000);
+      if (COLD_START_BUNDLER_ERR.test(e.message) && coldRetries < COLD_START_RETRY_DELAYS_MS.length) {
+        await retrySleep(COLD_START_RETRY_DELAYS_MS[coldRetries++]);
         continue;
       }
-      if (allow5xxRetry && ESTIMATE_5XX_ERR.test(e.message) && attempts < 1) {
-        attempts++;
-        await sleep(750);
+      if (allow5xxRetry && ESTIMATE_5XX_ERR.test(e.message) && !COLD_START_BUNDLER_ERR.test(e.message) && !serverErrorRetried && coldRetries === 0) {
+        serverErrorRetried = true;
+        await retrySleep(750);
         continue;
       }
       throw e;

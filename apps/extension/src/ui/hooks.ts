@@ -28,3 +28,15 @@ export function useNow(intervalMs = 1000) {
   }, [intervalMs]);
   return now;
 }
+
+/** True once `active` has stayed true for `ms`; resets when `active` turns false or the component unmounts. */
+export function useSlowAfter(active: boolean, ms = 4000): boolean {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!active) return;
+    const t = setTimeout(() => setSlow(true), ms);
+    return () => clearTimeout(t);
+  }, [active, ms]);
+  return slow;
+}

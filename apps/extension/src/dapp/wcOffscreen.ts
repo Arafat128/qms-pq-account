@@ -15,13 +15,23 @@ const BACKGROUND = chrome.runtime.getURL("background.js");
 const EXPIRY_KEY = "pqw:wc-session-expiry";
 /** Hosts the SDK contacts that PQ Wallet doesn't use: telemetry (sent even with telemetry off) and WalletConnect Pay. */
 const BLOCKED_HOSTS = new Set(["pulse.walletconnect.org", "pulse.walletconnect.com", "api.pay.walletconnect.com"]);
+// The extension's offscreen page isn't the website named in the WalletConnect metadata, so the SDK warns that
+// metadata.url differs from the page url. That is expected here; hide only that warning and pass every other one on.
+const METADATA_URL_WARNING = "The configured WalletConnect 'metadata.url'";
+const realWarn = console.warn.bind(console);
+console.warn = (...args: unknown[]) => {
+  if (typeof args[0] === "string" && args[0].startsWith(METADATA_URL_WARNING) && args[0].includes("differs from the actual page url")) return;
+  realWarn(...args);
+};
 
 // WC-07: refuse the SDK's telemetry and Pay requests before they leave the browser.
 const realFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
 if (realFetch) globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
   let host = "";
   try { host = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).hostname.toLowerCase(); } catch { /* relative or invalid: let fetch decide */ }
-  if (BLOCKED_HOSTS.has(host)) return Promise.reject(new TypeError("Blocked by PQ Wallet"));
+  // Answer locally instead of rejecting: the request never leaves the browser, and an SDK call that doesn't handle a
+  // rejection can't turn it into an unhandled-rejection error on the extension's errors page.
+  if (BLOCKED_HOSTS.has(host)) return Promise.resolve(new Response(null, { status: 403, statusText: "Blocked by PQ Wallet" }));
   return realFetch(input, init);
 };
 
