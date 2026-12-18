@@ -36,6 +36,13 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
 const RATE_LIMITED = /rate limit/i;
 // Only a bundler's EntryPoint refusal (AA21) is matched by text; the core's own funds refusals carry their own codes.
 const UNFUNDED = /\bAA21\b|didn.t pay prefund/i;
+// Bundler requests made while preparing a send, before anything is signed.
+const PREPARE_CALL = /^(eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): /;
+// The bundler answered with a server error (HTTP 5xx, often a non-JSON gateway page): it is reachable, but could not finish.
+const ANSWERED_5XX = /^(eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): HTTP 5\d\d/;
+// fetch itself failed (connection refused, bundler stopped, offline).
+const UNREACHABLE = /could not reach the endpoint/;
+const RATE_LIMIT_REPLY = /rate limit|too many requests|HTTP 429/i;
 
 /** Maps a core error (code + internal message) to a stable code and safe text for the UI. */
 export function describeCoreError(code: string, detail: string): { code: string; message: string } {
@@ -50,6 +57,16 @@ export function describeCoreError(code: string, detail: string): { code: string;
   }
   if (code === "LEAF_UNVERIFIED" && /RPCs disagree/.test(detail)) {
     return { code: "LEAF_UNVERIFIED", message: "Your network sources disagree, so sends are paused until they match. Nothing was signed. Try again later." };
+  }
+  if (code === "BUNDLER" && UNREACHABLE.test(detail)) {
+    return { code: "BUNDLER", message: "Couldn't reach the bundler. Make sure it's running, then try again." };
+  }
+  if (code === "BUNDLER" && ANSWERED_5XX.test(detail)) {
+    return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler is reachable but couldn't estimate this transaction: it answered with a server error, which is often temporary. Nothing was signed. Try again in a few seconds." };
+  }
+  // A JSON-RPC error reply to the estimate can be a real refusal (the call would fail), so don't call it temporary.
+  if (code === "BUNDLER" && PREPARE_CALL.test(detail) && !/did not answer before the timeout/.test(detail) && !RATE_LIMIT_REPLY.test(detail)) {
+    return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler couldn't estimate this transaction: it answered with an error, which can mean the transaction would fail. Nothing was signed. Check the transaction, then try again." };
   }
   if (code === "CHAIN" && RATE_LIMITED.test(detail)) {
     return { code: "RATE_LIMITED", message: "The RPC endpoint is rate limiting requests. Nothing was signed. Try again in a minute or set your own RPC in Settings." };

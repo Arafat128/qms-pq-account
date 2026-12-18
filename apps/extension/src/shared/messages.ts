@@ -97,8 +97,18 @@ export interface SentView {
   warning?: string | null;
 }
 export interface ActivityItem {
-  kind: "send" | "rotation" | "rotation-proposed" | "rotation-cancelled"; txHash: string | null; userOpHash: string | null; to: string | null;
+  kind: "send" | "rotation" | "rotation-proposed" | "rotation-cancelled" | "receive"; txHash: string | null; userOpHash: string | null; to: string | null;
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
+  /** receive only: who paid it (the sender, or the WQMS contract for an unwrap). */
+  from?: string | null;
+  /** receive only: ERC-20 contract, or null for native QMS. */
+  token?: string | null;
+  logIndex?: number | null;
+  /** receive only: arrived inside this account's own operation (swap output, liquidity tokens, unwrap). */
+  via?: "swap";
+  /** receive only: display symbol and decimals; decimals null when unknown (amount shown in raw units). */
+  symbol?: string;
+  decimals?: number | null;
 }
 export interface BackupView { blob: string; filename: string }
 export interface RecoveryResultView { skippedLeaves: number; blockedProposeLeaves: number[]; blockedCancelLeaves: number[] }
@@ -200,7 +210,7 @@ export interface ResponseMap {
 
 export interface RecoveryPhraseView { words: string[] }
 
-export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string };
+export type Response<T = unknown> = { ok: true; data: T } | { ok: false; error: string; code: string; reviewKept?: true };
 
 type Check = (v: unknown) => boolean;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;

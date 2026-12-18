@@ -189,7 +189,10 @@ export class JsonRpc {
     try {
       return await Promise.race([
         (async () => {
-          const res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body });
+          let res: Awaited<ReturnType<FetchFn>>;
+          try { res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body }); }
+          // A refused connection or offline network rejects fetch itself; report it as this endpoint failing, not a raw TypeError.
+          catch { throw new WalletError(this.kind, what + ": could not reach the endpoint"); }
           if (res.status === 429) return { ok: res.ok, status: res.status, json: undefined };
           // R4-06: a gateway's HTML 502/503/504 page is not JSON; report it as a failed reply, not a raw SyntaxError.
           try { return { ok: res.ok, status: res.status, json: await res.json() }; } catch { return { ok: res.ok, status: res.status, json: undefined, notJson: true }; }

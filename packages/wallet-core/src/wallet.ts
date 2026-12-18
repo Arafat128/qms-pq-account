@@ -14,7 +14,7 @@ import {
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
-import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, type CoreErrorCode } from "./errors.ts";
+import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, markNothingSigned, type CoreErrorCode } from "./errors.ts";
 import { CONFLICT, LeafStore, UNPROVEN, type LeafState } from "./leafstate.ts";
 import { WALLET_LMOTS, WALLET_LMS, buildTree, lmsSignAt, lmsVerify, treeRoot, type LmsTree } from "./lms.ts";
 import { withLock } from "./lock.ts";
@@ -1425,7 +1425,15 @@ export class WalletCore {
       draft.callGasLimit = PROPOSE_CALL_GAS;
       draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
     } else {
-      const est = await this.bundler.estimate(draft);
+      // A bundler can answer the estimate with HTTP 5xx when its own simulation call to the RPC failed (Alto 0.0.21:
+      // "could not parse simulate validation result"). Nothing is signed during estimation, so retry that once.
+      let est: Awaited<ReturnType<BundlerClient["estimate"]>>;
+      try { est = await this.bundler.estimate(draft); }
+      catch (e) {
+        if (!(e instanceof CoreError) || e.code !== "BUNDLER" || !/^eth_estimateUserOperationGas: HTTP 5\d\d/.test(e.message)) throw e;
+        await sleep(750);
+        est = await this.bundler.estimate(draft);
+      }
       const base = {
         callGasLimit: est.callGasLimit,
         preVerificationGas: est.preVerificationGas,
@@ -1825,6 +1833,13 @@ export class WalletCore {
   }
 
   private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
+    // Ordinary sends only: rotation modes may resend an op signed by an earlier call, so their errors are never marked.
+    const progress = { signed: mode !== "normal" };
+    try { return await this.sendCallInner(a, callData, mode, progress, spend, allowNewLeaf); }
+    catch (e) { throw progress.signed ? e : markNothingSigned(e); }
+  }
+
+  private async sendCallInner(a: AccountRecord, callData: Hex, mode: SendMode, progress: { signed: boolean }, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
       let note: string | undefined;
@@ -1888,6 +1903,7 @@ export class WalletCore {
         // signature (LMS signing here is deterministic in seed, leaf and message) instead of losing the op.
         if (mode !== "normal") await putRotationOp(this.storage, root, { mode, leaf: q, epoch: key.epoch, hash, op: { ...op, signature: "0x" }, at: Date.now() });
         const sig = await this.signBound(key, q, hexToBytes(hash.slice(2)));
+        progress.signed = true;
         op.signature = toHex(sig);
         return { op, q, hash };
       });

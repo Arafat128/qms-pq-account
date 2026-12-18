@@ -213,6 +213,8 @@ input::placeholder { color: var(--dim); }
 .act-item:hover { text-decoration: none; border-color: var(--line2); transform: translateY(-1px); }
 .act-icon { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 10px; background: rgba(56, 189, 248, 0.12); color: var(--cyan); flex: none; }
 .act-icon.rotation { background: rgba(167, 139, 250, 0.14); color: var(--violet); }
+.act-icon.receive { background: rgba(52, 211, 153, 0.14); color: #34d399; }
+.act-amt.in { color: #34d399; }
 .act-main { display: flex; flex-direction: column; flex: 1; min-width: 0; font-size: 13px; }
 .act-main .muted { font-size: 11.5px; }
 .act-amt { display: inline-flex; align-items: center; gap: 6px; color: #fecdd3; font-size: 12.5px; }

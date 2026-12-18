@@ -52,3 +52,13 @@ export type WalletError = CoreError;
 export type WalletErrorCode = CoreErrorCode;
 
 export const fail = (code: CoreErrorCode, message: string): never => { throw new CoreError(code, message); };
+
+/** Marks an error thrown by a send before any signature was produced, so a caller can safely offer the same review again. */
+const NOTHING_SIGNED = Symbol("qms.nothingSigned");
+export function markNothingSigned<T>(e: T): T {
+  if (e !== null && typeof e === "object") { try { Object.defineProperty(e, NOTHING_SIGNED, { value: true }); } catch { /* frozen error */ } }
+  return e;
+}
+export function isNothingSigned(e: unknown): boolean {
+  return e !== null && typeof e === "object" && (e as Record<symbol, unknown>)[NOTHING_SIGNED] === true;
+}

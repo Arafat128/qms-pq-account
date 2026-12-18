@@ -1,7 +1,7 @@
 import type { Request, Response, ResponseMap } from "../shared/messages";
 
 export class ApiError extends Error {
-  constructor(message: string, public readonly code: string) { super(message); }
+  constructor(message: string, public readonly code: string, public readonly reviewKept = false) { super(message); }
 }
 
 export async function api<T extends Request>(req: T): Promise<ResponseMap[T["type"]]> {
@@ -12,7 +12,7 @@ export async function api<T extends Request>(req: T): Promise<ResponseMap[T["typ
     throw new ApiError("The wallet service is waking up. Try again.", "UNAVAILABLE");
   }
   if (!res || typeof res !== "object" || typeof res.ok !== "boolean") throw new ApiError("No response from the wallet service", "UNAVAILABLE");
-  if (!res.ok) throw new ApiError(res.error, res.code);
+  if (!res.ok) throw new ApiError(res.error, res.code, res.reviewKept === true);
   return res.data;
 }
 

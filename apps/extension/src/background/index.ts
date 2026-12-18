@@ -2,7 +2,7 @@ import { CoreError, createChainReader, createWalletCore, type AccountStatus, typ
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
 import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, type TokenInfo } from "../shared/tokens";
-import { ENTRYPOINT_V07, attributeLeaves, type LandedUserOp } from "@qms-pq/wallet-core";
+import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
@@ -14,6 +14,7 @@ import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
 import { createDappHost, DappUserError } from "./dappHost";
+import { ScanRpc, emptyIncoming, scanIncoming, type IncomingItem, type IncomingState } from "./incoming";
 import { createWcHost } from "./wcHost";
 import { createWcAnswerStore } from "./wcAnswers";
 import { WC_ALARM } from "../shared/wcPolicy";
@@ -194,6 +195,47 @@ async function readSealed<T>(name: string, fallback: T): Promise<T> {
 }
 const activityKey = (accountId: string) => `activity:${accountId}`;
 const knownRecipients = () => readSealed<string[]>("recipients", []);
+
+const incomingKey = (accountId: string) => "incoming:" + accountId;
+/** How long one background incoming scan may run; the next Activity open continues from the saved checkpoint. */
+const INCOMING_SCAN_MS = 25_000;
+const incomingRuns = new Map<string, Promise<void>>();
+
+async function tokenList(): Promise<TokenInfo[]> {
+  const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
+  const custom = (await readSealed<TokenInfo[]>("tokens", [])).filter((t) => !seen.has(t.address.toLowerCase()));
+  return [...DEFAULT_TOKENS, ...custom];
+}
+
+function refreshIncoming(id: string, address: string): Promise<void> {
+  const running = incomingRuns.get(id);
+  if (running) return running;
+  const run = (async () => {
+    const prev = await readSealed<IncomingState>(incomingKey(id), emptyIncoming());
+    const knownTokens = new Set((await tokenList()).map((t) => t.address.toLowerCase()));
+    const wqms = DEFAULT_TOKENS.find((t) => t.symbol === "WQMS")!.address;
+    await scanIncoming(new ScanRpc(settings.rpcUrl), { entryPoint: ENTRYPOINT_V07, wqms, knownTokens }, address, prev, Date.now() + INCOMING_SCAN_MS, async (st) => {
+      if (!core.isLocked()) await core.putAppData(incomingKey(id), JSON.stringify(st));
+    });
+  })().catch(() => undefined).finally(() => { incomingRuns.delete(id); });
+  incomingRuns.set(id, run);
+  return run;
+}
+
+/** The wallet's own activity plus incoming transfers, newest first. */
+function mergeActivity(own: ActivityItem[], incoming: IncomingItem[], tokens: TokenInfo[]): ActivityItem[] {
+  const byAddr = new Map(tokens.map((t) => [t.address.toLowerCase(), t]));
+  const received: ActivityItem[] = incoming.filter((i) => i && i.kind === "receive" && typeof i.valueWei === "string" && /^\d+$/.test(i.valueWei)).map((i) => {
+    const t = i.token ? byAddr.get(i.token.toLowerCase()) : undefined;
+    return {
+      kind: "receive", txHash: i.txHash, userOpHash: null, to: null, from: i.from, valueWei: i.valueWei, leaf: null, at: i.at, status: "included",
+      token: i.token, logIndex: i.logIndex, ...(i.via ? { via: i.via } : {}),
+      symbol: i.token ? (t?.symbol ?? "tokens") : "QMS",
+      decimals: i.token ? (t ? t.decimals : null) : 18,
+    };
+  });
+  return [...own, ...received].sort((a, b) => b.at - a.at).slice(0, ACTIVITY_LIMIT);
+}
 
 async function recordActivity(accountId: string, item: ActivityItem) {
   const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
@@ -507,7 +549,16 @@ const handlers: Handlers = {
       if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
-    const res = await exclusive(() => core.buildAndSend(review.params));
+    let res;
+    try { res = await exclusive(() => core.buildAndSend(review.params)); }
+    catch (e) {
+      // The send failed before anything was signed: the same review can be sent again while it is still valid.
+      if (isNothingSigned(e) && Date.now() <= review.expiresAt && !reviews.has(reviewId)) {
+        reviews.set(reviewId, review);
+        if (e !== null && typeof e === "object") reviewRetryable.add(e);
+      }
+      throw e;
+    }
     touch();
     const to = review.params.to.toLowerCase();
     if (res.status === "included") {
@@ -521,7 +572,11 @@ const handlers: Handlers = {
 
   async getActivity() {
     const id = await activeAccountId();
-    return readSealed<ActivityItem[]>(activityKey(id), []);
+    const own = await readSealed<ActivityItem[]>(activityKey(id), []);
+    const incoming = await readSealed<IncomingState>(incomingKey(id), emptyIncoming());
+    // Scan in the background; this reply returns what is already saved, so opening Activity never waits on the RPC.
+    void refreshIncoming(id, core.getAddress(id));
+    return mergeActivity(own, incoming.items ?? [], await tokenList());
   },
 
   async exportBackup() {
@@ -1212,10 +1267,14 @@ async function handle(req: Request): Promise<unknown> {
   return result;
 }
 
+/** Errors after which the background put the consumed review back, so the UI may keep showing Sign & send. */
+const reviewRetryable = new WeakSet<object>();
+
 function toError(e: unknown): Response {
-  if (e instanceof UserError || e instanceof DappUserError) return { ok: false, code: e.code, error: e.message };
-  if (e instanceof CoreError) { const d = describeCoreError(e.code, e.message); return { ok: false, code: d.code, error: d.message }; }
-  return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again." };
+  const again = e !== null && typeof e === "object" && reviewRetryable.has(e) ? { reviewKept: true as const } : {};
+  if (e instanceof UserError || e instanceof DappUserError) return { ok: false, code: e.code, error: e.message, ...again };
+  if (e instanceof CoreError) { const d = describeCoreError(e.code, e.message); return { ok: false, code: d.code, error: d.message, ...again }; }
+  return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again.", ...again };
 }
 
 

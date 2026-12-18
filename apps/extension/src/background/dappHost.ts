@@ -1,4 +1,5 @@
 import { CHAIN_ID_HEX } from "../shared/constants";
+import { isNothingSigned } from "@qms-pq/wallet-core";
 import {
   APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, MAX_PENDING_PER_SOURCE, MAX_PENDING_PER_SITE, MAX_PENDING_WC_PROPOSALS, ProviderError, RPC_ERR, grantSite, isPlain, liveSites, rejected, routeDappRequest, selectorOf, senderOrigin, toProviderError,
   type DappContext, type DappTx, type SiteGrant,
@@ -379,6 +380,10 @@ export function createDappHost(deps: DappHostDeps) {
         await a.beforeSend?.();
         // Any safety refusal throws here and leaves the request open: the site gets nothing until the user rejects it.
         sent = await deps.send(reviewId);
+      } catch (e) {
+        // Nothing was signed and the review was put back: let the same review be sent again.
+        if (isNothingSigned(e) && a.reviewId === null && !a.settled) a.reviewId = reviewId;
+        throw e;
       } finally { a.sending = false; }
       if (sent.txHash) finish(a.id, { result: sent.txHash }, false);
       else {

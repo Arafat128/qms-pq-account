@@ -134,7 +134,12 @@ function TxApproval({ req }: { req: DappRequestView }) {
     if (!review) return;
     setBusy(true); setError(null);
     try { setSent(await api({ type: "dappSendTx", requestId: req.requestId, reviewId: review.reviewId, ...(wc?.verify === "mismatch" ? { acceptMismatch: true as const } : {}) })); }
-    catch (e) { setReview(null); setError(errorText(e)); setCode(e instanceof ApiError ? e.code : ""); }
+    catch (e) {
+      // Keep the reviewed transaction when the wallet put the review back (the failure happened before signing), so
+      // Sign & send stays available. Any other failure, including one after signing, clears it.
+      if (!(e instanceof ApiError && e.reviewKept)) setReview(null);
+      setError(errorText(e)); setCode(e instanceof ApiError ? e.code : "");
+    }
     finally { setBusy(false); }
   };
 
