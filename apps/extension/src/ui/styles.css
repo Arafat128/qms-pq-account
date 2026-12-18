@@ -132,7 +132,11 @@ input::placeholder { color: var(--dim); }
 
 /* ---------- popup shell ---------- */
 .app { height: 600px; display: flex; flex-direction: column; position: relative; overflow: hidden; }
-.app.center { align-items: center; justify-content: center; gap: 12px; padding: 28px; text-align: center; }
+/* Centered full-popup screens (Unlock, setup, loading). "safe center" keeps short content centered but falls back
+   to the top when alerts make the content taller than the popup, and the screen scrolls so nothing is cut off. */
+.app.center { align-items: center; justify-content: safe center; gap: 12px; padding: 28px; text-align: center; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(148, 163, 209, 0.2) transparent; }
+.app.center > * { flex-shrink: 0; max-width: 100%; }
+.app.center > .glow { flex-shrink: 1; }
 .glow { position: absolute; width: 300px; height: 300px; border-radius: 50%; top: 40px; left: 30px; background: radial-gradient(circle, rgba(56, 189, 248, 0.22), rgba(167, 139, 250, 0.1) 45%, transparent 70%); filter: blur(10px); animation: pulse 5s ease-in-out infinite; pointer-events: none; z-index: -1; }
 .title { margin: 6px 0 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
 .lead { color: var(--muted); margin: 0; font-size: 13.5px; }
