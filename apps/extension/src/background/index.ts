@@ -2,6 +2,7 @@ import { CoreError, createChainReader, createWalletCore, type AccountStatus, typ
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
 import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, type TokenInfo } from "../shared/tokens";
+import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
@@ -250,6 +251,39 @@ async function recordActivity(accountId: string, item: ActivityItem) {
   await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
 }
 
+const enrichRuns = new Map<string, Promise<void>>();
+function enrichLegacyActivity(id: string, address: string): Promise<void> {
+  const running = enrichRuns.get(id);
+  if (running) return running;
+  const run = (async () => {
+    const list = await readSealed<ActivityItem[]>(activityKey(id), []);
+    const candidates = list.filter((it) => it.kind === "send" && !it.classified && it.txHash).slice(0, 10);
+    if (candidates.length === 0) return;
+    const tokens = await tokenList();
+    const rpc = new ScanRpc(settings.rpcUrl);
+    let changed = false;
+    const byHash = new Map<string, Partial<ActivityItem>>();
+    for (const it of candidates) {
+      if (core.isLocked() || !it.txHash) break;
+      try {
+        const receipt = await rpc.call<{ logs?: ReceiptLogLike[]; status?: string } | null>("eth_getTransactionReceipt", [it.txHash]);
+        if (!receipt) continue;
+        const val = /^\d+$/.test(it.valueWei) ? BigInt(it.valueWei) : 0n;
+        const cls = classifyFromLogs(receipt.logs ?? [], address, tokens, it.to, val);
+        const status = receipt.status === "0x0" ? "reverted" as const : it.status;
+        byHash.set(it.txHash, { ...(cls ?? {}), status, classified: true });
+        changed = true;
+      } catch { /* ignore transient RPC errors */ }
+    }
+    if (!changed || core.isLocked()) return;
+    const latest = await readSealed<ActivityItem[]>(activityKey(id), []);
+    const updated = latest.map((it) => (it.txHash && byHash.has(it.txHash) ? { ...it, ...byHash.get(it.txHash)! } : it));
+    await core.putAppData(activityKey(id), JSON.stringify(updated));
+  })().catch(() => undefined).finally(() => { enrichRuns.delete(id); });
+  enrichRuns.set(id, run);
+  return run;
+}
+
 const leafView = (l: LeafStatus): LeafView => ({ used: l.used, total: l.total, warn: l.warn, urgent: l.urgent, remaining: l.remaining, mustRotate: l.mustRotate });
 const statusView = (s: AccountStatus): StatusView => ({
   deployed: s.deployed, dailyLimitWei: s.dailyLimitWei.toString(), remainingTodayWei: s.remainingTodayWei.toString(), keyHeld: s.keyHeld,
@@ -468,7 +502,7 @@ const handlers: Handlers = {
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
     const wei = parseDailyLimit(dailyLimit)!;
     const res = await exclusive(() => core.setDailyLimit(id, wei));
-    await recordActivity(id, { kind: "send", txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    await recordActivity(id, { kind: "daily-limit", method: "Update daily limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
 
@@ -477,7 +511,7 @@ const handlers: Handlers = {
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
     const res = await exclusive(() => core.cancelDailyLimitIncrease(id));
-    await recordActivity(id, { kind: "send", txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    await recordActivity(id, { kind: "daily-limit", method: "Cancel limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
 
@@ -574,7 +608,8 @@ const handlers: Handlers = {
       if (!known.includes(to)) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500)));
     }
     void runWatch([id]);
-    await recordActivity(id, { kind: "send", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
+    const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: await tokenList() });
+    await recordActivity(id, { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount, warning: res.status === "pending" ? res.warning ?? null : null };
   },
 
@@ -583,7 +618,9 @@ const handlers: Handlers = {
     const own = await readSealed<ActivityItem[]>(activityKey(id), []);
     const incoming = await readSealed<IncomingState>(incomingKey(id), emptyIncoming());
     // Scan in the background; this reply returns what is already saved, so opening Activity never waits on the RPC.
-    void refreshIncoming(id, core.getAddress(id));
+    const addr = core.getAddress(id);
+    void refreshIncoming(id, addr);
+    void enrichLegacyActivity(id, addr);
     return mergeActivity(own, incoming.items ?? [], await tokenList());
   },
 

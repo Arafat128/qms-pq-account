@@ -90,4 +90,4 @@ export const DEFAULT_MAX_ROTATION_GAS_COST_WEI = 50_000_000_000_000_000n;
  * without it (only a higher verificationGasLimit, never charged in EntryPoint v0.7 unless used).
  */
 export const CHAIN_HAS_EIP7623 = true;
-export const DEFAULT_DAILY_LIMIT_WEI = 100_000_000_000_000_000n;
+export const DEFAULT_DAILY_LIMIT_WEI = 10_000_000_000_000_000_000n;

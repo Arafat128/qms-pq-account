@@ -14,6 +14,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
   const [bundler, setBundler] = useState("");
   const [rpcBackups, setRpcBackups] = useState("");
   const [bundlerExtras, setBundlerExtras] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingSendsView | null>(null);
@@ -89,6 +90,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
   return (
     <div className="screen stack">
       <div className="screen-head"><h2>Settings</h2></div>
+
       <section className="card tight stack-sm">
         <span className="eyebrow">Auto-lock after inactivity</span>
         <div className="seg" role="radiogroup" data-testid="autolock">
@@ -99,55 +101,97 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
           ))}
         </div>
       </section>
-      <section className="card tight stack-sm">
-        <span className="eyebrow">Network</span>
-        <Row k="Chain" v={`QMS Testnet 2 · ${CHAIN_ID}`} />
-        <label className="field"><span className="field-label">Bundler URL</span><input className="mono sm" value={bundler} onChange={(e) => setBundler(e.target.value)} spellCheck={false} placeholder={DEFAULT_BUNDLER_URL} data-testid="bundler-url" /></label>
-        <label className="field"><span className="field-label">RPC URL</span><input className="mono sm" value={rpc} onChange={(e) => setRpc(e.target.value)} spellCheck={false} placeholder={DEFAULT_RPC_URL} data-testid="rpc-url" /></label>
-        <label className="field"><span className="field-label">Backup RPC URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={rpcBackups} onChange={(e) => setRpcBackups(e.target.value)} spellCheck={false} placeholder="https://" data-testid="rpc-backups" /></label>
-        {s && s.rpcFallbackUrls.length === 0 && <p className="micro warn-text" data-testid="rpc-backup-nudge">{BACKUP_RPC_NUDGE}</p>}
-        <label className="field"><span className="field-label">Extra bundler URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={bundlerExtras} onChange={(e) => setBundlerExtras(e.target.value)} spellCheck={false} placeholder="https://" data-testid="bundler-extras" /></label>
-        <p className="micro">{NETWORK_EXTRAS_HINT}</p>
-        <Button variant="soft" busy={busy} onClick={saveUrls} disabled={unchanged} data-testid="save-network">Save network</Button>
+
+      <section className="card tight stack-sm" data-testid="network-simple">
+        <div className="row">
+          <span className="eyebrow">Network</span>
+          <span className="net-pill"><i className="dot" />QMS Testnet 2</span>
+        </div>
+        <p className="micro">Connected to QMS Testnet 2 with post-quantum smart-account protection.</p>
       </section>
-      {pending && pending.items.length === 0 && pending.lastCheck && pending.lastCheck.cleared > 0 && (
-        <section className="card tight stack-sm" data-testid="pending-check">
-          <span className="eyebrow">Pending sends</span>
-          <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>
-        </section>
-      )}
-      {pending && pending.items.length > 0 && (
-        <section className="card tight stack-sm" data-testid="pending-sends">
-          <span className="eyebrow">Pending sends</span>
-          <p className="micro">{pendingSendsSummary(pending.items.length)}</p>
-          {pending.lastCheck && <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>}
-          {releasing === "confirm" ? (
-            <>
-              <p className="micro" data-testid="release-warning">{RELEASE_WARNING}</p>
-              <div className="row gap">
-                <Button variant="soft" onClick={() => setReleasing(null)}>Keep them</Button>
-                <Button variant="danger" onClick={() => void release()} data-testid="release-pending-confirm">Release</Button>
-              </div>
-            </>
-          ) : (
-            <Button variant="soft" busy={releasing === "busy"} onClick={() => setReleasing("confirm")} data-testid="release-pending">Release stuck pending sends</Button>
-          )}
-        </section>
-      )}
-      {error && <p className="err" role="alert" data-testid="settings-error">{error}</p>}
+
       <section className="card tight stack-sm">
         <span className="eyebrow">Security</span>
         <label className="check" data-testid="watch-restart">
           <input type="checkbox" checked={s?.watchAfterRestart ?? true} disabled={!s} onChange={(e) => void setWatch(e.target.checked)} />
           <span>Keep watching after a browser restart<br /><span className="micro">{WATCH_RESTART_HINT}</span></span>
         </label>
-        <div className="sec-line"><Icon name="shield" size={16} />Sites connect only after you approve them, and every transaction needs your approval. Message signing is off.</div>
-        <button type="button" className="link" onClick={() => nav({ name: "sites" })} data-testid="open-sites">Connected sites →</button>
-        <div className="sec-line"><Icon name="atom" size={16} />Transactions are signed with LMS, a hash-based post-quantum signature.</div>
-        <button type="button" className="link" onClick={() => nav({ name: "backup" })}>Backup & recovery →</button>
+        <div className="sec-line"><Icon name="shield" size={15} />Every connection and transaction requires your approval. Message signing is off.</div>
+        <div className="settings-links">
+          <button type="button" className="settings-nav-row" onClick={() => nav({ name: "sites" })} data-testid="open-sites">
+            <span><Icon name="link" size={15} /> Connected sites</span>
+            <Icon name="chevronRight" size={15} />
+          </button>
+          <button type="button" className="settings-nav-row" onClick={() => nav({ name: "backup" })}>
+            <span><Icon name="shield" size={15} /> Backup & recovery</span>
+            <Icon name="chevronRight" size={15} />
+          </button>
+          <button type="button" className="settings-nav-row" onClick={() => nav({ name: "rotation" })}>
+            <span><Icon name="key" size={15} /> Key rotation</span>
+            <Icon name="chevronRight" size={15} />
+          </button>
+        </div>
       </section>
+
+      {/* Dedicated Advanced Settings for developers & power users */}
+      <section className="card tight stack-sm" data-testid="advanced-settings">
+        <button
+          type="button"
+          className="adv-toggle"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((o) => !o)}
+          data-testid="advanced-settings-toggle"
+        >
+          <span className="adv-toggle-left">
+            <Icon name="sliders" size={15} />
+            <span>Advanced Settings</span>
+          </span>
+          <Icon name={advancedOpen ? "chevronDown" : "chevronRight"} size={16} />
+        </button>
+        {advancedOpen && (
+          <div className="stack-sm adv-body" data-testid="advanced-settings-body">
+            <Row k="Chain ID" v={`QMS Testnet 2 · ${CHAIN_ID}`} mono />
+            <label className="field"><span className="field-label">Bundler URL</span><input className="mono sm" value={bundler} onChange={(e) => setBundler(e.target.value)} spellCheck={false} placeholder={DEFAULT_BUNDLER_URL} data-testid="bundler-url" /></label>
+            <label className="field"><span className="field-label">RPC URL</span><input className="mono sm" value={rpc} onChange={(e) => setRpc(e.target.value)} spellCheck={false} placeholder={DEFAULT_RPC_URL} data-testid="rpc-url" /></label>
+            <label className="field"><span className="field-label">Backup RPC URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={rpcBackups} onChange={(e) => setRpcBackups(e.target.value)} spellCheck={false} placeholder="https://" data-testid="rpc-backups" /></label>
+            {s && s.rpcFallbackUrls.length === 0 && <p className="micro warn-text" data-testid="rpc-backup-nudge">{BACKUP_RPC_NUDGE}</p>}
+            <label className="field"><span className="field-label">Extra bundler URLs (one per line, up to {MAX_EXTRA_URLS})</span><textarea className="mono sm" rows={2} value={bundlerExtras} onChange={(e) => setBundlerExtras(e.target.value)} spellCheck={false} placeholder="https://" data-testid="bundler-extras" /></label>
+            <p className="micro">{NETWORK_EXTRAS_HINT}</p>
+            <Button variant="soft" busy={busy} onClick={saveUrls} disabled={unchanged} data-testid="save-network">Save network</Button>
+
+            {pending && pending.items.length === 0 && pending.lastCheck && pending.lastCheck.cleared > 0 && (
+              <div className="stack-sm" data-testid="pending-check">
+                <div className="divider" />
+                <span className="eyebrow">Pending sends</span>
+                <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>
+              </div>
+            )}
+            {pending && pending.items.length > 0 && (
+              <div className="stack-sm" data-testid="pending-sends">
+                <div className="divider" />
+                <span className="eyebrow">Pending sends</span>
+                <p className="micro">{pendingSendsSummary(pending.items.length)}</p>
+                {pending.lastCheck && <p className="micro" data-testid="pending-last-check">{pendingCheckText(pending.lastCheck)}</p>}
+                {releasing === "confirm" ? (
+                  <>
+                    <p className="micro" data-testid="release-warning">{RELEASE_WARNING}</p>
+                    <div className="row gap">
+                      <Button variant="soft" onClick={() => setReleasing(null)}>Keep them</Button>
+                      <Button variant="danger" onClick={() => void release()} data-testid="release-pending-confirm">Release</Button>
+                    </div>
+                  </>
+                ) : (
+                  <Button variant="soft" busy={releasing === "busy"} onClick={() => setReleasing("confirm")} data-testid="release-pending">Release stuck pending sends</Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {error && <p className="err" role="alert" data-testid="settings-error">{error}</p>}
       <Button variant="danger" icon="lock" onClick={onLock} data-testid="lock-now">Lock now</Button>
-      <p className="micro center-text">PQ Wallet · v0.1.0 · Testnet</p>
+      <p className="micro center-text">PQ Wallet · v0.1.0 · QMS Testnet 2</p>
     </div>
   );
 }

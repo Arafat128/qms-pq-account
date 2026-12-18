@@ -149,7 +149,7 @@ describe("PQAccountV2 policy pre-checks", () => {
     const a = await w.createAccount("A", { dailyLimitWei: 12345n });
     const d = await w.createAccount("B");
     expect(a.dailyLimitWei).toBe(12345n);
-    expect(d.dailyLimitWei).toBe(10n ** 17n);
+    expect(d.dailyLimitWei).toBe(10n * 10n ** 18n);
     expect(await code(w.createAccount("C", { dailyLimitWei: -1n }))).toBe("INVALID_INPUT");
     const dep = w.deploymentCall(a.id);
     expect(dep.address).toBe(a.address);

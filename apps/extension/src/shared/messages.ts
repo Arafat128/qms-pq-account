@@ -1,5 +1,6 @@
 import { AUTO_LOCK_OPTIONS } from "./constants";
 import { normalizeOrigin } from "./dapp";
+import type { ActivityKind } from "./txClassify";
 
 export type Request =
   | { type: "getState" }
@@ -97,8 +98,13 @@ export interface SentView {
   warning?: string | null;
 }
 export interface ActivityItem {
-  kind: "send" | "rotation" | "rotation-proposed" | "rotation-cancelled" | "receive"; txHash: string | null; userOpHash: string | null; to: string | null;
+  kind: ActivityKind; txHash: string | null; userOpHash: string | null; to: string | null;
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
+  method?: string;
+  tokenAmount?: string;
+  unlimited?: boolean;
+  spender?: string;
+  classified?: boolean;
   /** receive only: who paid it (the sender, or the WQMS contract for an unwrap). */
   from?: string | null;
   /** receive only: ERC-20 contract, or null for native QMS. */

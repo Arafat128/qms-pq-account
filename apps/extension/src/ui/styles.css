@@ -347,3 +347,298 @@ body.page { min-height: 100vh; }
 .limit-head { display: inline-flex; align-items: center; gap: 8px; }
 .inline-form input { width: 100%; box-sizing: border-box; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; color: var(--text); padding: 8px 10px; font: inherit; }
 .inline-form input:focus { outline: none; border-color: var(--cyan); }
+
+
+/* ==========================================================================
+   Digital Bank Dark-Surface + Cyan-Accent Visual System & Compact Viewport
+   ========================================================================== */
+:root {
+  --bg0: #0b0e14;
+  --bg1: #10141d;
+  --panel: rgba(21, 26, 36, 0.92);
+  --panel2: rgba(28, 35, 49, 0.86);
+  --solid: #131823;
+  --line: rgba(255, 255, 255, 0.08);
+  --line2: rgba(255, 255, 255, 0.14);
+  --text: #f3f6fc;
+  --muted: #8f9bb3;
+  --dim: #626e86;
+  --mint: #14dce0;
+  --cyan: #00d4d8;
+  --violet: #6366f1;
+  --grad: linear-gradient(135deg, #00d4d8 0%, #14dce0 55%, #38bdf8 100%);
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #f43f5e;
+  --r: 14px;
+}
+
+body {
+  background:
+    radial-gradient(460px 260px at 0% -10%, rgba(0, 212, 216, 0.12), transparent 70%),
+    radial-gradient(380px 260px at 105% 0%, rgba(37, 99, 235, 0.14), transparent 70%),
+    var(--bg0);
+}
+
+.topbar {
+  padding: 10px 14px;
+  background: rgba(11, 14, 20, 0.88);
+  backdrop-filter: blur(12px);
+}
+.topbar-actions { display: flex; align-items: center; gap: 6px; }
+.content { padding: 12px 14px; }
+.content.approval-content { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.stack { gap: 10px; }
+.stack-sm { gap: 6px; }
+.card { background: var(--panel); border-color: var(--line); padding: 14px; }
+.card.tight { padding: 11px 13px; }
+.btn { padding: 10px 14px; border-radius: 12px; }
+.btn-primary {
+  background: var(--grad);
+  color: #031518;
+  box-shadow: 0 6px 20px -8px rgba(0, 212, 216, 0.55);
+}
+.btn-primary:hover:not(:disabled) {
+  box-shadow: 0 8px 24px -6px rgba(20, 220, 224, 0.65);
+}
+.btn-soft {
+  background: rgba(0, 212, 216, 0.1);
+  border-color: rgba(0, 212, 216, 0.28);
+  color: #99f6e4;
+}
+.btn-soft:hover:not(:disabled) { background: rgba(0, 212, 216, 0.18); }
+
+/* Hero Balance Card (Digital Bank royal-blue midnight gradient) */
+.balance-card {
+  background: linear-gradient(135deg, #0b1644 0%, #102a7a 52%, #071333 100%);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  box-shadow: 0 14px 32px -18px rgba(16, 42, 122, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  padding: 14px;
+  border-radius: 16px;
+}
+.balance-card .balance { font-size: 28px; margin: 4px 0 6px; letter-spacing: -0.02em; }
+.balance-card .addr-row { margin-bottom: 10px; }
+.balance-card .actions { gap: 8px; }
+.balance-card .action {
+  background: rgba(11, 14, 20, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  padding: 8px 4px;
+  font-size: 11.5px;
+}
+.balance-card .action:hover {
+  background: rgba(0, 212, 216, 0.16);
+  border-color: rgba(0, 212, 216, 0.4);
+}
+.balance-card .action span {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: rgba(0, 212, 216, 0.14);
+  color: var(--mint);
+}
+
+/* Topbar Notification Bell + Badge */
+.notif-btn { position: relative; }
+.notif-btn.active { color: var(--mint); border-color: rgba(0, 212, 216, 0.45); background: rgba(0, 212, 216, 0.12); }
+.notif-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--err);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--bg0);
+}
+
+/* Notification Center Cards */
+.notif-card {
+  display: flex;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+.notif-card.unread { border-color: rgba(0, 212, 216, 0.35); background: rgba(0, 212, 216, 0.05); }
+.notif-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.notif-icon.tone-info { background: rgba(0, 212, 216, 0.14); color: var(--mint); }
+.notif-icon.tone-warn { background: rgba(245, 158, 11, 0.15); color: var(--warn); }
+.notif-icon.tone-danger { background: rgba(244, 63, 94, 0.16); color: var(--err); }
+.notif-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.notif-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.notif-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); flex: none; }
+
+/* Compact inline status strip on Home */
+.status-strip {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+.status-strip span { flex: 1; min-width: 0; }
+.status-strip.warn { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.08); color: #fde68a; }
+.status-strip.info { border-color: rgba(0, 212, 216, 0.3); background: rgba(0, 212, 216, 0.08); color: #a5f3fc; }
+.status-strip:hover { filter: brightness(1.08); }
+
+/* Token badges */
+.token-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.token-badge {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, rgba(0, 212, 216, 0.2), rgba(56, 189, 248, 0.12));
+  border: 1px solid rgba(0, 212, 216, 0.25);
+  color: var(--mint);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.sm-btn { width: 26px; height: 26px; border-radius: 7px; }
+
+/* Settings: clean network pill + nav rows + collapsible Advanced Settings */
+.net-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  color: #86efac;
+  font-size: 12px;
+  font-weight: 600;
+}
+.net-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.settings-links { display: flex; flex-direction: column; margin-top: 4px; }
+.settings-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 4px;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-nav-row span { display: inline-flex; align-items: center; gap: 8px; }
+.settings-nav-row:hover { color: var(--mint); }
+.adv-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+.adv-toggle-left { display: inline-flex; align-items: center; gap: 8px; }
+.adv-toggle:hover { color: var(--mint); }
+.adv-body { padding-top: 8px; border-top: 1px solid var(--line); }
+
+/* Activity History: distinct icons, colors & status pills */
+.act-item { padding: 10px 11px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
+.act-item:hover { border-color: rgba(0, 212, 216, 0.35); text-decoration: none; }
+.act-icon { width: 34px; height: 34px; border-radius: 50%; }
+.act-icon.send { background: rgba(244, 63, 94, 0.14); color: #fda4af; }
+.act-icon.receive { background: rgba(34, 197, 94, 0.15); color: #86efac; }
+.act-icon.swap { background: rgba(0, 212, 216, 0.16); color: var(--mint); }
+.act-icon.liq-add { background: rgba(20, 184, 166, 0.16); color: #5eead4; }
+.act-icon.liq-rem { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+.act-icon.approval { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; }
+.act-icon.contract { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
+.act-icon.rotation { background: rgba(167, 139, 250, 0.16); color: #c4b5fd; }
+.act-title-row { display: flex; align-items: center; gap: 6px; }
+.act-sub { font-size: 11.5px; }
+.act-amt.in { color: var(--ok); }
+.act-amt.out { color: #fda4af; }
+.act-amt.neutral { color: var(--muted); }
+.status-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.status-pill.pend { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+.status-pill.fail { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+
+/* Compact Above-the-Fold Approval & Confirmation Screens */
+.approval-layout { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.approval-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; }
+.sticky-actions {
+  flex: none;
+  padding: 10px 14px 12px;
+  background: rgba(11, 14, 20, 0.96);
+  border-top: 1px solid var(--line);
+  backdrop-filter: blur(10px);
+}
+.site-pill {
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.site-pill-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.site-pill-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.review-amount.compact { padding: 10px 12px; margin: 0; }
+.review-amount.compact .big-amt { font-size: 24px; }
+.compact-details { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.compact-details summary { font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+.compact-details summary:hover { color: var(--mint); }
+.details-body { margin-top: 8px; }
+.break { word-break: break-all; }
+.check.compact { margin-top: 0; font-size: 12px; }
+
+/* WalletConnect waiting state */
+.wc-waiting {
+  padding: 12px;
+  border-radius: 11px;
+  background: rgba(0, 212, 216, 0.07);
+  border: 1px solid rgba(0, 212, 216, 0.25);
+}
+
+/* Bottom tabbar Digital Bank styling */
+.tabbar {
+  background: rgba(11, 14, 20, 0.95);
+  border-top: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+}
+.tabbar button.on { color: var(--mint); }
+.tabbar button.on::before { background: var(--grad); }

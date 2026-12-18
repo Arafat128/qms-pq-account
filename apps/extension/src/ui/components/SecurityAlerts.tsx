@@ -10,8 +10,11 @@ const left = (a: SecurityAlertView, now: number) => {
   return s === 0 ? "now" : h > 0 ? h + " h " + m + " min" : m + " min";
 };
 
-/** R-01 alerts: a key rotation this wallet did not propose, key use elsewhere, or a key change this wallet did not make. */
-export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCancelled?: () => void }) {
+/**
+ * R-01 critical security alerts: foreign key rotation, key use elsewhere, or unexpected key change.
+ * Non-critical watch-degraded info is shown in NotificationCenter unless includeInfo is true.
+ */
+export function SecurityAlerts({ locked, includeInfo = false, onCancelled }: { locked: boolean; includeInfo?: boolean; onCancelled?: () => void }) {
   const [view, setView] = useState<SecurityAlertsView | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -30,16 +33,17 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
     try { setView(await api({ type: "dismissSecurityAlert", accountId: a.accountId, kind: a.kind })); } catch (e) { setError(errorText(e)); }
   };
 
+  const visibleAlerts = (view?.alerts ?? []).filter((a) => includeInfo || locked || a.kind !== "watch-degraded");
   const unverifiedCopy = !!view && view.locked && view.watching && !view.verified;
-  if (!view || (view.alerts.length === 0 && !unverifiedCopy)) return null;
+  if (!view || (visibleAlerts.length === 0 && !unverifiedCopy)) return null;
   return (
-    <div className="stack" data-testid="security-alerts" role="alert">
+    <div className="stack-sm" data-testid="security-alerts" role="alert">
       {unverifiedCopy && (
         <Notice tone="warn" title="Unlock to confirm your security status" icon="alert">
           <span data-testid="alert-unverified-copy">The browser restarted, so the security watch is running from a saved copy it can't verify while the wallet is locked. Any pending key change is shown as one you didn't start until you unlock.</span>
         </Notice>
       )}
-      {view.alerts.map((a) => {
+      {visibleAlerts.map((a) => {
         const key = a.accountId + a.kind;
         if (a.kind === "foreign-rotation") {
           const t = left(a, now);
@@ -61,14 +65,14 @@ export function SecurityAlerts({ locked, onCancelled }: { locked: boolean; onCan
         if (a.kind === "leaf-unverified") {
           return (
             <Notice key={key} tone="warn" title="Couldn't verify recent key use" icon="alert">
-              <span data-testid="alert-unverified">{a.label}: {a.extraUses > 0 ? <>{a.extraUses} use(s) of this signing key on chain couldn't be matched to this wallet</> : <>the key-use check was incomplete</>}, because the network's transaction history couldn't be read completely. This isn't proof of a problem, and it isn't confirmed safe either. The wallet checks again every few minutes; add a backup RPC in Settings if this continues.</span>
+              <span data-testid="alert-unverified">{a.label}: {a.extraUses > 0 ? <>{a.extraUses} use(s) of this signing key on chain couldn't be matched to this wallet</> : <>the key-use check was incomplete</>}, because the network's transaction history couldn't be read completely. This isn't proof of a problem, and it isn't confirmed safe either. The wallet checks again every few minutes; add a backup RPC in Settings → Advanced Settings if this continues.</span>
             </Notice>
           );
         }
         if (a.kind === "watch-degraded") {
           return (
             <Notice key={key} tone="warn" title="Security check can't reach the network" icon="alert">
-              <span data-testid="alert-degraded">{a.label}: the security watch failed {a.extraUses} checks in a row. New key changes or key use elsewhere may go undetected until it can read the chain again. Check your connection and the RPC setting.</span>
+              <span data-testid="alert-degraded">{a.label}: the security watch failed {a.extraUses} checks in a row. New key changes or key use elsewhere may go undetected until it can read the chain again. Check your connection and Advanced Settings.</span>
             </Notice>
           );
         }

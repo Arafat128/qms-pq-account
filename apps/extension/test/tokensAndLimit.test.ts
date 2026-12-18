@@ -43,7 +43,10 @@ describe("ERC-20 token list and approve/transfer calldata decoding", () => {
 describe("editing on-chain daily limit through the real background", () => {
   it("lowers immediately, raises with a 48h pending increase, and cancels", async () => {
     const h = await boot(); await h.setup();
-    // Default daily limit is 0.1 QMS; lower to 0.05 immediately
+    // Default daily limit for new accounts is 10 QMS
+    let init = await h.ok<any>({ type: "getAccountView" });
+    expect(BigInt(init.status.dailyLimitWei)).toBe(10_000_000_000_000_000_000n);
+    // Lower to 0.05 immediately
     await h.ok({ type: "setDailyLimit", dailyLimit: "0.05" });
     let v = await h.ok<any>({ type: "getAccountView" });
     expect(BigInt(v.status.dailyLimitWei)).toBe(50_000_000_000_000_000n);

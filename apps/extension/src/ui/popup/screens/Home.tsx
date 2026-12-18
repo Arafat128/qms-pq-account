@@ -5,7 +5,6 @@ import { foreignSlotsText, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { Icon } from "../../components/Icon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
-import { recoveryLines } from "../../copy";
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
 
@@ -38,8 +37,11 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
     return () => { clearInterval(t); clearInterval(t2); };
   }, [view?.id]);
   const urgency = leaf ? rotationUrgency(urgencyOf(leaf)) : null;
+  const urgentRotation = leaf?.warn && urgency && urgencyOf(leaf) === "now" && phase === "not-proposed";
+
   return (
     <div className="screen stack">
+      {/* Critical security alerts always stay prominent */}
       <SecurityAlerts locked={false} />
       {pausedOther && (
         <Notice tone="warn" title="Sends paused: key use not verified" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="unverified-cta-home">Open security review →</button>}>
@@ -60,11 +62,17 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
       {status && !status.keyHeld && (
         <Notice tone="danger" title="Signing blocked" icon="alert">The account's on-chain key isn't one this wallet holds. Restore your newest backup.</Notice>
       )}
+      {urgentRotation && leaf && urgency && (
+        <Notice tone="danger" title={urgency.title + ": signing keys running low"} icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>
+          {leaf.remaining} ordinary one-time signatures left. Start a rotation now.
+        </Notice>
+      )}
 
+      {/* Hero balance card */}
       <section className="balance-card">
         <div className="bc-head">
-          <span className="eyebrow">Balance</span>
-          <span className="chip"><Icon name="atom" size={13} />Post-quantum</span>
+          <span className="eyebrow">Total Balance</span>
+          <span className="chip"><Icon name="atom" size={12} />Post-quantum</span>
         </div>
         <div className="balance" data-testid="balance">
           {view ? (view.balanceWei === null ? <span className="muted">Unavailable</span> : <>{formatUnits(BigInt(view.balanceWei), 6)}<span className="unit">QMS</span></>) : <span className="skeleton" />}
@@ -72,60 +80,43 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         <div className="addr-row">
           <span className="mono addr" title={view?.address}>{view ? shortAddress(view.address) : "…"}</span>
           {view && <CopyButton value={view.address} compact label="Copy address" />}
-          <button type="button" className="copy compact" onClick={() => nav({ name: "receive" })} aria-label="Show QR code"><Icon name="qr" size={15} /></button>
+          <button type="button" className="copy compact" onClick={() => nav({ name: "receive" })} aria-label="Show QR code"><Icon name="qr" size={14} /></button>
         </div>
         <div className="actions">
-          <button type="button" className="action" onClick={() => nav({ name: "send" })} data-testid="go-send"><span><Icon name="send" /></span>Send</button>
-          <button type="button" className="action" onClick={() => nav({ name: "receive" })} data-testid="go-receive"><span><Icon name="receive" /></span>Receive</button>
-          <button type="button" className="action" onClick={() => nav({ name: "connect" })} data-testid="go-connect"><span><Icon name="link" /></span>Connect</button>
-          <button type="button" className="action" onClick={() => nav({ name: "backup" })} data-testid="go-backup"><span><Icon name="shield" /></span>Backup</button>
+          <button type="button" className="action" onClick={() => nav({ name: "send" })} data-testid="go-send"><span><Icon name="arrowUpRight" size={18} /></span>Send</button>
+          <button type="button" className="action" onClick={() => nav({ name: "receive" })} data-testid="go-receive"><span><Icon name="arrowDownLeft" size={18} /></span>Receive</button>
+          <button type="button" className="action" onClick={() => nav({ name: "connect" })} data-testid="go-connect"><span><Icon name="link" size={18} /></span>Connect</button>
+          <button type="button" className="action" onClick={() => nav({ name: "backup" })} data-testid="go-backup"><span><Icon name="shield" size={18} /></span>Backup</button>
         </div>
       </section>
 
+      {/* Compact inline status strip for non-critical action items (full details in Notification Center) */}
       {!state.backupDone && (
-        <Notice tone="danger" title="Back up your wallet" icon="shield">
-          Your encrypted backup is the only way to recover this wallet. Sending is locked until you make one.
-          <button type="button" className="link strong" onClick={() => nav({ name: "backup" })}>Back up now →</button>
-        </Notice>
+        <button type="button" className="status-strip warn" onClick={() => nav({ name: "backup" })} data-testid="backup-strip">
+          <Icon name="shield" size={15} />
+          <span>Back up your wallet to enable sending</span>
+          <Icon name="chevronRight" size={15} />
+        </button>
+      )}
+      {phase === "ready" && status && (
+        <button type="button" className="status-strip info" onClick={() => nav({ name: "rotation" })}>
+          <Icon name="key" size={15} />
+          <span>New signing key ready to activate</span>
+          <Icon name="chevronRight" size={15} />
+        </button>
+      )}
+      {phase === "proposed" && status && status.rotation.executeAfter && (
+        <button type="button" className="status-strip info" onClick={() => nav({ name: "rotation" })}>
+          <Icon name="key" size={15} />
+          <span>Key rotation pending · <Countdown until={status.rotation.executeAfter} chainTime={status.rotation.chainTime} /></span>
+          <Icon name="chevronRight" size={15} />
+        </button>
       )}
 
-      {state.backupDone && state.backupStale && (
-        <Notice tone="warn" title="Backup out of date" icon="shield" action={<button type="button" className="link strong" onClick={() => nav({ name: "backup" })}>Update backup →</button>}>
-          A key or account was added since your last backup. Older backups can't restore it.
-        </Notice>
-      )}
-
-      {state.recovery && (
-        <Notice tone="warn" title="Keys skipped for safety" icon="key">
-          <span data-testid="recovery-home">{recoveryLines(state.recovery).join(" ")}</span>
-        </Notice>
-      )}
-      {state.restoredDevice && (
-        <Notice tone="warn" title="Use one device at a time" icon="alert">
-          This wallet was restored from a backup. Never sign from two devices with the same backup: their one-time keys could collide. Stop using the other copy.
-        </Notice>
-      )}
-
-      {phase === "half-pending" && (
-        <Notice tone="warn" title="Key rotation stuck" icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })}>Open key rotation →</button>}>
-          Your proposal was recorded but its security delay never started. Cancel it and propose again.
-        </Notice>
-      )}
-      {(phase === "proposed" || phase === "ready") && status && (
-        <Notice tone="info" title={phase === "ready" ? "New key ready to activate" : "Key rotation pending"} icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })}>Open key rotation →</button>}>
-          {phase === "ready" ? "The security delay is over." : <>Activates in <Countdown until={status.rotation.executeAfter ?? 0} chainTime={status.rotation.chainTime} />.</>}
-        </Notice>
-      )}
-
-      {leaf?.warn && urgency && phase === "not-proposed" && (
-        <Notice tone={urgency.tone} title={urgency.title + ": signing keys running low"} icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>
-          {leaf.remaining} ordinary one-time signatures left. Start a rotation now: it activates after a 48-hour security delay.
-        </Notice>
-      )}
-
+      {/* Tokens */}
       <section className="card tight stack-sm" data-testid="tokens-card">
         <div className="row">
-          <span className="eyebrow">Tokens</span>
+          <span className="eyebrow">Assets</span>
           <button type="button" className="link" onClick={() => { setAddingToken((x) => !x); setTokenErr(null); }} data-testid="token-add-open">{addingToken ? "Close" : "+ Add token"}</button>
         </div>
         {addingToken && (
@@ -149,24 +140,28 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         <div className="token-list">
           {(tokens ? [...tokens].sort((a, b) => (BigInt(b.balanceRaw ?? "0") > 0n ? 1 : 0) - (BigInt(a.balanceRaw ?? "0") > 0n ? 1 : 0)) : []).map((t) => (
             <div className="token-row" key={t.address} data-testid="token-row">
-              <span className="token-meta">
-                <strong className="token-sym">{t.symbol}</strong>
-                <span className="micro">{t.name}</span>
+              <span className="token-left">
+                <span className="token-badge">{t.symbol.slice(0, 2)}</span>
+                <span className="token-meta">
+                  <strong className="token-sym">{t.symbol}</strong>
+                  <span className="micro">{t.name}</span>
+                </span>
               </span>
               <span className="token-right">
                 <span className="mono token-bal" data-testid={"token-bal-" + t.symbol}>{t.balanceRaw === null ? "—" : formatUnits(BigInt(t.balanceRaw), Math.min(6, t.decimals), t.decimals)}</span>
                 {t.custom && (
-                  <button type="button" className="icon-btn" title="Remove token" aria-label={"Remove " + t.symbol} data-testid="token-remove" onClick={async () => {
+                  <button type="button" className="icon-btn sm-btn" title="Remove token" aria-label={"Remove " + t.symbol} data-testid="token-remove" onClick={async () => {
                     try { setTokens(await api({ type: "removeToken", address: t.address })); toast("Removed " + t.symbol); } catch (err) { toast(errorText(err)); }
-                  }}>×</button>
+                  }}><Icon name="x" size={14} /></button>
                 )}
               </span>
             </div>
           ))}
-          {!tokens && <span className="micro">Loading QMS Testnet 2 tokens…</span>}
+          {!tokens && <span className="micro">Loading assets…</span>}
         </div>
       </section>
 
+      {/* Daily limit */}
       {status && (
         <section className="card tight stack-sm" data-testid="limit-card">
           <div className="row">
@@ -178,10 +173,10 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               )}
             </span>
           </div>
-          <div className="row"><span className="row-k">Left today</span><span className="row-v mono" data-testid="limit-left">{formatUnits(BigInt(status.remainingTodayWei), 6)} QMS</span></div>
+          <div className="row"><span className="row-k">Remaining today</span><span className="row-v mono" data-testid="limit-left">{formatUnits(BigInt(status.remainingTodayWei), 6)} QMS</span></div>
           <div className="bar"><div style={{ width: `${pct(status.remainingTodayWei, status.dailyLimitWei)}%` }} /></div>
           {status.pendingDailyLimit && status.pendingDailyLimit.executeAfter > status.rotation.chainTime && (
-            <div className="row" data-testid="limit-pending">
+            <div className="row">
               <span className="micro">Increase to <b>{formatUnits(BigInt(status.pendingDailyLimit.valueWei), 6)} QMS</b> in <Countdown until={status.pendingDailyLimit.executeAfter} chainTime={status.rotation.chainTime} /></span>
               <button type="button" className="link" disabled={limitBusy} data-testid="limit-cancel" onClick={async () => {
                 setLimitBusy(true); setLimitErr(null);
@@ -203,7 +198,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               } catch (err) { setLimitErr(errorText(err)); }
               finally { setLimitBusy(false); }
             }}>
-              <input className="mono sm" value={limitVal} onChange={(e) => setLimitVal(e.target.value)} placeholder="New daily limit in QMS (e.g. 0.5)" inputMode="decimal" data-testid="limit-input" />
+              <input className="mono sm" value={limitVal} onChange={(e) => setLimitVal(e.target.value)} placeholder="New daily limit in QMS (e.g. 10)" inputMode="decimal" data-testid="limit-input" />
               <span className="micro">Lowering takes effect immediately. Raising takes 48 hours for security. Uses 1 LMS key.</span>
               {limitErr && <span className="field-err" data-testid="limit-error">{limitErr}</span>}
               <div className="btn-row">
@@ -212,27 +207,25 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               </div>
             </form>
           )}
-          <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced by your smart account on chain." : "Your account deploys with your first send. The initial limit is built into its address and can be edited once deployed."}</span>
+          <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced on chain." : "Deploys with your first send. Editable once deployed."}</span>
         </section>
       )}
 
+      {/* One-time keys */}
       <section className="card leaf-card" data-testid="leaf-card">
         {leaf ? <LeafRing used={leaf.used} total={leaf.total} /> : <span className="skeleton ring-skel" />}
-        <div className="leaf-text">
-          <strong>One-time signing keys</strong>
-          <p>Each transaction uses one LMS key that can never sign again. {leaf ? <><b>{leaf.remaining}</b> left for transactions.</> : null}</p>
-          <div className="bar"><div style={{ width: leaf ? `${(leaf.used / leaf.total) * 100}%` : "0%" }} className={leaf?.warn ? "warn" : ""} /></div>
-          <button type="button" className="link" onClick={() => nav({ name: "rotation" })}>Key rotation</button>
+        <div className="leaf-copy">
+          <strong>Post-quantum signing keys</strong>
+          <p className="micro">{leaf ? `${leaf.remaining} one-time signatures left.` : "Checking…"}</p>
+          <button type="button" className="link" onClick={() => nav({ name: "rotation" })} data-testid="open-rotation">Manage key rotation →</button>
         </div>
       </section>
-
-      <div className="foot-note"><Icon name="lock" size={13} />Auto-locks after {state.autoLockMinutes} min idle</div>
     </div>
   );
 }
 
-function pct(left: string, total: string): number {
-  const t = BigInt(total);
-  if (t === 0n) return 0;
-  return Number((BigInt(left) * 1000n) / t) / 10;
+function pct(rem: string, max: string): number {
+  const r = BigInt(rem), m = BigInt(max);
+  if (m <= 0n) return 100;
+  return Number((r * 100n) / m);
 }

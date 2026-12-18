@@ -1,42 +1,95 @@
 import { useEffect, useState } from "react";
 import type { ActivityItem } from "../../../shared/messages";
 import { EXPLORER_URL, txUrl } from "../../../shared/constants";
+import { ACTIVITY_LABELS, type ActivityKind } from "../../../shared/txClassify";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { api } from "../../api";
-import { Icon } from "../../components/Icon";
+import { Icon, type IconName } from "../../components/Icon";
 
-const ago = (t: number) => {
-  const s = Math.round((Date.now() - t) / 1000);
+function ago(ts: number): string {
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (s < 60) return "just now";
-  if (s < 3600) return Math.floor(s / 60) + "m ago";
-  if (s < 86400) return Math.floor(s / 3600) + "h ago";
-  return new Date(t).toLocaleDateString();
-};
-
-const TITLES: Record<ActivityItem["kind"], string> = { send: "Sent", rotation: "Key rotated", "rotation-proposed": "Key rotation proposed", "rotation-cancelled": "Key rotation cancelled", receive: "Received" };
-const SUBTITLES: Record<ActivityItem["kind"], string> = { send: "", rotation: "New LMS key active", "rotation-proposed": "Activates after the security delay", "rotation-cancelled": "Pending key change removed", receive: "" };
-
-const title = (it: ActivityItem) => (it.kind === "receive" && it.via === "swap" ? "Received from your swap" : TITLES[it.kind]);
-
-function amount(it: ActivityItem): string {
-  if (it.kind === "send") return "−" + formatUnits(BigInt(it.valueWei), 8);
-  if (it.kind !== "receive") return "";
-  const v = BigInt(it.valueWei);
-  if (it.decimals === null || it.decimals === undefined) return "+" + v.toLocaleString("en-US") + " raw units " + (it.symbol ?? "");
-  return "+" + formatUnits(v, 6, it.decimals) + " " + (it.symbol ?? "");
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return new Date(ts).toLocaleDateString();
 }
 
-const subtitle = (it: ActivityItem) =>
-  it.kind === "send" && it.to ? "To " + shortAddress(it.to)
-    : it.kind === "receive" ? (it.via === "swap" ? "Swap output" : "From " + (it.from ? shortAddress(it.from) : "unknown"))
-      : SUBTITLES[it.kind];
+const ICONS: Record<ActivityKind, { icon: IconName; cls: string }> = {
+  send: { icon: "arrowUpRight", cls: "send" },
+  receive: { icon: "arrowDownLeft", cls: "receive" },
+  swap: { icon: "swap", cls: "swap" },
+  "liquidity-add": { icon: "droplet", cls: "liq-add" },
+  "liquidity-remove": { icon: "dropletMinus", cls: "liq-rem" },
+  approval: { icon: "shieldCheck", cls: "approval" },
+  transfer: { icon: "arrowUpRight", cls: "send" },
+  contract: { icon: "code", cls: "contract" },
+  "daily-limit": { icon: "sliders", cls: "rotation" },
+  rotation: { icon: "refresh", cls: "rotation" },
+  "rotation-proposed": { icon: "refresh", cls: "rotation" },
+  "rotation-cancelled": { icon: "refresh", cls: "rotation" },
+};
+
+const SUBTITLES: Partial<Record<ActivityKind, string>> = {
+  rotation: "New LMS key active",
+  "rotation-proposed": "Activates after security delay",
+  "rotation-cancelled": "Pending key change removed",
+};
+
+function title(it: ActivityItem): string {
+  if (it.kind === "receive" && it.via === "swap") return "Swap Received";
+  return ACTIVITY_LABELS[it.kind] ?? "Transaction";
+}
+
+function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "neutral" } {
+  if (it.kind === "receive") {
+    const sym = it.symbol ?? "QMS";
+    const val = it.decimals === null ? it.valueWei : formatUnits(BigInt(it.valueWei), Math.min(6, it.decimals ?? 18), it.decimals ?? 18);
+    return { text: `+${val} ${sym}`, tone: "in" };
+  }
+  if (it.kind === "approval") {
+    const sym = it.symbol ?? "Token";
+    if (it.unlimited) return { text: `Unlimited ${sym}`, tone: "neutral" };
+    if (it.tokenAmount && it.decimals !== undefined && it.decimals !== null) {
+      return { text: `${formatUnits(BigInt(it.tokenAmount), Math.min(4, it.decimals), it.decimals)} ${sym}`, tone: "neutral" };
+    }
+    return { text: sym, tone: "neutral" };
+  }
+  if (it.kind === "transfer" && it.tokenAmount) {
+    const sym = it.symbol ?? "tokens";
+    const val = it.decimals === null || it.decimals === undefined
+      ? it.tokenAmount
+      : formatUnits(BigInt(it.tokenAmount), Math.min(6, it.decimals), it.decimals);
+    return { text: `-${val} ${sym}`, tone: "out" };
+  }
+  const wei = /^\d+$/.test(it.valueWei) ? BigInt(it.valueWei) : 0n;
+  if (wei > 0n) {
+    return { text: `-${formatUnits(wei, 6)} QMS`, tone: "out" };
+  }
+  if (it.kind === "send") return { text: "-0 QMS", tone: "out" };
+  return { text: "", tone: "neutral" };
+}
+
+function subtitle(it: ActivityItem): string {
+  if (it.kind === "receive") return it.from ? `From ${shortAddress(it.from)}` : "Incoming";
+  if (it.kind === "approval") return it.spender ? `Spender ${shortAddress(it.spender)}` : it.to ? shortAddress(it.to) : "Token approval";
+  if (it.kind === "transfer") return it.spender ? `To ${shortAddress(it.spender)}` : it.to ? `To ${shortAddress(it.to)}` : "Token transfer";
+  if (it.kind === "swap" || it.kind === "liquidity-add" || it.kind === "liquidity-remove") {
+    return it.method ? it.method : it.to ? shortAddress(it.to) : "DEX";
+  }
+  if (it.kind === "daily-limit") return it.method ?? "Spending policy";
+  if (it.kind === "contract") return it.to ? `Contract ${shortAddress(it.to)}` : "Contract call";
+  if (it.kind === "send") return it.to ? `To ${shortAddress(it.to)}` : "Sent";
+  return SUBTITLES[it.kind] ?? "";
+}
 
 const keyOf = (it: ActivityItem) => it.kind === "receive"
-  ? "r:" + it.txHash + ":" + (it.token ?? "native") + ":" + (it.logIndex ?? "") + ":" + (it.from ?? "")
-  : it.userOpHash ?? it.txHash ?? String(it.at);
+  ? `rx:${it.txHash ?? ""}:${it.token ?? "qms"}:${it.logIndex ?? ""}:${it.at}`
+  : `${it.userOpHash ?? it.txHash ?? ""}:${it.at}`;
 
-/** Incoming transfers are found by a background scan, so re-read the list a few times while the screen is open. */
-const REFRESH_MS = [3_000, 8_000, 15_000, 25_000, 40_000];
+/** Background incoming scan + legacy tx enrichment run asynchronously, so poll briefly. */
+const REFRESH_MS = [2_500, 7_000, 14_000, 25_000];
 
 export function Activity() {
   const [items, setItems] = useState<ActivityItem[] | null>(null);
@@ -47,9 +100,13 @@ export function Activity() {
     const timers = REFRESH_MS.map((ms) => setTimeout(() => void load(), ms));
     return () => { alive = false; timers.forEach(clearTimeout); };
   }, []);
+
   return (
     <div className="screen stack">
-      <div className="screen-head"><h2>Activity</h2></div>
+      <div className="screen-head">
+        <h2>Activity</h2>
+        <a className="link" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Explorer <Icon name="external" size={12} /></a>
+      </div>
       {items === null && <div className="skeleton list-skel" />}
       {items?.length === 0 && (
         <div className="empty">
@@ -58,20 +115,30 @@ export function Activity() {
         </div>
       )}
       <ul className="activity" data-testid="activity-list">
-        {items?.map((it) => (
-          <li key={keyOf(it)}>
-            <a href={it.txHash ? txUrl(it.txHash) : EXPLORER_URL} target="_blank" rel="noopener noreferrer" className="act-item" data-kind={it.kind}>
-              <span className={"act-icon " + (it.kind === "send" ? "send" : it.kind === "receive" ? "receive" : "rotation")}><Icon name={it.kind === "send" ? "send" : it.kind === "receive" ? "receive" : "refresh"} size={16} /></span>
-              <span className="act-main">
-                <strong>{title(it)}{it.status && it.status !== "included" ? " (" + it.status + ")" : ""}</strong>
-                <span className="muted">{subtitle(it)} · {ago(it.at)}</span>
-              </span>
-              <span className={"act-amt mono" + (it.kind === "receive" ? " in" : "")}>{amount(it)}<Icon name="external" size={12} /></span>
-            </a>
-          </li>
-        ))}
+        {items?.map((it) => {
+          const ic = ICONS[it.kind] ?? { icon: "code" as IconName, cls: "contract" };
+          const amt = amount(it);
+          const statusLabel = it.status === "pending" ? "Pending" : it.status === "reverted" ? "Failed" : null;
+          return (
+            <li key={keyOf(it)}>
+              <a href={it.txHash ? txUrl(it.txHash) : EXPLORER_URL} target="_blank" rel="noopener noreferrer" className="act-item" data-kind={it.kind}>
+                <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={16} /></span>
+                <span className="act-main">
+                  <span className="act-title-row">
+                    <strong>{title(it)}</strong>
+                    {statusLabel && <span className={"status-pill " + (it.status === "reverted" ? "fail" : "pend")}>{statusLabel}</span>}
+                  </span>
+                  <span className="muted act-sub">{subtitle(it)} · {ago(it.at)}</span>
+                </span>
+                <span className={"act-amt mono " + amt.tone}>
+                  {amt.text}
+                  <Icon name="external" size={11} />
+                </span>
+              </a>
+            </li>
+          );
+        })}
       </ul>
-      <a className="link center-text" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Open QMS explorer</a>
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { DappRequestView, ReviewView, SentView, WcInfoView } from "../../../shared/messages";
 import { CHAIN_ID, txUrl } from "../../../shared/constants";
 import { decodeErc20Call, findKnownToken } from "../../../shared/tokens";
+import { ACTIVITY_LABELS, classifyCalldata } from "../../../shared/txClassify";
 import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
@@ -40,11 +41,15 @@ export function VerifyBadge({ wc }: { wc: WcInfoView }) {
 
 export function SiteCard({ req }: { req: DappRequestView }) {
   return (
-    <div className="card tight dapp-site" data-testid="dapp-site">
-      <span className="eyebrow">{req.source === "walletconnect" ? "App via WalletConnect" : "Website"}</span>
-      {req.walletConnect && <span className="wc-name"><strong>{req.walletConnect.name}</strong> <VerifyBadge wc={req.walletConnect} /></span>}
-      <strong className="mono dapp-origin" data-testid="dapp-origin">{req.origin}</strong>
-      <span className="micro">{req.source === "site" ? "Address checked by your browser, not by the site." : "Domain reported by the app and checked by WalletConnect Verify."}</span>
+    <div className="site-pill" data-testid="dapp-site">
+      <div className="site-pill-top">
+        <span className="eyebrow">{req.source === "walletconnect" ? "WalletConnect" : "Website"}</span>
+        {req.walletConnect && <VerifyBadge wc={req.walletConnect} />}
+      </div>
+      <div className="site-pill-main">
+        {req.walletConnect && <strong>{req.walletConnect.name}</strong>}
+        <span className="mono dapp-origin" data-testid="dapp-origin">{req.origin}</span>
+      </div>
     </div>
   );
 }
@@ -86,23 +91,25 @@ function ConnectApproval({ req }: { req: DappRequestView }) {
     catch (e) { setError(errorText(e)); setBusy(false); }
   };
   return (
-    <div className="screen stack" data-testid="dapp-connect">
-      <div className="screen-head"><h2>Connect to this site?</h2></div>
-      <SiteCard req={req} />
-      <div className="card tight">
-        <Row k="Account" v={req.account?.label ?? "…"} />
-        {req.account && <div className="row col"><span className="row-k">Address the site will see</span><AddressBlock address={req.account.address} /></div>}
-        <Row k="Network" v={"QMS Testnet 2 · " + CHAIN_ID} />
+    <div className="approval-layout" data-testid="dapp-connect">
+      <div className="approval-body stack-sm">
+        <div className="screen-head"><h2>Connect site</h2></div>
+        <SiteCard req={req} />
+        <div className="card tight">
+          <Row k="Account" v={req.account?.label ?? "…"} />
+          {req.account && <Row k="Address" v={shortAddress(req.account.address)} mono />}
+          <Row k="Network" v="QMS Testnet 2" />
+        </div>
+        <Notice tone="info" title="Permissions" icon="shield">
+          View your address and request transaction approvals. Nothing is sent without your confirmation. Message signing stays off.
+        </Notice>
+        {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
       </div>
-      <Notice tone="info" title="What this allows" icon="shield">
-        The site can see this address and ask you to approve transactions. Nothing is sent without your approval each time. Message signing stays off.
-      </Notice>
-      <p className="micro">Access lasts 7 days. Disconnect any time in Settings, Connected sites.</p>
-      {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
-      <div className="grow" />
-      <div className="btn-row">
-        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
-        <Button icon="check" busy={busy} disabled={!armed} onClick={approve} data-testid="dapp-approve">Connect</Button>
+      <div className="sticky-actions">
+        <div className="btn-row">
+          <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+          <Button icon="check" busy={busy} disabled={!armed} onClick={approve} data-testid="dapp-approve">Connect</Button>
+        </div>
       </div>
     </div>
   );
@@ -136,8 +143,6 @@ function TxApproval({ req }: { req: DappRequestView }) {
     setBusy(true); setError(null);
     try { setSent(await api({ type: "dappSendTx", requestId: req.requestId, reviewId: review.reviewId, ...(wc?.verify === "mismatch" ? { acceptMismatch: true as const } : {}) })); }
     catch (e) {
-      // Keep the reviewed transaction when the wallet put the review back (the failure happened before signing), so
-      // Sign & send stays available. Any other failure, including one after signing, clears it.
       if (!(e instanceof ApiError && e.reviewKept)) setReview(null);
       setError(errorText(e)); setCode(e instanceof ApiError ? e.code : "");
     }
@@ -146,17 +151,20 @@ function TxApproval({ req }: { req: DappRequestView }) {
 
   if (sent) {
     return (
-      <div className="screen stack" data-testid="dapp-sent">
-        <div className="success-badge"><Icon name="check" size={34} /></div>
-        <h2 className="center-text">{sent.status === "included" ? "Confirmed on chain" : sent.status === "reverted" ? "Included, but the call failed" : "Waiting for inclusion"}</h2>
-        <p className="lead center-text">Signed with LMS key #{sent.leaf}. The site has been told the result.</p>
-        {sent.status === "pending" && <Notice tone="warn" title="Not confirmed yet">{sent.warning ?? "Check Activity before trying again, so you don't pay twice."}</Notice>}
-        <div className="card tight">
-          {sent.txHash && <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />}
-          <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />
+      <div className="approval-layout" data-testid="dapp-sent">
+        <div className="approval-body stack">
+          <div className="success-badge"><Icon name="check" size={32} /></div>
+          <h2 className="center-text">{sent.status === "included" ? "Confirmed on chain" : sent.status === "reverted" ? "Included, but failed" : "Waiting for inclusion"}</h2>
+          <p className="lead center-text">Signed with LMS key #{sent.leaf}.</p>
+          {sent.status === "pending" && <Notice tone="warn" title="Not confirmed yet">{sent.warning ?? "Check Activity before trying again."}</Notice>}
+          <div className="card tight">
+            {sent.txHash && <Row k="Transaction" v={<a href={txUrl(sent.txHash)} target="_blank" rel="noopener noreferrer" className="mono">{shortHash(sent.txHash)} <Icon name="external" size={12} /></a>} />}
+            <Row k="UserOp" v={<span className="mono">{shortHash(sent.userOpHash)}</span>} />
+          </div>
         </div>
-        <div className="grow" />
-        <Button onClick={closeWindow} data-testid="dapp-done">Done</Button>
+        <div className="sticky-actions">
+          <Button className="w100" onClick={closeWindow} data-testid="dapp-done">Done</Button>
+        </div>
       </div>
     );
   }
@@ -169,78 +177,98 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const preview = tx.data.slice(0, 2 + DATA_PREVIEW_BYTES * 2);
   const erc20 = isCall ? decodeErc20Call(tx.data) : null;
   const knownToken = erc20 ? findKnownToken(tx.to) : null;
+  const classified = classifyCalldata({ to: tx.to, valueWei: BigInt(tx.valueWei), data: tx.data });
+  const actionTitle = classified.method && classified.kind !== "contract" ? classified.method : ACTIVITY_LABELS[classified.kind];
   const nativeExact = formatUnits(BigInt(tx.valueWei), 18);
   const tokenAmt = erc20 && knownToken ? (erc20.unlimited ? "Unlimited" : formatUnits(erc20.amount, knownToken.decimals, knownToken.decimals)) : null;
 
   return (
-    <div className="screen stack" data-testid="dapp-tx">
-      <div className="screen-head"><h2>Transaction request</h2></div>
-      <SiteCard req={req} />
-      <div className="review-amount">
-        {erc20 && knownToken && BigInt(tx.valueWei) === 0n ? (
-          <>
-            <span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "You send"}</span>
-            <div className="big-amt" data-testid="dapp-tx-value">{tokenAmt}<span className="unit">{knownToken.symbol}</span></div>
-            <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
-          </>
-        ) : (
-          <>
-            <span className="eyebrow">You send</span>
-            <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
-            {erc20 && knownToken && <span className="micro" data-testid="dapp-tx-token">{erc20.kind === "approve" ? "Approves " : "Transfers "}{tokenAmt} {knownToken.symbol}</span>}
-          </>
-        )}
-      </div>
-      <div className="card tight">
-        <Row k="From" v={req.account?.label ?? "…"} />
-        <div className="row col"><span className="row-k">{knownToken ? knownToken.symbol + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
-        {erc20 && <div className="row col"><span className="row-k">{erc20.kind === "approve" ? "Spender" : "Recipient"}</span><span data-testid="dapp-tx-spender"><AddressBlock address={erc20.target} /></span></div>}
-      </div>
-      {isCall && (
-        <Notice tone="warn" title={erc20 && knownToken ? (erc20.kind === "approve" ? "Token spending approval" : "Token transfer") : "Contract call"} icon="alert">
-          <span data-testid="dapp-calldata">{erc20 && knownToken
-            ? (erc20.kind === "approve"
-              ? "Lets " + shortAddress(erc20.target) + " spend up to " + tokenAmt + " " + knownToken.symbol + " from your account (" + tx.selector + "). Approve only if you trust this site."
-              : "Sends " + tokenAmt + " " + knownToken.symbol + " to " + shortAddress(erc20.target) + " (" + tx.selector + ").")
-            : "This calls a contract function (" + tx.selector + ") with " + tx.dataBytes + " bytes of data. PQ Wallet can't decode it, so approve only if you trust this site."}</span>
-          <details><summary>Show data</summary><code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code></details>
-        </Notice>
-      )}
-      {review?.warnings.lookalike && <Notice tone="danger" title="Look-alike address" icon="alert">{LOOKALIKE_WARNING}</Notice>}
-      {wc && wc.verify !== "verified" && <Notice tone={VERIFY[wc.verify].tone} title={VERIFY[wc.verify].label} icon="alert"><span data-testid="wc-verify-text">{VERIFY[wc.verify].text}</span></Notice>}
-      {review?.warnings.self && <Notice tone="warn" title="Sending to yourself" icon="alert"><span data-testid="dapp-self">This sends to your own PQ Wallet account. It still uses one of your one-time keys and pays a network fee.</span></Notice>}
-      {review?.warnings.newRecipient && !isCall && <Notice tone="warn" title="New recipient" icon="alert">You haven't sent to this address before. Check it against a trusted source.</Notice>}
-      {review && (
-        <div className="card tight">
-          <Row k="Network fee (max)" v={formatUnits(BigInt(review.feeWei), 8) + " QMS"} mono />
-          <Row k="Signature" v={"LMS one-time key #" + review.nextLeaf} />
-          <div className="divider" />
-          <Row k="Total (max)" v={<strong>{formatUnits(BigInt(review.totalWei), 8)} QMS</strong>} mono />
+    <div className="approval-layout" data-testid="dapp-tx">
+      <div className="approval-body stack-sm">
+        <SiteCard req={req} />
+
+        <div className="review-amount compact">
+          {erc20 && knownToken && BigInt(tx.valueWei) === 0n ? (
+            <>
+              <span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "Transfer"}</span>
+              <div className="big-amt" data-testid="dapp-tx-value">{tokenAmt}<span className="unit">{knownToken.symbol}</span></div>
+              <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
+            </>
+          ) : (
+            <>
+              <span className="eyebrow">{isCall ? actionTitle : "Send"}</span>
+              <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
+              {erc20 && knownToken && <span className="micro" data-testid="dapp-tx-token">{erc20.kind === "approve" ? "Approves " : "Transfers "}{tokenAmt} {knownToken.symbol}</span>}
+            </>
+          )}
         </div>
-      )}
-      {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
-      {loading && <p className="micro" data-testid="dapp-checking">{waking ? "Waking up the bundler…" : "Checking the transaction…"}</p>}
-      {error && <p className="err" role="alert" data-testid="dapp-error" data-code={code}>{error}</p>}
-      {needsAck && (
-        <label className="check" data-testid="dapp-ack">
-          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
-          <span>{isCall ? "I trust this site and want to run this contract call" : "I've checked this address"}</span>
-        </label>
-      )}
-      {wc?.verify === "mismatch" && (
-        <label className="check" data-testid="wc-mismatch-ack">
-          <input type="checkbox" checked={mismatchAck} onChange={(e) => setMismatchAck(e.target.checked)} />
-          <span>I opened this app myself and trust it despite the warning</span>
-        </label>
-      )}
-      <div className="grow" />
-      <div className="btn-row">
-        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
-        {review && !expired
-          ? <Button icon="key" busy={busy} disabled={!armed || (needsAck && !ack) || (wc?.verify === "mismatch" && !mismatchAck) || wc?.verify === "scam" || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
-          : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
+
+        <div className="card tight">
+          <div className="row col"><span className="row-k">{knownToken ? knownToken.symbol + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
+          {erc20 && <div className="row col"><span className="row-k">{erc20.kind === "approve" ? "Spender" : "Recipient"}</span><span data-testid="dapp-tx-spender"><AddressBlock address={erc20.target} /></span></div>}
+          {review && (
+            <>
+              <Row k="Max fee" v={formatUnits(BigInt(review.feeWei), 8) + " QMS"} mono />
+              <Row k="Max total" v={<strong>{formatUnits(BigInt(review.totalWei), 8)} QMS</strong>} mono />
+            </>
+          )}
+          <details className="compact-details">
+            <summary>Details {review ? `· LMS #${review.nextLeaf}` : ""}{isCall ? ` · ${tx.selector}` : ""}</summary>
+            <div className="details-body stack-sm">
+              <Row k="From" v={req.account?.label ?? "…"} />
+              <div className="micro mono break">{tx.to}</div>
+              {isCall && (
+                <>
+                  <span className="micro" data-testid="dapp-calldata">
+                    {erc20 && knownToken
+                      ? (erc20.kind === "approve"
+                        ? "Lets " + shortAddress(erc20.target) + " spend up to " + tokenAmt + " " + knownToken.symbol + " (" + tx.selector + ")."
+                        : "Sends " + tokenAmt + " " + knownToken.symbol + " to " + shortAddress(erc20.target) + " (" + tx.selector + ").")
+                      : "Contract call (" + tx.selector + "), " + tx.dataBytes + " bytes."}
+                  </span>
+                  <code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code>
+                </>
+              )}
+            </div>
+          </details>
+        </div>
+
+        {/* Critical security warnings stay prominent */}
+        {erc20?.unlimited && (
+          <Notice tone="danger" title="Unlimited token approval" icon="alert">
+            Lets {shortAddress(erc20.target)} spend all of your {knownToken?.symbol ?? "token"} balance. Approve only if you trust this contract.
+          </Notice>
+        )}
+        {review?.warnings.lookalike && <Notice tone="danger" title="Look-alike address" icon="alert">{LOOKALIKE_WARNING}</Notice>}
+        {wc && wc.verify !== "verified" && <Notice tone={VERIFY[wc.verify].tone} title={VERIFY[wc.verify].label} icon="alert"><span data-testid="wc-verify-text">{VERIFY[wc.verify].text}</span></Notice>}
+        {review?.warnings.self && <Notice tone="warn" title="Sending to yourself" icon="alert"><span data-testid="dapp-self">Sends to your own account; still uses 1 LMS key and pays gas.</span></Notice>}
+        {review?.warnings.newRecipient && !isCall && <Notice tone="warn" title="New recipient" icon="alert">First time sending to this address. Double-check it.</Notice>}
+        {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
+        {loading && <p className="micro" data-testid="dapp-checking">{waking ? "Waking up the bundler…" : "Estimating fee…"}</p>}
+        {error && <p className="err" role="alert" data-testid="dapp-error" data-code={code}>{error}</p>}
       </div>
-      {review && <p className="micro center-text">{expired ? "This review expired. Check again for a fresh quote." : "This review is valid for " + secs + "s."}</p>}
+
+      <div className="sticky-actions stack-sm">
+        {needsAck && (
+          <label className="check compact" data-testid="dapp-ack">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            <span>{isCall ? "I trust this site and want to run this contract call" : "I've checked this address"}</span>
+          </label>
+        )}
+        {wc?.verify === "mismatch" && (
+          <label className="check compact" data-testid="wc-mismatch-ack">
+            <input type="checkbox" checked={mismatchAck} onChange={(e) => setMismatchAck(e.target.checked)} />
+            <span>I opened this app myself and trust it despite the warning</span>
+          </label>
+        )}
+        <div className="btn-row">
+          <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+          {review && !expired
+            ? <Button icon="key" busy={busy} disabled={!armed || (needsAck && !ack) || (wc?.verify === "mismatch" && !mismatchAck) || wc?.verify === "scam" || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
+            : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
+        </div>
+        {review && <p className="micro center-text">{expired ? "Quote expired. Check again." : `Quote valid for ${secs}s`}</p>}
+      </div>
     </div>
   );
 }
@@ -261,30 +289,32 @@ function WcProposalApproval({ req }: { req: DappRequestView }) {
     catch (e) { setError(errorText(e)); setBusy(false); }
   };
   return (
-    <div className="screen stack" data-testid="wc-proposal">
-      <div className="screen-head"><h2>Connect this app?</h2></div>
-      <SiteCard req={req} />
-      <Notice tone={v.tone} title={v.label} icon={v.tone === "ok" ? "shieldCheck" : "alert"}><span data-testid="wc-verify-text">{v.text}</span></Notice>
-      {wc.description && <p className="micro">{wc.description}</p>}
-      <div className="card tight">
-        <Row k="Account" v={req.account?.label ?? "…"} />
-        <Row k="Network granted" v={"QMS Testnet 2 · " + CHAIN_ID} />
-        <Row k="Allowed" v="Send transactions (each one needs your approval)" />
-        {otherChains.length > 0 && <Row k="Not granted" v={otherChains.length + " other network" + (otherChains.length === 1 ? "" : "s")} />}
-        {asksSigning.length > 0 && <Row k="Not granted" v={<span className="mono" data-testid="wc-denied">{asksSigning.slice(0, 4).join(", ")}</span>} />}
+    <div className="approval-layout" data-testid="wc-proposal">
+      <div className="approval-body stack-sm">
+        <div className="screen-head"><h2>Connect app</h2></div>
+        <SiteCard req={req} />
+        <Notice tone={v.tone} title={v.label} icon={v.tone === "ok" ? "shieldCheck" : "alert"}><span data-testid="wc-verify-text">{v.text}</span></Notice>
+        <div className="card tight">
+          <Row k="Account" v={req.account?.label ?? "…"} />
+          <Row k="Network" v="QMS Testnet 2" />
+          <Row k="Allowed" v="Transaction requests (each requires approval)" />
+          {otherChains.length > 0 && <Row k="Not granted" v={otherChains.length + " other network" + (otherChains.length === 1 ? "" : "s")} />}
+          {asksSigning.length > 0 && <Row k="Not granted" v={<span className="mono" data-testid="wc-denied">{asksSigning.slice(0, 4).join(", ")}</span>} />}
+        </div>
+        <p className="micro">Message signing is never granted to protect your one-time post-quantum keys.</p>
+        {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
       </div>
-      <p className="micro">Message signing is never granted: each signature would use up one of your one-time post-quantum keys.</p>
-      {wc.verify === "mismatch" && (
-        <label className="check" data-testid="wc-mismatch-ack">
-          <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
-          <span>I opened this app myself and trust it despite the warning</span>
-        </label>
-      )}
-      {error && <p className="err" role="alert" data-testid="dapp-error">{error}</p>}
-      <div className="grow" />
-      <div className="btn-row">
-        <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
-        <Button icon="check" busy={busy} disabled={!armed || blocked || (wc.verify === "mismatch" && !ack)} onClick={approve} data-testid="dapp-approve">Connect</Button>
+      <div className="sticky-actions stack-sm">
+        {wc.verify === "mismatch" && (
+          <label className="check compact" data-testid="wc-mismatch-ack">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            <span>I opened this app myself and trust it despite the warning</span>
+          </label>
+        )}
+        <div className="btn-row">
+          <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+          <Button icon="check" busy={busy} disabled={!armed || blocked || (wc.verify === "mismatch" && !ack)} onClick={approve} data-testid="dapp-approve">Connect</Button>
+        </div>
       </div>
     </div>
   );

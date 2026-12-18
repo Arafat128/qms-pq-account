@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import type { AccountView, ReviewView, SentView, StateView } from "../../shared/messages";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AccountView, ReviewView, SecurityAlertView, SentView, StateView } from "../../shared/messages";
 import { api } from "../api";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
@@ -19,11 +19,12 @@ import { Unlock } from "./screens/Unlock";
 import { ConnectedSites } from "./screens/ConnectedSites";
 import { DappApproval } from "./screens/DappApproval";
 import { SecurityAlerts } from "../components/SecurityAlerts";
+import { collectNotifications, NotificationCenter } from "../components/NotificationCenter";
 
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "connect" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "connect" } | { name: "notifications" };
 export type Nav = (r: Route) => void;
 
 const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
@@ -33,6 +34,8 @@ const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconNam
   { name: "settings", icon: "settings", label: "Settings" },
 ];
 
+const NOTIF_READ_KEY = "pqNotifReadIds";
+
 /** Set when the background opened this window to approve a site's request. */
 const REQUEST_ID = (() => { const id = new URLSearchParams(location.search).get("request"); return id && /^[0-9a-f]{32}$/.test(id) ? id : null; })();
 
@@ -40,6 +43,8 @@ export function PopupApp() {
   const [state, setState] = useState<StateView | null>(null);
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [view, setView] = useState<AccountView | null>(null);
+  const [secAlerts, setSecAlerts] = useState<SecurityAlertView[]>([]);
+  const [readIds, setReadIds] = useState<Set<string>>(() => new Set());
 
   const refresh = useCallback(async () => {
     try { setState(await api({ type: "getState" })); } catch { /* service worker restarting */ }
@@ -49,6 +54,18 @@ export function PopupApp() {
     const t = setInterval(refresh, 1500);
     return () => clearInterval(t);
   }, [refresh]);
+
+  useEffect(() => {
+    chrome.storage?.local?.get(NOTIF_READ_KEY).then((got) => {
+      const arr = got?.[NOTIF_READ_KEY];
+      if (Array.isArray(arr)) setReadIds(new Set(arr.filter((x): x is string => typeof x === "string")));
+    }).catch(() => undefined);
+  }, []);
+
+  const persistRead = useCallback((next: Set<string>) => {
+    setReadIds(next);
+    chrome.storage?.local?.set({ [NOTIF_READ_KEY]: [...next].slice(-100) }).catch(() => undefined);
+  }, []);
 
   // Opened from a security notification: go to that account's alert (after unlocking if needed).
   useEffect(() => {
@@ -70,11 +87,29 @@ export function PopupApp() {
     try { setView(await api({ type: "getAccountView" })); } catch { /* locked */ }
   }, []);
   useEffect(() => {
-    if (!unlocked) { setView(null); return; }
+    if (!unlocked) { setView(null); setSecAlerts([]); return; }
     void loadView();
+    const loadAlerts = () => api({ type: "getSecurityAlerts" }).then((r) => setSecAlerts(r.alerts), () => undefined);
+    void loadAlerts();
     const t = setInterval(loadView, 8000);
-    return () => clearInterval(t);
+    const t2 = setInterval(loadAlerts, 10000);
+    return () => { clearInterval(t); clearInterval(t2); };
   }, [unlocked, route.name, state?.activeAccountId, loadView]);
+
+  const notifications = useMemo(() => collectNotifications(view, state, secAlerts), [view, state, secAlerts]);
+  const unreadCount = useMemo(() => notifications.filter((n) => !readIds.has(n.id)).length, [notifications, readIds]);
+
+  const markRead = useCallback((id: string) => {
+    const next = new Set(readIds);
+    next.add(id);
+    persistRead(next);
+  }, [readIds, persistRead]);
+
+  const markAllRead = useCallback(() => {
+    const next = new Set(readIds);
+    for (const n of notifications) next.add(n.id);
+    persistRead(next);
+  }, [readIds, notifications, persistRead]);
 
   if (!state) return <div className="app center"><Logo size={56} spin /></div>;
   if (!state.hasVault) return <NoVault />;
@@ -83,7 +118,7 @@ export function PopupApp() {
   if (REQUEST_ID) {
     return (
       <div className="app">
-        <main className="content"><DappApproval requestId={REQUEST_ID} /></main>
+        <main className="content approval-content"><DappApproval requestId={REQUEST_ID} /></main>
         <ToastHost />
       </div>
     );
@@ -103,9 +138,22 @@ export function PopupApp() {
             <span className="net"><i className="dot" />QMS Testnet 2</span>
           </span>
         </button>
-        <button type="button" className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
-          <Icon name="lock" size={18} />
-        </button>
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className={"icon-btn notif-btn" + (route.name === "notifications" ? " active" : "")}
+            onClick={() => nav(route.name === "notifications" ? { name: "home" } : { name: "notifications" })}
+            aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : "Notifications"}
+            title="Notifications"
+            data-testid="notif-bell"
+          >
+            <Icon name="bell" size={17} />
+            {unreadCount > 0 && <span className="notif-badge" data-testid="notif-badge">{unreadCount > 9 ? "9+" : unreadCount}</span>}
+          </button>
+          <button type="button" className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
+            <Icon name="lock" size={17} />
+          </button>
+        </div>
       </header>
       <main className="content" key={route.name}>
         {route.name === "home" && <Home view={view} state={state} nav={nav} />}
@@ -121,9 +169,12 @@ export function PopupApp() {
         {route.name === "foreign" && <ForeignSigner nav={nav} />}
         {route.name === "sites" && <ConnectedSites nav={nav} />}
         {route.name === "connect" && <ConnectedSites nav={nav} mode="walletconnect" />}
+        {route.name === "notifications" && (
+          <NotificationCenter items={notifications} readIds={readIds} onMarkAllRead={markAllRead} onMarkRead={markRead} nav={nav} />
+        )}
         {route.name === "security" && (
           <div className="screen stack" data-testid="security-screen">
-            <SecurityAlerts locked={false} onCancelled={() => { void refresh(); void loadView(); }} />
+            <SecurityAlerts locked={false} includeInfo onCancelled={() => { void refresh(); void loadView(); }} />
             {route.cancel && <p className="micro">Review the alert above, then confirm "Cancel this rotation".</p>}
             <button type="button" className="link" onClick={() => nav({ name: "home" })}>Back to home</button>
           </div>
