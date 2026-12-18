@@ -2,7 +2,7 @@ import type { Address } from "viem";
 
 export const QMS_TESTNET_CHAIN_ID = 19480;
 export const DEFAULT_RPC_URL = "https://rpc.testnet.qms.finance";
-export const DEFAULT_BUNDLER_URL = "http://127.0.0.1:4337";
+export const DEFAULT_BUNDLER_URL = "https://qms-pq-bundler.onrender.com";
 export const ENTRYPOINT_V07: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032";
 // Factory address and reserved-leaf boundary are deployment pins: see deployment.ts (re-exported below).
 export { PQ_ACCOUNT_FACTORY, NORMAL_LEAVES, PROPOSE_LEAVES, CANCEL_ONLY_LEAVES_START, CANCEL_ONLY_LEAVES } from "./deployment.ts";

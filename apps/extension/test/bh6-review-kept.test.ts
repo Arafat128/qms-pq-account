@@ -34,7 +34,7 @@ describe("BH-6 I1: review kept only when nothing was signed", () => {
     const failed: any = await h.call({ type: "send", reviewId: review.reviewId });
     expect(failed.ok).toBe(false);
     expect(failed.code).toBe("BUNDLER_ESTIMATE_FAILED");
-    expect(failed.error).toMatch(/reachable but couldn't estimate/);
+    expect(failed.error).toMatch(/couldn't estimate this transaction/);
     expect(failed.reviewKept).toBe(true);
     const sent = await h.call<any>({ type: "send", reviewId: review.reviewId });
     expect(sent.ok, JSON.stringify(sent)).toBe(true);

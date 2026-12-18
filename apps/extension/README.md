@@ -56,13 +56,13 @@ background.js  (MV3 service worker, the only place secrets live)
 
 ```json
 "permissions": ["storage", "alarms", "notifications", "offscreen"],
-"host_permissions": ["https://rpc.testnet.qms.finance/*", "http://127.0.0.1:4337/*"],
+"host_permissions": ["https://rpc.testnet.qms.finance/*", "https://qms-pq-bundler.onrender.com/*", "http://127.0.0.1:4337/*"],
 "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
 "externally_connectable": { "ids": [], "matches": [] }
 ```
 
 * No `tabs`, `scripting`, `activeTab`, `clipboardRead`, `downloads` or `<all_urls>`.
-* Host access is just the default RPC and the local bundler. A custom RPC or bundler URL must be https (or http on
+* Host access is just the default RPC, the public testnet bundler (`https://qms-pq-bundler.onrender.com`), and optional local bundler dev access. A custom RPC or bundler URL must be https (or http on
   127.0.0.1/localhost); the popup asks for that one origin with `chrome.permissions.request`, and the worker re-checks
   `chrome.permissions.contains` before saving. A custom RPC must also report chain id 19480.
 * `alarms` lets the security watch (below) re-check the chain every 5 minutes, including while the wallet is locked.
@@ -179,8 +179,11 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 3. The setup tab opens: create a passphrase, then download the encrypted backup. Sending stays disabled until the backup
    is confirmed.
 4. Your account address is shown under **Receive**. The account deploys with your first send, so fund it first.
-5. The default network is QMS Testnet 2 over the public RPC, with a bundler at `http://127.0.0.1:4337`. Point the bundler
-   URL in Settings at any ERC-4337 v0.7 bundler that serves chain 19480.
+5. The default network is QMS Testnet 2 over the public RPC and the public online bundler at
+   `https://qms-pq-bundler.onrender.com`. The public bundler runs on Render's free tier and sleeps after 15 minutes
+   of inactivity, so the first transaction after an idle period may take 30–60 seconds to wake up (the wallet retries
+   pre-signing estimates automatically). You can also point the bundler URL in Settings at any ERC-4337 v0.7 bundler
+   that serves chain 19480.
 
 ## Post-quantum scope
 

@@ -328,6 +328,29 @@ export function landedIsOurs(landed: Set<string> | undefined, bound: string | un
   return landed.has(bound);
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Pre-signing bundler cold-start errors (Render Free plan waking up: 502/503/504 or request timeout). Never used for eth_sendUserOperation.
+const COLD_START_BUNDLER_ERR = /^(?:eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): (?:HTTP 50[234]\b|.*did not answer before the timeout)/;
+const ESTIMATE_5XX_ERR = /^eth_estimateUserOperationGas: HTTP 5\d\d/;
+async function retryPreSignBundler<T>(fn: () => Promise<T>, allow5xxRetry = false): Promise<T> {
+  let attempts = 0;
+  while (true) {
+    try { return await fn(); }
+    catch (e) {
+      if (!(e instanceof CoreError) || e.code !== "BUNDLER") throw e;
+      if (COLD_START_BUNDLER_ERR.test(e.message) && attempts < 2) {
+        attempts++;
+        await sleep(attempts === 1 ? 1500 : 3000);
+        continue;
+      }
+      if (allow5xxRetry && ESTIMATE_5XX_ERR.test(e.message) && attempts < 1) {
+        attempts++;
+        await sleep(750);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
 
 /** Uniform integer in [0, n) from the CSPRNG (rejection sampling, no modulo bias). */
 function randomBelow(n: number): number {
@@ -1400,7 +1423,7 @@ export class WalletCore {
     const epoch = BigInt(key.epoch);
     const initial = a.keys.find((k) => k.epoch === 0)!;
     const deploy = !cs.deployed;
-    const price = await this.bundler.gasPrice();
+    const price = await retryPreSignBundler(() => this.bundler.gasPrice());
     // PQAccountV2.1 rejects maxFeePerGas == 0 without a paymaster, and a later deployment may reject it even with one.
     // The core never attaches a paymaster, and refuses a zero fee unconditionally, so the guard holds either way.
     const maxFeePerGas = fee(price?.maxFeePerGas, "maxFeePerGas");
@@ -1426,14 +1449,9 @@ export class WalletCore {
       draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
     } else {
       // A bundler can answer the estimate with HTTP 5xx when its own simulation call to the RPC failed (Alto 0.0.21:
-      // "could not parse simulate validation result"). Nothing is signed during estimation, so retry that once.
-      let est: Awaited<ReturnType<BundlerClient["estimate"]>>;
-      try { est = await this.bundler.estimate(draft); }
-      catch (e) {
-        if (!(e instanceof CoreError) || e.code !== "BUNDLER" || !/^eth_estimateUserOperationGas: HTTP 5\d\d/.test(e.message)) throw e;
-        await sleep(750);
-        est = await this.bundler.estimate(draft);
-      }
+      // "could not parse simulate validation result"), or with 502/503/504/timeout while a Free-plan host wakes up.
+      // Nothing is signed during estimation, so retry safely before failing.
+      const est = await retryPreSignBundler(() => this.bundler.estimate(draft), true);
       const base = {
         callGasLimit: est.callGasLimit,
         preVerificationGas: est.preVerificationGas,

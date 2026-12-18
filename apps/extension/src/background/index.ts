@@ -86,20 +86,28 @@ function isTrustedSender(sender: chrome.runtime.MessageSender): boolean {
 }
 
 
+const LEGACY_LOCAL_BUNDLER_URL = "http://127.0.0.1:4337";
+type StoredSettings = Partial<SettingsView> & { bundlerUrlCustom?: boolean };
+let bundlerUrlCustom = false;
+
 /** Stored settings are re-checked on load: anything malformed falls back to the default (fails closed). */
-function sanitizeSettings(saved: Partial<SettingsView>): SettingsView {
+function sanitizeSettings(saved: StoredSettings): SettingsView {
   const one = (v: unknown, d: string) => (typeof v === "string" && validateServiceUrl(v).ok ? (validateServiceUrl(v) as { url: string }).url : d);
   const list = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string" && validateServiceUrl(u).ok).slice(0, MAX_EXTRA_URLS) : []);
+  const rawBundler = one(saved.bundlerUrl, DEFAULT_BUNDLER_URL);
+  // Migrate old default local bundler URL to the public bundler unless the user explicitly saved localhost in Settings.
+  bundlerUrlCustom = saved.bundlerUrlCustom === true && rawBundler === LEGACY_LOCAL_BUNDLER_URL;
+  const bundlerUrl = rawBundler === LEGACY_LOCAL_BUNDLER_URL && !bundlerUrlCustom ? DEFAULT_BUNDLER_URL : rawBundler;
   return {
     autoLockMinutes: (AUTO_LOCK_OPTIONS as readonly unknown[]).includes(saved.autoLockMinutes) ? saved.autoLockMinutes! : DEFAULT_SETTINGS.autoLockMinutes,
-    rpcUrl: one(saved.rpcUrl, DEFAULT_RPC_URL), bundlerUrl: one(saved.bundlerUrl, DEFAULT_BUNDLER_URL),
+    rpcUrl: one(saved.rpcUrl, DEFAULT_RPC_URL), bundlerUrl,
     watchAfterRestart: typeof saved.watchAfterRestart === "boolean" ? saved.watchAfterRestart : true,
     rpcFallbackUrls: list(saved.rpcFallbackUrls), bundlerUrls: list(saved.bundlerUrls),
   };
 }
 
 const ready = (async () => {
-  const saved = await ext.get<Partial<SettingsView>>("settings");
+  const saved = await ext.get<StoredSettings>("settings");
   if (saved) settings = sanitizeSettings(saved);
 })();
 
@@ -849,8 +857,9 @@ const handlers: Handlers = {
     if (req.bundlerUrls !== undefined) next.bundlerUrls = await checkedExtraUrls(req.bundlerUrls, next.bundlerUrl, "bundler");
     if (req.watchAfterRestart !== undefined) next.watchAfterRestart = req.watchAfterRestart;
     const persistChanged = next.watchAfterRestart !== settings.watchAfterRestart;
+    if (req.bundlerUrl !== undefined) bundlerUrlCustom = next.bundlerUrl === LEGACY_LOCAL_BUNDLER_URL;
     settings = next;
-    await ext.set("settings", next);
+    await ext.set("settings", bundlerUrlCustom ? { ...next, bundlerUrlCustom: true } : next);
     if (persistChanged) await exclusive(async () => {
       if (!next.watchAfterRestart) await ext.remove(PERSIST_KEY);
       else { const snap = await readSnapshot(); if (snap) await writeSnapshot(snap); }

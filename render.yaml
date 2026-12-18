@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: qms-pq-bundler
+    runtime: node
+    plan: free
+    region: singapore
+    autoDeploy: false
+    buildCommand: cd bundler && npm ci
+    startCommand: node bundler/public/start.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ALTO_INTERNAL_PORT
+        value: "4338"
+      - key: BUNDLER_EXECUTOR_PRIVATE_KEY
+        sync: false

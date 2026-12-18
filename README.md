@@ -69,8 +69,15 @@ security model, the post-quantum scope and residual risks.
 
 ## Bundler (Pimlico Alto)
 
-[Pimlico Alto](https://github.com/pimlico/alto) 0.0.21 (open source, GPL-3.0) runs locally against the public QMS RPC
-with EntryPoint v0.7. Configuration is in `bundler/alto.config.json`.
+[Pimlico Alto](https://github.com/pimlico/alto) 0.0.21 (open source, GPL-3.0) runs against the public QMS RPC with
+EntryPoint v0.7.
+
+* **Public online bundler (default for PQ Wallet):** `https://qms-pq-bundler.onrender.com` (configured via
+  `render.yaml` and `bundler/public/`). Alto sits behind a zero-dependency Node proxy (`bundler/public/proxy.mjs`)
+  with a `/health` check, a strict 7-method JSON-RPC allowlist, `/metrics` and debug routes blocked, a 64 KB body
+  cap, batch requests rejected, and per-IP rate limiting (stricter on `eth_sendUserOperation`). It runs on Render's
+  free tier and sleeps after 15 minutes of inactivity (~30–60 s cold start on the first request after idle).
+* **Local development bundler:** Configuration is in `bundler/alto.config.json`.
 
 * **Unsafe mode, stated plainly.** The public QMS RPC does not offer `debug_traceCall`, so Alto cannot run the
   ERC-7562 opcode and storage-access tracing that a safe shared-mempool bundler performs. It runs with

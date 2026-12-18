@@ -45,4 +45,32 @@ describe("BH-6 I1: estimate retry", () => {
     expect(err).toMatchObject({ status: "pending" });
     expect(isNothingSigned(err)).toBe(false);
   });
+  it("retries pre-signing gasPrice on HTTP 503 cold-start and succeeds once the bundler wakes up", async () => {
+    const { w, a, net } = await setup([]);
+    let priceCalls = 0;
+    const realPrice = net.gasPrice.bind(net);
+    net.gasPrice = async () => {
+      priceCalls++;
+      if (priceCalls === 1) throw new CoreError("BUNDLER", "pimlico_getUserOperationGasPrice: HTTP 503 with a reply that is not JSON; nothing was signed");
+      return realPrice();
+    };
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(q.callGasLimit).toBeGreaterThan(0n);
+    expect(priceCalls).toBe(2);
+  });
+  it("retries pre-signing estimate up to twice on HTTP 503 cold-start and never retries eth_sendUserOperation", async () => {
+    const { w, a, net, calls } = await setup([
+      "eth_estimateUserOperationGas: HTTP 503 with a reply that is not JSON; nothing was signed",
+      "eth_estimateUserOperationGas: HTTP 502 with a reply that is not JSON; nothing was signed",
+    ]);
+    const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(q.callGasLimit).toBeGreaterThan(0n);
+    expect(calls()).toBe(3);
+
+    let sendCalls = 0;
+    net.send = async () => { sendCalls++; throw new CoreError("BUNDLER", "eth_sendUserOperation: HTTP 503 with a reply that is not JSON"); };
+    const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    expect(r.status).toBe("pending");
+    expect(sendCalls).toBe(1);
+  }, 15_000);
 });

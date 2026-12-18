@@ -27,7 +27,7 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   LEAF_REUSE_REFUSED: "The wallet refused to sign so it can't reuse a one-time key. Nothing was signed. Close other wallet windows and try again.",
   CONCURRENT_WRITE: "The wallet refused to sign so it can't reuse a one-time key. Nothing was signed. Close other wallet windows and try again.",
   CHAIN: "Couldn't read the QMS network. Check your connection or the RPC setting.",
-  BUNDLER: "The bundler couldn't process the transaction. Make sure it's running, then try again.",
+  BUNDLER: "The bundler couldn't process the transaction. Try again in a moment.",
   INVALID_INPUT: "That request isn't valid.",
   PENDING_MAY_LAND: "This send could still go through. Wait, or resend it.",
   LEAF_UNVERIFIED: "Sends are paused: the wallet couldn't confirm who used some of this account's one-time keys on chain. This isn't proof of a problem, but it isn't confirmed safe either. Nothing was signed. Check again later, add a backup RPC in Settings, or open the security review.",
@@ -38,7 +38,9 @@ const RATE_LIMITED = /rate limit/i;
 const UNFUNDED = /\bAA21\b|didn.t pay prefund/i;
 // Bundler requests made while preparing a send, before anything is signed.
 const PREPARE_CALL = /^(eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): /;
-// The bundler answered with a server error (HTTP 5xx, often a non-JSON gateway page): it is reachable, but could not finish.
+// Free-plan bundler waking up from idle (Render 502/503/504 or proxy 503 while Alto starts).
+const COLD_START = /^(eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): HTTP 50[234]\b/;
+// The bundler answered with another server error (e.g. HTTP 500): it is reachable, but could not finish.
 const ANSWERED_5XX = /^(eth_estimateUserOperationGas|pimlico_getUserOperationGasPrice): HTTP 5\d\d/;
 // fetch itself failed (connection refused, bundler stopped, offline).
 const UNREACHABLE = /could not reach the endpoint/;
@@ -59,13 +61,19 @@ export function describeCoreError(code: string, detail: string): { code: string;
     return { code: "LEAF_UNVERIFIED", message: "Your network sources disagree, so sends are paused until they match. Nothing was signed. Try again later." };
   }
   if (code === "BUNDLER" && UNREACHABLE.test(detail)) {
-    return { code: "BUNDLER", message: "Couldn't reach the bundler. Make sure it's running, then try again." };
+    return { code: "BUNDLER", message: "Couldn't reach the bundler service. Check your internet connection or try again in a moment." };
+  }
+  if (code === "BUNDLER" && COLD_START.test(detail)) {
+    return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler is waking up. Nothing was signed. Wait a few seconds and try again." };
   }
   if (code === "BUNDLER" && ANSWERED_5XX.test(detail)) {
-    return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler is reachable but couldn't estimate this transaction: it answered with a server error, which is often temporary. Nothing was signed. Try again in a few seconds." };
+    return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler couldn't estimate this transaction. Nothing was signed. Check your balance and transaction details, then try again." };
+  }
+  if (code === "BUNDLER" && PREPARE_CALL.test(detail) && RATE_LIMIT_REPLY.test(detail)) {
+    return { code: "RATE_LIMITED", message: "The bundler is rate limiting requests. Nothing was signed. Try again in a minute." };
   }
   // A JSON-RPC error reply to the estimate can be a real refusal (the call would fail), so don't call it temporary.
-  if (code === "BUNDLER" && PREPARE_CALL.test(detail) && !/did not answer before the timeout/.test(detail) && !RATE_LIMIT_REPLY.test(detail)) {
+  if (code === "BUNDLER" && PREPARE_CALL.test(detail) && !/did not answer before the timeout/.test(detail)) {
     return { code: "BUNDLER_ESTIMATE_FAILED", message: "The bundler couldn't estimate this transaction: it answered with an error, which can mean the transaction would fail. Nothing was signed. Check the transaction, then try again." };
   }
   if (code === "CHAIN" && RATE_LIMITED.test(detail)) {

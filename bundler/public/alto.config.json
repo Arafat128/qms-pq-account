@@ -1,0 +1,17 @@
+{
+  "entrypoints": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+  "rpc-url": "https://rpc.testnet.qms.finance",
+  "port": 4338,
+  "safe-mode": false,
+  "block-time": 10000,
+  "refilling-wallets": false,
+  "deploy-simulations-contract": true,
+  "code-override-support": true,
+  "max-gas-per-user-op": "7000000",
+  "mempool-max-parallel-ops": 16,
+  "rpc-methods": "eth_chainId,eth_supportedEntryPoints,eth_estimateUserOperationGas,eth_sendUserOperation,eth_getUserOperationByHash,eth_getUserOperationReceipt,pimlico_getUserOperationGasPrice",
+  "enable-debug-endpoints": false,
+  "enable-cors": false,
+  "log-level": "info",
+  "public-client-log-level": "warn"
+}
