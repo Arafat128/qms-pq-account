@@ -6,6 +6,7 @@ import { ACTIVITY_LABELS, classifyCalldata } from "../../../shared/txClassify";
 import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
+import { TokenIcon } from "../../components/TokenIcon";
 import { AddressBlock, Button, Notice, Row } from "../../components/ui";
 import { useNow, useSlowAfter } from "../../hooks";
 import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
@@ -190,13 +191,13 @@ function TxApproval({ req }: { req: DappRequestView }) {
         <div className="review-amount compact">
           {erc20 && knownToken && BigInt(tx.valueWei) === 0n ? (
             <>
-              <span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "Transfer"}</span>
+              <div className="review-token-head"><TokenIcon symbol={knownToken.symbol} size={24} /><span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "Transfer"}</span></div>
               <div className="big-amt" data-testid="dapp-tx-value">{tokenAmt}<span className="unit">{knownToken.symbol}</span></div>
               <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
             </>
           ) : (
             <>
-              <span className="eyebrow">{isCall ? actionTitle : "Send"}</span>
+              <div className="review-token-head"><TokenIcon symbol={knownToken ? knownToken.symbol : "QMS"} size={24} /><span className="eyebrow">{isCall ? actionTitle : "Send"}</span></div>
               <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
               {erc20 && knownToken && <span className="micro" data-testid="dapp-tx-token">{erc20.kind === "approve" ? "Approves " : "Transfers "}{tokenAmt} {knownToken.symbol}</span>}
             </>

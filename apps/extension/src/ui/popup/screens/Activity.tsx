@@ -5,6 +5,7 @@ import { ACTIVITY_LABELS, type ActivityKind } from "../../../shared/txClassify";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { api } from "../../api";
 import { Icon, type IconName } from "../../components/Icon";
+import { TokenIcon } from "../../components/TokenIcon";
 
 function ago(ts: number): string {
   const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -42,7 +43,7 @@ function title(it: ActivityItem): string {
   return ACTIVITY_LABELS[it.kind] ?? "Transaction";
 }
 
-function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "neutral" } {
+function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "accent" } {
   if (it.kind === "receive") {
     const sym = it.symbol ?? "QMS";
     const val = it.decimals === null ? it.valueWei : formatUnits(BigInt(it.valueWei), Math.min(6, it.decimals ?? 18), it.decimals ?? 18);
@@ -50,11 +51,11 @@ function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "neutral
   }
   if (it.kind === "approval") {
     const sym = it.symbol ?? "Token";
-    if (it.unlimited) return { text: `Unlimited ${sym}`, tone: "neutral" };
+    if (it.unlimited) return { text: `Unlimited ${sym}`, tone: "accent" };
     if (it.tokenAmount && it.decimals !== undefined && it.decimals !== null) {
-      return { text: `${formatUnits(BigInt(it.tokenAmount), Math.min(4, it.decimals), it.decimals)} ${sym}`, tone: "neutral" };
+      return { text: `${formatUnits(BigInt(it.tokenAmount), Math.min(4, it.decimals), it.decimals)} ${sym}`, tone: "accent" };
     }
-    return { text: sym, tone: "neutral" };
+    return { text: sym, tone: "accent" };
   }
   if (it.kind === "transfer" && it.tokenAmount) {
     const sym = it.symbol ?? "tokens";
@@ -68,7 +69,7 @@ function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "neutral
     return { text: `-${formatUnits(wei, 6)} QMS`, tone: "out" };
   }
   if (it.kind === "send") return { text: "-0 QMS", tone: "out" };
-  return { text: "", tone: "neutral" };
+  return { text: "", tone: "accent" };
 }
 
 function subtitle(it: ActivityItem): string {
@@ -103,9 +104,9 @@ export function Activity() {
 
   return (
     <div className="screen stack">
-      <div className="screen-head">
-        <h2>Activity</h2>
-        <a className="link" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Explorer <Icon name="external" size={12} /></a>
+      <div className="screen-head spread">
+        <h2>History</h2>
+        <a className="link accent-link" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Explorer <Icon name="external" size={12} /></a>
       </div>
       {items === null && <div className="skeleton list-skel" />}
       {items?.length === 0 && (
@@ -119,10 +120,18 @@ export function Activity() {
           const ic = ICONS[it.kind] ?? { icon: "code" as IconName, cls: "contract" };
           const amt = amount(it);
           const statusLabel = it.status === "pending" ? "Pending" : it.status === "reverted" ? "Failed" : null;
+          const sym = it.symbol ?? (it.kind === "send" || it.kind === "receive" ? "QMS" : null);
           return (
             <li key={keyOf(it)}>
               <a href={it.txHash ? txUrl(it.txHash) : EXPLORER_URL} target="_blank" rel="noopener noreferrer" className="act-item" data-kind={it.kind}>
-                <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={16} /></span>
+                {sym ? (
+                  <span className="act-token-wrap">
+                    <TokenIcon symbol={sym} size={36} />
+                    <span className={"act-mini-badge " + ic.cls}><Icon name={ic.icon} size={10} /></span>
+                  </span>
+                ) : (
+                  <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={16} /></span>
+                )}
                 <span className="act-main">
                   <span className="act-title-row">
                     <strong>{title(it)}</strong>

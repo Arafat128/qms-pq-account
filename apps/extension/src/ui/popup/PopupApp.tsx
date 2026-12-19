@@ -27,12 +27,16 @@ export type Route =
   | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "connect" } | { name: "notifications" };
 export type Nav = (r: Route) => void;
 
-const TABS: { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string }[] = [
+type TabDef = { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string };
+const LEFT_TABS: TabDef[] = [
   { name: "home", icon: "home", label: "Home" },
   { name: "activity", icon: "activity", label: "Activity" },
+];
+const RIGHT_TABS: TabDef[] = [
   { name: "accounts", icon: "users", label: "Accounts" },
   { name: "settings", icon: "settings", label: "Settings" },
 ];
+const ALL_TABS: TabDef[] = [...LEFT_TABS, ...RIGHT_TABS];
 
 const NOTIF_READ_KEY = "pqNotifReadIds";
 
@@ -126,32 +130,32 @@ export function PopupApp() {
 
   const nav: Nav = (r) => setRoute(r);
   const lock = async () => setState(await api({ type: "lock" }));
-  const tab = TABS.some((t) => t.name === route.name) ? route.name : null;
+  const tab = ALL_TABS.some((t) => t.name === route.name) ? route.name : null;
 
   return (
     <div className="app">
       <header className="topbar">
         <button type="button" className="acct-pill" onClick={() => nav({ name: "accounts" })} data-testid="account-pill">
-          <Logo size={26} />
-          <span className="acct-meta">
+          <span className="acct-avatar"><Logo size={28} /></span>
+          <span className="acct-name-row">
             <span className="acct-name">{view?.label ?? "…"}</span>
-            <span className="net"><i className="dot" />QMS Testnet 2</span>
+            <Icon name="chevronDown" size={14} className="acct-chev" />
           </span>
         </button>
         <div className="topbar-actions">
           <button
             type="button"
-            className={"icon-btn notif-btn" + (route.name === "notifications" ? " active" : "")}
+            className={"notif-circle" + (route.name === "notifications" ? " active" : "")}
             onClick={() => nav(route.name === "notifications" ? { name: "home" } : { name: "notifications" })}
             aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : "Notifications"}
             title="Notifications"
             data-testid="notif-bell"
           >
-            <Icon name="bell" size={17} />
+            <Icon name="bell" size={16} />
             {unreadCount > 0 && <span className="notif-badge" data-testid="notif-badge">{unreadCount > 9 ? "9+" : unreadCount}</span>}
           </button>
-          <button type="button" className="icon-btn" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
-            <Icon name="lock" size={17} />
+          <button type="button" className="lock-circle" onClick={lock} aria-label="Lock wallet" title="Lock" data-testid="lock">
+            <Icon name="lock" size={15} />
           </button>
         </div>
       </header>
@@ -180,14 +184,30 @@ export function PopupApp() {
           </div>
         )}
       </main>
-      <nav className="tabbar">
-        {TABS.map((t) => (
-          <button type="button" key={t.name} className={tab === t.name ? "on" : ""} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`}>
-            <Icon name={t.icon} size={19} />
-            <span>{t.label}</span>
+      <div className="tabbar-dock">
+        <nav className="tabbar" aria-label="Main navigation">
+          {LEFT_TABS.map((t) => (
+            <button type="button" key={t.name} className={tab === t.name ? "tab-btn on" : "tab-btn"} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`} aria-label={t.label} title={t.label}>
+              <Icon name={t.icon} size={19} />
+            </button>
+          ))}
+          <button
+            type="button"
+            className={"tab-fab" + (route.name === "connect" ? " on" : "")}
+            onClick={() => nav({ name: "connect" })}
+            aria-label="WalletConnect"
+            title="WalletConnect"
+            data-testid="tab-qr"
+          >
+            <Icon name="qr" size={20} />
           </button>
-        ))}
-      </nav>
+          {RIGHT_TABS.map((t) => (
+            <button type="button" key={t.name} className={tab === t.name ? "tab-btn on" : "tab-btn"} onClick={() => nav({ name: t.name })} data-testid={`tab-${t.name}`} aria-label={t.label} title={t.label}>
+              <Icon name={t.icon} size={19} />
+            </button>
+          ))}
+        </nav>
+      </div>
       <ToastHost />
     </div>
   );

@@ -1,12 +1,65 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } from "../../../shared/messages";
+import { urgencyOf, type AccountView, type ActivityItem, type StateView, type TokenBalanceView } from "../../../shared/messages";
+import { ACTIVITY_LABELS, type ActivityKind } from "../../../shared/txClassify";
 import { api, errorText } from "../../api";
 import { foreignSlotsText, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
-import { Icon } from "../../components/Icon";
+import { Icon, type IconName } from "../../components/Icon";
+import { TokenIcon } from "../../components/TokenIcon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
+
+const ACT_ICONS: Record<ActivityKind, { icon: IconName; cls: string }> = {
+  send: { icon: "arrowUpRight", cls: "send" },
+  receive: { icon: "arrowDownLeft", cls: "receive" },
+  swap: { icon: "swap", cls: "swap" },
+  "liquidity-add": { icon: "droplet", cls: "liq-add" },
+  "liquidity-remove": { icon: "dropletMinus", cls: "liq-rem" },
+  approval: { icon: "shieldCheck", cls: "approval" },
+  transfer: { icon: "arrowUpRight", cls: "send" },
+  contract: { icon: "code", cls: "contract" },
+  "daily-limit": { icon: "sliders", cls: "rotation" },
+  rotation: { icon: "refresh", cls: "rotation" },
+  "rotation-proposed": { icon: "refresh", cls: "rotation" },
+  "rotation-cancelled": { icon: "refresh", cls: "rotation" },
+};
+
+function shortDate(ts: number): string {
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return new Date(ts).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function previewAmount(it: ActivityItem): { text: string; tone: "in" | "out" | "accent" } {
+  if (it.kind === "receive") {
+    const sym = it.symbol ?? "QMS";
+    const val = it.decimals === null ? it.valueWei : formatUnits(BigInt(it.valueWei), Math.min(4, it.decimals ?? 18), it.decimals ?? 18);
+    return { text: `+${val} ${sym}`, tone: "in" };
+  }
+  if (it.kind === "approval") {
+    const sym = it.symbol ?? "Token";
+    return { text: it.unlimited ? `Max ${sym}` : sym, tone: "accent" };
+  }
+  if (it.kind === "transfer" && it.tokenAmount) {
+    const sym = it.symbol ?? "tokens";
+    const val = it.decimals === null || it.decimals === undefined
+      ? it.tokenAmount
+      : formatUnits(BigInt(it.tokenAmount), Math.min(4, it.decimals), it.decimals);
+    return { text: `-${val} ${sym}`, tone: "out" };
+  }
+  const wei = /^\d+$/.test(it.valueWei) ? BigInt(it.valueWei) : 0n;
+  if (wei > 0n) return { text: `-${formatUnits(wei, 4)} QMS`, tone: "out" };
+  if (it.kind === "swap" || it.kind === "liquidity-add" || it.kind === "liquidity-remove") {
+    return { text: it.method ?? ACTIVITY_LABELS[it.kind], tone: "accent" };
+  }
+  if (it.kind === "send") return { text: "-0 QMS", tone: "out" };
+  return { text: "", tone: "accent" };
+}
 
 export function Home({ view, state, nav }: { view: AccountView | null; state: StateView; nav: Nav }) {
   const leaf = view?.leaf;
@@ -15,6 +68,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   const [foreign, setForeign] = useState<number[]>([]);
   const [pausedOther, setPausedOther] = useState(false);
   const [tokens, setTokens] = useState<TokenBalanceView[] | null>(null);
+  const [recent, setRecent] = useState<ActivityItem[] | null>(null);
   const [addingToken, setAddingToken] = useState(false);
   const [tokenAddr, setTokenAddr] = useState("");
   const [tokenErr, setTokenErr] = useState<string | null>(null);
@@ -27,6 +81,9 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
     api({ type: "listTokenBalances" }).then(setTokens, () => undefined);
   }, []);
   useEffect(() => { setTokens(null); loadTokens(); }, [view?.id, loadTokens]);
+  useEffect(() => {
+    api({ type: "getActivity" }).then((r) => setRecent(r.slice(0, 3)), () => setRecent([]));
+  }, [view?.id]);
   useEffect(() => {
     const load = () => api({ type: "getForeignLeafAlert" }).then((a) => setForeign(a.flagged), () => undefined);
     const loadOther = () => api({ type: "getForeignLeafAlert" }).then((a) => setPausedOther(a.flagged.length === 0 && (a.unverified.length > 0 || a.rpcDisagreement)), () => undefined);
@@ -68,29 +125,41 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </Notice>
       )}
 
-      {/* Hero balance card */}
+      {/* Digital Bank Royal-Blue Hero Balance Card */}
       <section className="balance-card">
         <div className="bc-head">
-          <span className="eyebrow">Total Balance</span>
-          <span className="chip"><Icon name="atom" size={12} />Post-quantum</span>
+          <span className="bc-label">Balance</span>
+          <span className="bc-net"><i className="dot" />QMS Testnet 2</span>
         </div>
         <div className="balance" data-testid="balance">
           {view ? (view.balanceWei === null ? <span className="muted">Unavailable</span> : <>{formatUnits(BigInt(view.balanceWei), 6)}<span className="unit">QMS</span></>) : <span className="skeleton" />}
         </div>
-        <div className="addr-row">
-          <span className="mono addr" title={view?.address}>{view ? shortAddress(view.address) : "…"}</span>
-          {view && <CopyButton value={view.address} compact label="Copy address" />}
-          <button type="button" className="copy compact" onClick={() => nav({ name: "receive" })} aria-label="Show QR code"><Icon name="qr" size={14} /></button>
-        </div>
-        <div className="actions">
-          <button type="button" className="action" onClick={() => nav({ name: "send" })} data-testid="go-send"><span><Icon name="arrowUpRight" size={18} /></span>Send</button>
-          <button type="button" className="action" onClick={() => nav({ name: "receive" })} data-testid="go-receive"><span><Icon name="arrowDownLeft" size={18} /></span>Receive</button>
-          <button type="button" className="action" onClick={() => nav({ name: "connect" })} data-testid="go-connect"><span><Icon name="link" size={18} /></span>Connect</button>
-          <button type="button" className="action" onClick={() => nav({ name: "backup" })} data-testid="go-backup"><span><Icon name="shield" size={18} /></span>Backup</button>
+        <div className="bc-foot">
+          <span className="bc-holder">{view?.label ?? "PQ Account"}</span>
+          <span className="bc-addr-group">
+            <span className="mono bc-addr" title={view?.address}>{view ? shortAddress(view.address) : "…"}</span>
+            {view && <CopyButton value={view.address} compact label="Copy address" />}
+          </span>
         </div>
       </section>
 
-      {/* Compact inline status strip for non-critical action items (full details in Notification Center) */}
+      {/* 3-Column Dark Rounded Action Tiles */}
+      <div className="actions-grid">
+        <button type="button" className="action-tile" onClick={() => nav({ name: "send" })} data-testid="go-send">
+          <span className="action-disc"><Icon name="send" size={16} /></span>
+          <span>Send</span>
+        </button>
+        <button type="button" className="action-tile" onClick={() => nav({ name: "receive" })} data-testid="go-receive">
+          <span className="action-disc"><Icon name="receive" size={16} /></span>
+          <span>Receive</span>
+        </button>
+        <button type="button" className="action-tile" onClick={() => nav({ name: "connect" })} data-testid="go-connect">
+          <span className="action-disc"><Icon name="link" size={16} /></span>
+          <span>Connect</span>
+        </button>
+      </div>
+
+      {/* Compact inline status strip for non-critical action items */}
       {!state.backupDone && (
         <button type="button" className="status-strip warn" onClick={() => nav({ name: "backup" })} data-testid="backup-strip">
           <Icon name="shield" size={15} />
@@ -113,14 +182,14 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </button>
       )}
 
-      {/* Tokens */}
-      <section className="card tight stack-sm" data-testid="tokens-card">
-        <div className="row">
-          <span className="eyebrow">Assets</span>
-          <button type="button" className="link" onClick={() => { setAddingToken((x) => !x); setTokenErr(null); }} data-testid="token-add-open">{addingToken ? "Close" : "+ Add token"}</button>
+      {/* Tokens section */}
+      <section className="section-block" data-testid="tokens-card">
+        <div className="section-head">
+          <h3>Tokens</h3>
+          <button type="button" className="link accent-link" onClick={() => { setAddingToken((x) => !x); setTokenErr(null); }} data-testid="token-add-open">{addingToken ? "Close" : "+ Add"}</button>
         </div>
         {addingToken && (
-          <form className="inline-form stack-sm" onSubmit={async (e: FormEvent) => {
+          <form className="card tight inline-form stack-sm" onSubmit={async (e: FormEvent) => {
             e.preventDefault();
             if (!tokenAddr.trim() || tokenBusy) return;
             setTokenBusy(true); setTokenErr(null);
@@ -141,7 +210,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
           {(tokens ? [...tokens].sort((a, b) => (BigInt(b.balanceRaw ?? "0") > 0n ? 1 : 0) - (BigInt(a.balanceRaw ?? "0") > 0n ? 1 : 0)) : []).map((t) => (
             <div className="token-row" key={t.address} data-testid="token-row">
               <span className="token-left">
-                <span className="token-badge">{t.symbol.slice(0, 2)}</span>
+                <TokenIcon symbol={t.symbol} size={34} />
                 <span className="token-meta">
                   <strong className="token-sym">{t.symbol}</strong>
                   <span className="micro">{t.name}</span>
@@ -157,9 +226,43 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               </span>
             </div>
           ))}
-          {!tokens && <span className="micro">Loading assets…</span>}
+          {!tokens && <span className="micro">Loading tokens…</span>}
         </div>
       </section>
+
+      {/* History preview section */}
+      {recent && recent.length > 0 && (
+        <section className="section-block" data-testid="home-history">
+          <div className="section-head">
+            <h3>History</h3>
+            <button type="button" className="link accent-link" onClick={() => nav({ name: "activity" })} data-testid="home-see-all">See All</button>
+          </div>
+          <div className="history-preview">
+            {recent.map((it, idx) => {
+              const ic = ACT_ICONS[it.kind] ?? { icon: "code" as IconName, cls: "contract" };
+              const amt = previewAmount(it);
+              const sym = it.symbol ?? (it.kind === "send" || it.kind === "receive" ? "QMS" : null);
+              return (
+                <button type="button" className="hist-row" key={`${it.txHash ?? it.userOpHash ?? idx}:${it.at}`} onClick={() => nav({ name: "activity" })}>
+                  {sym ? (
+                    <span className="act-token-wrap">
+                      <TokenIcon symbol={sym} size={34} />
+                      <span className={"act-mini-badge " + ic.cls}><Icon name={ic.icon} size={10} /></span>
+                    </span>
+                  ) : (
+                    <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={15} /></span>
+                  )}
+                  <span className="hist-main">
+                    <strong>{it.kind === "receive" && it.via === "swap" ? "Swap Received" : (ACTIVITY_LABELS[it.kind] ?? "Transaction")}</strong>
+                    <span className="micro">{shortDate(it.at)}</span>
+                  </span>
+                  {amt.text && <span className={"hist-amt mono " + amt.tone}>{amt.text}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Daily limit */}
       {status && (
@@ -211,13 +314,16 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </section>
       )}
 
-      {/* One-time keys */}
+      {/* One-time keys & Backup */}
       <section className="card leaf-card" data-testid="leaf-card">
         {leaf ? <LeafRing used={leaf.used} total={leaf.total} /> : <span className="skeleton ring-skel" />}
         <div className="leaf-copy">
           <strong>Post-quantum signing keys</strong>
           <p className="micro">{leaf ? `${leaf.remaining} one-time signatures left.` : "Checking…"}</p>
-          <button type="button" className="link" onClick={() => nav({ name: "rotation" })} data-testid="open-rotation">Manage key rotation →</button>
+          <div className="leaf-links">
+            <button type="button" className="link" onClick={() => nav({ name: "rotation" })} data-testid="open-rotation">Manage rotation →</button>
+            <button type="button" className="link muted-link" onClick={() => nav({ name: "backup" })} data-testid="go-backup">Backup</button>
+          </div>
         </div>
       </section>
     </div>

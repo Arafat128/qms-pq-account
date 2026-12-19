@@ -4,6 +4,7 @@ import { txUrl } from "../../../shared/constants";
 import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
+import { TokenIcon } from "../../components/TokenIcon";
 import { AddressBlock, Button, CopyButton, Notice, Row } from "../../components/ui";
 import { useNow, useSlowAfter } from "../../hooks";
 import type { Nav } from "../PopupApp";
@@ -12,7 +13,7 @@ import { fundsNotice, LOOKALIKE_WARNING } from "../../copy";
 function ScreenHead({ title, onBack }: { title: string; onBack: () => void }) {
   return (
     <div className="screen-head">
-      <button type="button" className="icon-btn" onClick={onBack} aria-label="Back"><Icon name="back" /></button>
+      <button type="button" className="back-btn" onClick={onBack} aria-label="Back"><Icon name="back" size={17} /></button>
       <h2>{title}</h2>
     </div>
   );
@@ -73,9 +74,11 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
     <form className="screen stack" onSubmit={submit}>
       <ScreenHead title="Send QMS" onBack={() => nav({ name: "home" })} />
       <div className="from-card">
-        <span className="eyebrow">From</span>
-        <strong>{view?.label ?? "…"}</strong>
-        <span className="muted mono">{view?.balanceWei ? `${formatUnits(BigInt(view.balanceWei), 6)} QMS available` : ""}</span>
+        <TokenIcon symbol="QMS" size={36} />
+        <div className="from-meta">
+          <strong>{view?.label ?? "…"}</strong>
+          <span className="muted mono">{view?.balanceWei ? `${formatUnits(BigInt(view.balanceWei), 6)} QMS available` : "QMS Testnet 2"}</span>
+        </div>
       </div>
       <label className="field">
         <span className="field-label">Recipient address</span>
@@ -85,9 +88,9 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "" 
       </label>
       <label className="field">
         <span className="field-label">Amount</span>
-        <span className="input-wrap">
+        <span className="input-wrap amount-box">
           <input className="amount" value={amount} onChange={(e) => setAmount(e.target.value.replace(",", "."))} placeholder="0.00" inputMode="decimal" autoComplete="off" data-testid="send-amount" />
-          <span className="suffix">QMS</span>
+          <span className="suffix token-pill"><TokenIcon symbol="QMS" size={18} />QMS</span>
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
       </label>
@@ -135,7 +138,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
     <div className="screen stack">
       <ScreenHead title="Review transaction" onBack={() => nav({ name: "send", to, amount })} />
       <div className="review-amount">
-        <span className="eyebrow">You send</span>
+        <div className="review-token-head"><TokenIcon symbol="QMS" size={26} /><span className="eyebrow">You send</span></div>
         <div className="big-amt" data-testid="review-amount">{formatUnits(BigInt(review.valueWei), 18)}<span className="unit">QMS</span></div>
       </div>
       <div className="card tight">
