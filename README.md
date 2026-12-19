@@ -8,7 +8,7 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 ## Key Features
 
-- **Post-Quantum Smart Accounts (ERC-4337 v0.7):** Counterfactual deployment through `PQAccountV2.1` (`PQAccountFactory`) with canonical EntryPoint v0.7 and on-chain LMS-SHA256 signature verification well below the 500k ERC-7562 verification gas cap.
+- **Post-Quantum Smart Accounts (ERC-4337 v0.7):** Counterfactual deployment through `PQAccountV2.2` (`PQAccountFactory`) with canonical EntryPoint v0.7 and on-chain LMS-SHA256 signature verification well below the 500k ERC-7562 verification gas cap.
 - **One-Time-Key Safety & Automated Key Rotation:** Crash-safe leaf reservation prevents one-time signature reuse; foreign-signer detection pauses ordinary sends if another device or install uses a key slot; delayed key rotation protects against key compromise.
 - **On-Chain Daily Spending Limit:** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases).
 - **dApp & WalletConnect v2 Support:** Connect to Web3 dApps via injected EIP-1193 provider or WalletConnect v2 pairing with human-readable ERC-20 approve/transfer decoding and full address verification.
@@ -76,7 +76,7 @@ forge test
 ### 4. Bundler Tests
 
 ```bash
-cd bundler/public
+cd bundler
 npm test
 ```
 
@@ -89,10 +89,10 @@ All contracts are verified on [QMS Testnet Explorer](https://testnet.qmsscan.io)
 | Contract | Address |
 | --- | --- |
 | EntryPoint v0.7 (canonical) | [`0x0000000071727De22E5E9d8BAf0edAc6f37da032`](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
-| PQAccountV2.1 Factory (recommended) | [`0xE20D32B19767642988a5994EC2c72aC6C98d5D8a`](https://testnet.qmsscan.io/address/0xE20D32B19767642988a5994EC2c72aC6C98d5D8a) |
+| PQAccountV2.2 Factory (recommended) | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
 | LMSVerifierHarness | [`0x935f540305094f125078bc0d2dbf5681e67b0eda`](https://testnet.qmsscan.io/address/0x935f540305094f125078bc0d2dbf5681e67b0eda) |
 
-> **Version note:** Always create accounts with the **PQAccountV2.1** factory (`0xE20D32B19767642988a5994EC2c72aC6C98d5D8a`). Earlier V1 and V2.0 factories are deprecated; migrate any remaining funds to a V2.1 account.
+> **Version note:** Always create accounts with the **PQAccountV2.2** factory (`0xc0e3F6e65979466694C74e10A09019a3279ded21`). Earlier V1, V2.0, and V2.1 factories are deprecated; migrate any remaining funds to a V2.2 account.
 
 ---
 

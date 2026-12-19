@@ -242,6 +242,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               const ic = ACT_ICONS[it.kind] ?? { icon: "code" as IconName, cls: "contract" };
               const amt = previewAmount(it);
               const sym = it.symbol ?? (it.kind === "send" || it.kind === "receive" ? "QMS" : null);
+              const statusLabel = it.status === "pending" ? "Pending" : it.status === "reverted" ? "Failed" : null;
               return (
                 <button type="button" className="hist-row" key={`${it.txHash ?? it.userOpHash ?? idx}:${it.at}`} onClick={() => nav({ name: "activity" })}>
                   {sym ? (
@@ -253,7 +254,10 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
                     <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={15} /></span>
                   )}
                   <span className="hist-main">
-                    <strong>{it.kind === "receive" && it.via === "swap" ? "Swap Received" : (ACTIVITY_LABELS[it.kind] ?? "Transaction")}</strong>
+                    <span className="act-title-row">
+                      <strong>{it.kind === "receive" && it.via === "swap" ? "Swap Received" : (ACTIVITY_LABELS[it.kind] ?? "Transaction")}</strong>
+                      {statusLabel && <span className={"status-pill " + (it.status === "reverted" ? "fail" : "pend")}>{statusLabel}</span>}
+                    </span>
                     <span className="micro">{shortDate(it.at)}</span>
                   </span>
                   {amt.text && <span className={"hist-amt mono " + amt.tone}>{amt.text}</span>}
