@@ -64,7 +64,13 @@ export function ConnectedSites({ nav, mode = "all" }: { nav: Nav; mode?: "all" |
     if (!uriCheck?.ok || busy) return;
     setBusy("pair");
     setError(null);
-    const started = beginWcPairing(v?.walletConnect ?? []);
+    // Snapshot the sessions that exist now; if the list never loaded (or failed), fetch it first so an
+    // existing session is never mistaken for the newly approved one.
+    let existing = v?.walletConnect;
+    if (!existing) {
+      try { existing = (await api({ type: "listConnections" })).walletConnect; } catch { existing = undefined; }
+    }
+    const started = existing ? beginWcPairing(existing) : { ...INITIAL_WC_FLOW };
     setWcFlow(started);
     try {
       await api({ type: "wcPair", uri: link });

@@ -246,9 +246,33 @@ function mergeActivity(own: ActivityItem[], incoming: IncomingItem[], tokens: To
   return [...own, ...received].sort((a, b) => b.at - a.at).slice(0, ACTIVITY_LIMIT);
 }
 
+// Serializes every read-modify-write of an account's activity list, so enrichment cannot overwrite a newly recorded item.
+let activityWrites: Promise<unknown> = Promise.resolve();
+function withActivityWrites<T>(fn: () => Promise<T>): Promise<T> {
+  const run = activityWrites.then(fn, fn);
+  activityWrites = run.catch(() => undefined);
+  return run;
+}
+
 async function recordActivity(accountId: string, item: ActivityItem) {
-  const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
-  await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
+  await withActivityWrites(async () => {
+    const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
+    await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
+  });
+}
+
+const USEROP_EVENT_TOPIC = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
+/** Logs emitted while this UserOp executed: after the previous UserOperationEvent, up to its own. Null if not found. */
+function ownUserOpLogs(logs: ReceiptLogLike[], userOpHash: string | null): { logs: ReceiptLogLike[]; success: boolean | null } | null {
+  if (!userOpHash || !Array.isArray(logs)) return null;
+  const isUoe = (l: ReceiptLogLike | null) => !!l && Array.isArray(l.topics) && l.topics[0]?.toLowerCase() === USEROP_EVENT_TOPIC;
+  const end = logs.findIndex((l) => isUoe(l) && l.topics?.[1]?.toLowerCase() === userOpHash.toLowerCase());
+  if (end < 0) return null;
+  let start = 0;
+  for (let i = end - 1; i >= 0; i--) if (isUoe(logs[i]!)) { start = i + 1; break; }
+  const d = logs[end]!.data;
+  const success = typeof d === "string" && /^0x[0-9a-fA-F]{128,}$/.test(d) ? BigInt("0x" + d.slice(66, 130)) !== 0n : null;
+  return { logs: logs.slice(start, end).filter((l) => !!l), success };
 }
 
 const enrichRuns = new Map<string, Promise<void>>();
@@ -269,16 +293,20 @@ function enrichLegacyActivity(id: string, address: string): Promise<void> {
         const receipt = await rpc.call<{ logs?: ReceiptLogLike[]; status?: string } | null>("eth_getTransactionReceipt", [it.txHash]);
         if (!receipt) continue;
         const val = /^\d+$/.test(it.valueWei) ? BigInt(it.valueWei) : 0n;
-        const cls = classifyFromLogs(receipt.logs ?? [], address, tokens, it.to, val);
-        const status = receipt.status === "0x0" ? "reverted" as const : it.status;
+        const own = ownUserOpLogs(receipt.logs ?? [], it.userOpHash);
+        const cls = classifyFromLogs(own ? own.logs : (receipt.logs ?? []), address, tokens, it.to, val);
+        const status = receipt.status === "0x0" || own?.success === false ? "reverted" as const : it.status;
         byHash.set(it.txHash, { ...(cls ?? {}), status, classified: true });
         changed = true;
       } catch { /* ignore transient RPC errors */ }
     }
     if (!changed || core.isLocked()) return;
-    const latest = await readSealed<ActivityItem[]>(activityKey(id), []);
-    const updated = latest.map((it) => (it.txHash && byHash.has(it.txHash) ? { ...it, ...byHash.get(it.txHash)! } : it));
-    await core.putAppData(activityKey(id), JSON.stringify(updated));
+    await withActivityWrites(async () => {
+      if (core.isLocked()) return;
+      const latest = await readSealed<ActivityItem[]>(activityKey(id), []);
+      const updated = latest.map((it) => (it.txHash && byHash.has(it.txHash) ? { ...it, ...byHash.get(it.txHash)! } : it));
+      await core.putAppData(activityKey(id), JSON.stringify(updated));
+    });
   })().catch(() => undefined).finally(() => { enrichRuns.delete(id); });
   enrichRuns.set(id, run);
   return run;
