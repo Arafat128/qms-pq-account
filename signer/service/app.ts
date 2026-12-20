@@ -144,7 +144,10 @@ export function createSignerApp(opts: AppOptions) {
         }
         try { return json(res, 200, await wallet.send(c.req)); }
         catch (e) {
-          spend.release(c.valueWei);
+          // PQWallet throws these only after eth_sendUserOperation accepted the op, so it may still be included:
+          // keep the reservation counted against the session cap instead of releasing it.
+          const msg = e instanceof Error ? e.message : String(e);
+          if (!/no receipt yet|may still be pending|unexpected userOpHash/.test(msg)) spend.release(c.valueWei);
           console.error("send failed:", e);
           return json(res, 400, { error: publicError(e) });
         }

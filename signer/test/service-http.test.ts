@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createSignerApp, type DemoWallet } from "../service/app.ts";
-import { SlidingWindowLimiter } from "../service/guard.ts";
+import { SessionSpend, SlidingWindowLimiter } from "../service/guard.ts";
 
 const TOKEN = "c".repeat(64);
 const TO = "0x" + "22".repeat(20);
@@ -100,5 +100,72 @@ describe("signer service over HTTP (stub wallet, no keystore)", () => {
   it("refuses to build the app for a non-testnet chain", () => {
     const wallet: DemoWallet = { cfg: { chainId: 1 }, status: async () => ({}), history: () => [], send: async () => ({}) };
     assert.throws(() => createSignerApp({ wallet }), /testnet-only/);
+  });
+});
+
+describe("session spend cap vs. submitted-but-unconfirmed sends", () => {
+  let dir: string;
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), "pq-unc-"));
+    mkdirSync(join(dir, "dist"));
+    writeFileSync(join(dir, "dist", "index.html"), "<html><head></head></html>");
+  });
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  async function start(sendImpl: () => Promise<unknown>) {
+    const spend = new SessionSpend();
+    const calls: unknown[] = [];
+    const wallet: DemoWallet = {
+      cfg: { chainId: 19480 },
+      status: async () => ({}),
+      history: () => [],
+      send: async (r) => { calls.push(r); return sendImpl(); },
+    };
+    const server = createSignerApp({ wallet, staticDir: join(dir, "dist"), port: 8790, token: TOKEN, spend, limiter: new SlidingWindowLimiter(1000, 60_000) });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const base = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    const send = async (amountQms: string) => {
+      const r = await fetch(base + "/api/send", {
+        method: "POST",
+        headers: { origin, "content-type": "application/json", "x-signer-token": TOKEN },
+        body: JSON.stringify({ confirm: true, chainId: 19480, kind: "transfer", to: TO, amountQms }),
+      });
+      return r.status;
+    };
+    return { server, spend, calls, send };
+  }
+  const CAP = 50_000_000_000_000_000n;
+
+  it("'no receipt yet' (submitted, may still be included) keeps the reservation", async () => {
+    let mode = "noreceipt";
+    const s = await start(async () => { if (mode === "noreceipt") throw new Error("no receipt yet for 0xabc; it may still be pending"); return { success: true }; });
+    try {
+      for (let i = 0; i < 5; i++) assert.equal(await s.send("0.01"), 400);
+      assert.equal(s.spend.spentWei, CAP, "5 submitted 0.01 transfers must still count against the 0.05 cap");
+      mode = "ok";
+      const before = s.calls.length;
+      assert.equal(await s.send("0.01"), 403, "cap must refuse a further transfer");
+      assert.equal(s.calls.length, before, "wallet.send must not be called past the cap");
+    } finally { s.server.close(); }
+  });
+
+  it("'bundler returned an unexpected userOpHash' keeps the reservation", async () => {
+    const s = await start(async () => { throw new Error("bundler returned an unexpected userOpHash"); });
+    try {
+      assert.equal(await s.send("0.01"), 400);
+      assert.equal(s.spend.spentWei, 10_000_000_000_000_000n);
+    } finally { s.server.close(); }
+  });
+
+  it("a failure before submission (bundler offline) still releases the reservation", async () => {
+    let mode = "offline";
+    const s = await start(async () => { if (mode === "offline") throw new Error("fetch failed"); return { success: true }; });
+    try {
+      for (let i = 0; i < 5; i++) assert.equal(await s.send("0.01"), 400);
+      assert.equal(s.spend.spentWei, 0n);
+      mode = "ok";
+      for (let i = 0; i < 5; i++) assert.equal(await s.send("0.01"), 200);
+      assert.equal(await s.send("0.001"), 403);
+    } finally { s.server.close(); }
   });
 });
