@@ -14,6 +14,14 @@ interface Bench {
 }
 type Phase = { kind: "idle" } | { kind: "sending" } | { kind: "done"; op: Op } | { kind: "error"; message: string };
 
+async function signerToken(): Promise<string> {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="signer-token"]');
+  if (meta?.content) return meta.content;
+  const r = await fetch("/api/session");
+  if (!r.ok) throw new Error("Could not start a signer session. Reload the app.");
+  return (await r.json()).token as string;
+}
+
 const short = (h: string, n = 6) => `${h.slice(0, n + 2)}…${h.slice(-4)}`;
 const fmt = (n?: number) => (n === undefined ? "—" : n.toLocaleString("en-US"));
 const qms = (s: string) => Number(s).toLocaleString("en-US", { maximumFractionDigits: 6 });
@@ -46,9 +54,13 @@ export function App() {
     e.preventDefault();
     setPhase({ kind: "sending" });
     try {
+      const token = await signerToken();
+      const chainId = status?.chainId ?? 19480;
       const r = await fetch("/api/send", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(mode === "transfer" ? { kind: "transfer", to, amount } : { kind: "noop" }),
+        method: "POST", headers: { "content-type": "application/json", "x-signer-token": token },
+        body: JSON.stringify(mode === "transfer"
+          ? { kind: "transfer", to, amountQms: amount, chainId, confirm: true }
+          : { kind: "noop", chainId, confirm: true }),
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "Send failed.");
@@ -178,7 +190,7 @@ export function App() {
         </table>
       </section>
 
-      <footer>Testnet only. Test QMS has no value.</footer>
+      <footer>Testnet only. Test QMS has no value. Each send must be confirmed here; this demo session stops after 0.05 QMS of transfers in total.</footer>
     </div>
   );
 }

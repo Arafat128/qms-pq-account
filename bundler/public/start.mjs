@@ -1,5 +1,7 @@
+// Starts the hardened public proxy on PORT (all interfaces, as required by the hosting platform) and Pimlico Alto on
+// 127.0.0.1:ALTO_INTERNAL_PORT only (loopback.mjs rewrites Alto's wildcard bind), so Alto is never reachable directly.
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createProxyServer } from "./proxy.mjs";
 
 const publicPort = Number(process.env.PORT || 4337);
@@ -24,7 +26,8 @@ delete childEnv.BUNDLER_EXECUTOR_PRIVATE_KEY;
 childEnv.ALTO_EXECUTOR_PRIVATE_KEYS = executorKey;
 childEnv.ALTO_UTILITY_PRIVATE_KEY = (process.env.ALTO_UTILITY_PRIVATE_KEY || executorKey).trim();
 
-const alto = spawn(process.execPath, [altoBinPath, "--config", configPath, "--port", String(internalPort)], {
+const loopbackPreload = pathToFileURL(fileURLToPath(new URL("../loopback.mjs", import.meta.url))).href;
+const alto = spawn(process.execPath, ["--import", loopbackPreload, altoBinPath, "--config", configPath, "--port", String(internalPort)], {
   env: childEnv,
   stdio: "inherit",
 });

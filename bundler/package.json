@@ -3,9 +3,9 @@
   "private": true,
   "description": "Pimlico Alto ERC-4337 bundler configured for QMS Testnet 2",
   "scripts": {
-    "start": "alto --config alto.config.json",
+    "start": "node --import ./loopback.mjs ./node_modules/@pimlico/alto/esm/cli/alto.js --config alto.config.json",
     "start:public": "node public/start.mjs",
-    "test": "node --test public/proxy.test.mjs"
+    "test": "node --test public/proxy.test.mjs public/loopback.test.mjs"
   },
   "dependencies": { "@pimlico/alto": "0.0.21" }
 }

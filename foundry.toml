@@ -9,9 +9,9 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 1000000
 via_ir = false
-# ffi: tests call the TypeScript LMS signer through vm.ffi so on-chain verification is checked against
-# real signatures. Only run forge test on code you trust; ffi executes local commands.
-ffi = true
+# ffi stays off by default: vm.ffi lets tests execute local commands. The signing tests need it, so they run
+# under the opt-in "ffi" profile below: FOUNDRY_PROFILE=ffi forge test
+ffi = false
 remappings = ["account-abstraction/=lib/account-abstraction/contracts/", "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/", "forge-std/=lib/forge-std/src/"]
 fs_permissions = [{ access = "read", path = "./test/fixtures" }, { access = "read-write", path = "./gas-report" }]
 
@@ -20,3 +20,8 @@ qms_testnet = "https://rpc.testnet.qms.finance"
 
 [lint]
 lint_on_build = false
+
+# Opt-in profile for the tests that sign through the TypeScript LMS signer via vm.ffi.
+# Run only in an isolated runner with no wallet keys or deployment credentials: FOUNDRY_PROFILE=ffi forge test
+[profile.ffi]
+ffi = true

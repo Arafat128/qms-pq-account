@@ -57,9 +57,9 @@ export function Accounts({ onChange }: { onChange: () => void }) {
             <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={32} placeholder="e.g. Savings" autoFocus data-testid="new-account-label" />
           </label>
           <label className="field">
-            <span className="field-label">Daily sending limit (QMS)</span>
+            <span className="field-label" data-testid="new-account-limit-label">Daily sending limit (QMS, native QMS only)</span>
             <input className="mono" value={limit} onChange={(e) => setLimit(e.target.value.replace(",", "."))} inputMode="decimal" data-testid="new-account-limit" />
-            <span className="micro">Built into the account's address. Raising it later takes the 48-hour security delay; lowering is instant.</span>
+            <span className="micro">Native QMS only: allowlisted targets and ERC-20 or NFT transfers are not capped. Built into the account's address. Raising it later takes the 48-hour security delay; lowering is instant.</span>
           </label>
           <div className="btn-row">
             <Button type="button" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>

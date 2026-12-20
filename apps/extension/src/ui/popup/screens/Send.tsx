@@ -176,7 +176,7 @@ export function Review({ review, nav, to, amount }: { review: ReviewView; nav: N
           This transaction also creates your smart account on chain, so the fee is higher than usual (about 4M gas). Later sends cost about 0.3M.
         </Notice>
       )}
-      {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today: {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
+      {review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today (native QMS only): {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
       {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button type="button" className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="btn-row">

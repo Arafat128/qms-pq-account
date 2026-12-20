@@ -1,11 +1,11 @@
 // Deploys PQAccountV2Factory and one PQAccountV2 on QMS Testnet 2, funds it, and sends one LMS-signed UserOp
-// through the local bundler. Idempotent: every step is recorded under V2_RECORD (default "v2") in the deployment
+// through the local bundler. Idempotent: every step is recorded under V2_RECORD (default "v2_2") in the deployment
 // file as soon as it lands, and a rerun skips what is already on chain. The account creation code embedded in the
 // factory is written to deployments/<V2_RECORD>-pqaccount-creation-code.json and checked against the factory's
 // own address prediction, so wallets can pin it.
 // Reads DEPLOYER_PRIVATE_KEY from the environment file (LIVE_ENV_FILE, default ../.env); never prints it.
 // Usage (from signer/): node scripts/v2-live.ts
-//   V2_RECORD=v2_1 V2_KEY=qms-testnet-v2_1 V2_FUND=0.01 node scripts/v2-live.ts
+//   V2_RECORD=v2_2 node scripts/v2-live.ts   (deprecated records v2 and v2_1 are refused)
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -25,9 +25,12 @@ const RPC = env.QMS_RPC_URL ?? "https://rpc.testnet.qms.finance";
 const BUNDLER = process.env.BUNDLER_URL ?? "http://127.0.0.1:4337";
 const DAILY_LIMIT = parseEther("0.05");
 const FUND = parseEther(process.env.V2_FUND ?? "0.03");
-const RECORD = process.env.V2_RECORD ?? "v2";
-if (!/^v2(_\d+)?$/.test(RECORD)) throw new Error("V2_RECORD must look like v2 or v2_1");
-const KEY_NAME = process.env.V2_KEY ?? "qms-testnet-v2";
+const RECORD = process.env.V2_RECORD ?? "v2_2";
+if (!/^v2(_\d+)?$/.test(RECORD)) throw new Error("V2_RECORD must look like v2_2");
+// Only the pinned, non-deprecated deployment may be created or funded by this script.
+const APPROVED_RECORD = "v2_2";
+if (RECORD !== APPROVED_RECORD) throw new Error("V2_RECORD=" + RECORD + " is deprecated or not approved; use " + APPROVED_RECORD);
+const KEY_NAME = process.env.V2_KEY ?? "qms-testnet-" + RECORD;
 const SALT = 0n;
 const VERIFICATION_GAS_LIMIT = 320_000n;
 const OUT = join(ROOT_DIR, "deployments", "qms-testnet.json");
@@ -54,6 +57,8 @@ function save(patch: Record<string, unknown>) {
   writeFileSync(OUT, JSON.stringify(d, null, 2) + "\n");
 }
 const v2 = () => doc()[RECORD] ?? {};
+if (doc_deprecated(RECORD)) throw new Error("deployment record " + RECORD + " is marked deprecated; use " + APPROVED_RECORD);
+function doc_deprecated(record: string): boolean { return Boolean(doc()[record]?.deprecated); }
 async function mined(hash: Hex) {
   const r = await pub.waitForTransactionReceipt({ hash, timeout: 180_000 });
   if (r.status !== "success") throw new Error("transaction reverted: " + hash);

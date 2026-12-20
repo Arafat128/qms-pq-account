@@ -10,11 +10,11 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 - **Post-Quantum Smart Accounts (ERC-4337 v0.7):** Counterfactual deployment through `PQAccountV2.2` (`PQAccountFactory`) with canonical EntryPoint v0.7 and on-chain LMS-SHA256 signature verification well below the 500k ERC-7562 verification gas cap.
 - **One-Time-Key Safety & Automated Key Rotation:** Crash-safe leaf reservation prevents one-time signature reuse; foreign-signer detection pauses ordinary sends if another device or install uses a key slot; delayed key rotation protects against key compromise.
-- **On-Chain Daily Spending Limit:** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases).
+- **On-Chain Daily Spending Limit (native QMS only):** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases). The limit caps native QMS sends only; sends to allowlisted targets and ERC-20 or NFT transfers are not capped by it.
 - **dApp & WalletConnect v2 Support:** Connect to Web3 dApps via injected EIP-1193 provider or WalletConnect v2 pairing with human-readable ERC-20 approve/transfer decoding and full address verification.
 - **Rich Activity History:** Automatically classifies and displays `Sent`, `Received`, `Swap`, `Liquidity Added`, `Liquidity Removed`, `Approval`, `Transfer`, `Contract Interaction`, and `Daily Limit` activity from calldata and receipt logs.
 - **Encrypted Local Vault & Recovery Backup:** Argon2id (64 MiB) + AES-256-GCM vault with mandatory encrypted backup file and 12-word recovery phrase, auto-lock idle timer, and per-account multi-wallet management.
-- **Live Public Bundler:** Runs Pimlico Alto 0.0.21 behind a hardened JSON-RPC proxy at `https://qms-pq-bundler.onrender.com` (strict 7-method allowlist, per-IP rate limiting, 64 KB body cap, no debug or metrics exposure).
+- **Live Public Bundler:** Runs Pimlico Alto 0.0.21 behind a hardened JSON-RPC proxy at `https://qms-pq-bundler.onrender.com` (strict 7-method allowlist, per-IP rate limiting, 64 KB body cap, no debug or metrics exposure). Alto itself always binds to `127.0.0.1` only; see **Bundler exposure** under Security Model & Notes.
 
 ---
 
@@ -70,8 +70,11 @@ For detailed extension architecture, end-to-end tests, and service-worker reload
 
 ```bash
 forge build
-forge test
+forge test                        # default profile: ffi disabled
+FOUNDRY_PROFILE=ffi forge test    # full suite, including tests that sign through the TypeScript LMS signer
 ```
+
+Most contract tests sign with the real TypeScript LMS signer through `vm.ffi`, which lets tests run local commands. FFI is therefore **off in the default profile** and enabled only in the opt-in `ffi` profile. Run `FOUNDRY_PROFILE=ffi forge test` only on code you trust, in an isolated runner that holds no wallet keys or deployment credentials.
 
 ### 4. Bundler Tests
 
@@ -92,7 +95,7 @@ All contracts are verified on [QMS Testnet Explorer](https://testnet.qmsscan.io)
 | PQAccountV2.2 Factory (recommended) | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
 | LMSVerifierHarness | [`0x935f540305094f125078bc0d2dbf5681e67b0eda`](https://testnet.qmsscan.io/address/0x935f540305094f125078bc0d2dbf5681e67b0eda) |
 
-> **Version note:** Always create accounts with the **PQAccountV2.2** factory (`0xc0e3F6e65979466694C74e10A09019a3279ded21`). Earlier V1, V2.0, and V2.1 factories are deprecated; migrate any remaining funds to a V2.2 account.
+> **Version note:** Always create accounts with the **PQAccountV2.2** factory (`0xc0e3F6e65979466694C74e10A09019a3279ded21`) on QMS Testnet 2 (chain ID `19480`). Earlier V1, V2.0, and V2.1 factories are deprecated; migrate any remaining funds to a V2.2 account. The wallet library pins this factory for every new account, and the deployment script refuses deprecated records. Before funding, verify the account's factory and bytecode against this address.
 
 ---
 
@@ -125,6 +128,8 @@ All contracts are verified on [QMS Testnet Explorer](https://testnet.qmsscan.io)
 - **Foreign-Signer Protection:** If a key slot is observed used on chain by a transaction the local wallet did not sign, ordinary sends are automatically paused until reviewed, while emergency key rotation remains available.
 - **Delayed Key Rotation:** Unrecognized key-rotation proposals trigger prominent security alerts and can be cancelled on chain before activation.
 - **Public Bundler Availability:** The default hosted bundler (`https://qms-pq-bundler.onrender.com`) runs on Render's free tier and sleeps after 15 minutes of inactivity (~30–60 s cold start on the first request after idle); the wallet automatically retries during wake-up, and custom bundler/RPC endpoints can be configured under **Settings → Advanced Settings**.
+- **Bundler Exposure:** Alto 0.0.21 runs with `safe-mode: false` because the public QMS RPC does not offer `debug_traceCall`. Simulation and gas checks still run, but they do not replace ERC-7562 validation tracing. Alto is therefore always started through `bundler/loopback.mjs`, which binds it to `127.0.0.1` only. The hosted endpoint exposes only the hardened proxy (`bundler/public/proxy.mjs`), which forwards to Alto over loopback. Never expose Alto's own port directly, and do not run it as a public shared-mempool bundler until tracing and safe mode are enabled and verified.
+- **Local Demo Signer:** The optional local demo signer service (`signer/service/`) is testnet-only and binds to `127.0.0.1`. Sending requires a per-session token issued to the served page, an explicit confirmation tied to the chain, recipient, and amount, at most 5 send requests per minute, a 0.01 QMS per-transfer cap, and a 0.05 QMS cumulative cap per service session. It is a demo, not a production signer.
 - **Testnet Software:** Designed for **QMS Testnet 2**. Treat a compromised signing key as an immediate cue to move assets to a fresh account and rotate keys. Full threat model and residual risks are documented in `docs/pqaccount-v2.md` and `apps/extension/README.md`.
 
 ---

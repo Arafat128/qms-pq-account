@@ -272,7 +272,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
       {status && (
         <section className="card tight stack-sm" data-testid="limit-card">
           <div className="row">
-            <span className="row-k">Daily limit</span>
+            <span className="row-k" data-testid="limit-label">Daily limit (native QMS only)</span>
             <span className="row-v mono limit-head">
               {formatUnits(BigInt(status.dailyLimitWei), 6)} QMS
               {status.deployed && !editingLimit && (
@@ -314,7 +314,8 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               </div>
             </form>
           )}
-          <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced on chain." : "Deploys with your first send. Editable once deployed."}</span>
+          <span className="micro" data-testid="limit-scope">Caps native QMS sends only. Sends to allowlisted targets and ERC-20 or NFT transfers are not capped by this limit.</span>
+            <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced on chain." : "Deploys with your first send. Editable once deployed."}</span>
         </section>
       )}
 
