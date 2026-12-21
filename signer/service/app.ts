@@ -9,7 +9,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { formatEther } from "viem";
-import { ROOT_DIR } from "../src/aa.ts";
+import { ROOT_DIR, isMaybeSubmitted } from "../src/aa.ts";
 import {
   SessionSpend, SlidingWindowLimiter, checkConfirmation, resolveStaticFile, tokenMatches, SESSION_SPEND_CAP, type SendRequest,
 } from "./guard.ts";
@@ -144,10 +144,11 @@ export function createSignerApp(opts: AppOptions) {
         }
         try { return json(res, 200, await wallet.send(c.req)); }
         catch (e) {
-          // PQWallet throws these only after eth_sendUserOperation accepted the op, so it may still be included:
-          // keep the reservation counted against the session cap instead of releasing it.
+          // If the op may already have been accepted by the bundler (PQWallet marks such errors, whatever their
+          // message: receipt timeout, unexpected hash, unreadable receipt, failed record write), or the message says
+          // so, keep the reservation counted against the session cap instead of releasing it.
           const msg = e instanceof Error ? e.message : String(e);
-          if (!/no receipt yet|may still be pending|unexpected userOpHash/.test(msg)) spend.release(c.valueWei);
+          if (!isMaybeSubmitted(e) && !/no receipt yet|may still be pending|unexpected userOpHash/.test(msg)) spend.release(c.valueWei);
           console.error("send failed:", e);
           return json(res, 400, { error: publicError(e) });
         }

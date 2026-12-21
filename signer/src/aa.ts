@@ -82,6 +82,14 @@ function dummySignature(q: number): Hex {
   return toHex(b);
 }
 
+/** Marks an error raised when a UserOp may already have been accepted by the bundler (submitted or outcome unknown). */
+export function markMaybeSubmitted(e: unknown): void {
+  if (e && typeof e === "object") { try { (e as { maybeSubmitted?: boolean }).maybeSubmitted = true; } catch { /* frozen */ } }
+}
+export function isMaybeSubmitted(e: unknown): boolean {
+  return !!e && typeof e === "object" && (e as { maybeSubmitted?: boolean }).maybeSubmitted === true;
+}
+
 export class PQWallet {
   readonly cfg: Config;
   readonly client: PublicClient;
@@ -178,8 +186,25 @@ export class PQWallet {
     const userOpHash = await this.client.readContract({ address: ENTRYPOINT, abi: EP_ABI, functionName: "getUserOpHash", args: [packed] });
     op.signature = toHex(this.ks.sign(q, Buffer.from(userOpHash.slice(2), "hex"), 256));
 
-    const sentHash = await rpc<Hex>(this.cfg.bundlerUrl, "eth_sendUserOperation", [op, ENTRYPOINT]);
-    if (sentHash.toLowerCase() !== userOpHash.toLowerCase()) throw new Error("bundler returned an unexpected userOpHash");
+    let sentHash: Hex;
+    try { sentHash = await rpc<Hex>(this.cfg.bundlerUrl, "eth_sendUserOperation", [op, ENTRYPOINT]); }
+    catch (e) {
+      // The bundler answered with a JSON-RPC error, so it rejected the op: not submitted.
+      // Any other failure (connection dropped, unreadable response) leaves the outcome unknown: the op may be in the mempool.
+      const code = (e as { cause?: { code?: string } })?.cause?.code;
+      const neverConnected = code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN";
+      const rejected = e instanceof Error && e.message.startsWith("eth_sendUserOperation: ");
+      if (!neverConnected && !rejected) markMaybeSubmitted(e);
+      throw e;
+    }
+    // From here on the bundler has accepted the op, so every later failure happens after submission.
+    try {
+      return await this.confirmNow(to, value, q, userOpHash, sentHash, label);
+    } catch (e) { markMaybeSubmitted(e); throw e; }
+  }
+
+  private async confirmNow(to: Address, value: bigint, q: number, userOpHash: Hex, sentHash: Hex, label: string): Promise<OpRecord> {
+    if (typeof sentHash !== "string" || sentHash.toLowerCase() !== userOpHash.toLowerCase()) throw new Error("bundler returned an unexpected userOpHash");
 
     const deadline = Date.now() + 180_000;
     let rcpt: any = null;
