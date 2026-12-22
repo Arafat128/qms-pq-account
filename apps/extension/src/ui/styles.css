@@ -478,7 +478,8 @@ body {
 
 /* ---------- Content & Spacing ---------- */
 .content {
-  padding: 8px 14px 86px;
+  /* Floating tab bar is 10px + 54px + 12px; extra clearance keeps the last Home card fully visible. */
+  padding: 8px 14px 108px;
 }
 .content.approval-content { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .stack { gap: 12px; }
@@ -711,7 +712,7 @@ body {
   flex: none;
   border-radius: 50%;
 }
-.token-list, .history-preview {
+.token-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -732,34 +733,6 @@ body {
 .token-right { display: flex; align-items: center; gap: 8px; flex: none; }
 .token-bal { font-size: 13px; font-weight: 600; color: #ffffff; font-variant-numeric: tabular-nums; }
 .sm-btn { width: 26px; height: 26px; border-radius: 8px; }
-
-.hist-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  color: #ffffff;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-.hist-row:hover { background: var(--panel2); border-color: rgba(0, 212, 216, 0.3); }
-.hist-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  line-height: 1.25;
-}
-.hist-main strong { font-size: 13px; font-weight: 650; color: #ffffff; }
-.hist-amt { font-size: 12.5px; font-weight: 650; flex: none; font-variant-numeric: tabular-nums; }
-.hist-amt.in { color: var(--ok); }
-.hist-amt.out { color: var(--err); }
-.hist-amt.accent { color: var(--cyan); }
 
 /* ---------- Floating White Pill Bottom Navigation Bar (Digital Bank signature) ---------- */
 .tabbar-dock {
