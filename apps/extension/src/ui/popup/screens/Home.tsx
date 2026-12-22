@@ -1,65 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { urgencyOf, type AccountView, type ActivityItem, type StateView, type TokenBalanceView } from "../../../shared/messages";
-import { ACTIVITY_LABELS, type ActivityKind } from "../../../shared/txClassify";
+import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } from "../../../shared/messages";
 import { api, errorText } from "../../api";
 import { foreignSlotsText, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
-import { Icon, type IconName } from "../../components/Icon";
+import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
-
-const ACT_ICONS: Record<ActivityKind, { icon: IconName; cls: string }> = {
-  send: { icon: "arrowUpRight", cls: "send" },
-  receive: { icon: "arrowDownLeft", cls: "receive" },
-  swap: { icon: "swap", cls: "swap" },
-  "liquidity-add": { icon: "droplet", cls: "liq-add" },
-  "liquidity-remove": { icon: "dropletMinus", cls: "liq-rem" },
-  approval: { icon: "shieldCheck", cls: "approval" },
-  transfer: { icon: "arrowUpRight", cls: "send" },
-  contract: { icon: "code", cls: "contract" },
-  "daily-limit": { icon: "sliders", cls: "rotation" },
-  rotation: { icon: "refresh", cls: "rotation" },
-  "rotation-proposed": { icon: "refresh", cls: "rotation" },
-  "rotation-cancelled": { icon: "refresh", cls: "rotation" },
-};
-
-function shortDate(ts: number): string {
-  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 60) return "just now";
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  return new Date(ts).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-}
-
-function previewAmount(it: ActivityItem): { text: string; tone: "in" | "out" | "accent" } {
-  if (it.kind === "receive") {
-    const sym = it.symbol ?? "QMS";
-    const val = it.decimals === null ? it.valueWei : formatUnits(BigInt(it.valueWei), Math.min(4, it.decimals ?? 18), it.decimals ?? 18);
-    return { text: `+${val} ${sym}`, tone: "in" };
-  }
-  if (it.kind === "approval") {
-    const sym = it.symbol ?? "Token";
-    return { text: it.unlimited ? `Max ${sym}` : sym, tone: "accent" };
-  }
-  if (it.kind === "transfer" && it.tokenAmount) {
-    const sym = it.symbol ?? "tokens";
-    const val = it.decimals === null || it.decimals === undefined
-      ? it.tokenAmount
-      : formatUnits(BigInt(it.tokenAmount), Math.min(4, it.decimals), it.decimals);
-    return { text: `-${val} ${sym}`, tone: "out" };
-  }
-  const wei = /^\d+$/.test(it.valueWei) ? BigInt(it.valueWei) : 0n;
-  if (wei > 0n) return { text: `-${formatUnits(wei, 4)} QMS`, tone: "out" };
-  if (it.kind === "swap" || it.kind === "liquidity-add" || it.kind === "liquidity-remove") {
-    return { text: it.method ?? ACTIVITY_LABELS[it.kind], tone: "accent" };
-  }
-  if (it.kind === "send") return { text: "-0 QMS", tone: "out" };
-  return { text: "", tone: "accent" };
-}
 
 export function Home({ view, state, nav }: { view: AccountView | null; state: StateView; nav: Nav }) {
   const leaf = view?.leaf;
@@ -68,7 +16,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   const [foreign, setForeign] = useState<number[]>([]);
   const [pausedOther, setPausedOther] = useState(false);
   const [tokens, setTokens] = useState<TokenBalanceView[] | null>(null);
-  const [recent, setRecent] = useState<ActivityItem[] | null>(null);
   const [addingToken, setAddingToken] = useState(false);
   const [tokenAddr, setTokenAddr] = useState("");
   const [tokenErr, setTokenErr] = useState<string | null>(null);
@@ -81,9 +28,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
     api({ type: "listTokenBalances" }).then(setTokens, () => undefined);
   }, []);
   useEffect(() => { setTokens(null); loadTokens(); }, [view?.id, loadTokens]);
-  useEffect(() => {
-    api({ type: "getActivity" }).then((r) => setRecent(r.slice(0, 3)), () => setRecent([]));
-  }, [view?.id]);
   useEffect(() => {
     const load = () => api({ type: "getForeignLeafAlert" }).then((a) => setForeign(a.flagged), () => undefined);
     const loadOther = () => api({ type: "getForeignLeafAlert" }).then((a) => setPausedOther(a.flagged.length === 0 && (a.unverified.length > 0 || a.rpcDisagreement)), () => undefined);
@@ -230,44 +174,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </div>
       </section>
 
-      {/* History preview section */}
-      {recent && recent.length > 0 && (
-        <section className="section-block" data-testid="home-history">
-          <div className="section-head">
-            <h3>History</h3>
-            <button type="button" className="link accent-link" onClick={() => nav({ name: "activity" })} data-testid="home-see-all">See All</button>
-          </div>
-          <div className="history-preview">
-            {recent.map((it, idx) => {
-              const ic = ACT_ICONS[it.kind] ?? { icon: "code" as IconName, cls: "contract" };
-              const amt = previewAmount(it);
-              const sym = it.symbol ?? (it.kind === "send" || it.kind === "receive" ? "QMS" : null);
-              const statusLabel = it.status === "pending" ? "Pending" : it.status === "reverted" ? "Failed" : null;
-              return (
-                <button type="button" className="hist-row" key={`${it.txHash ?? it.userOpHash ?? idx}:${it.at}`} onClick={() => nav({ name: "activity" })}>
-                  {sym ? (
-                    <span className="act-token-wrap">
-                      <TokenIcon symbol={sym} size={34} />
-                      <span className={"act-mini-badge " + ic.cls}><Icon name={ic.icon} size={10} /></span>
-                    </span>
-                  ) : (
-                    <span className={"act-icon " + ic.cls}><Icon name={ic.icon} size={15} /></span>
-                  )}
-                  <span className="hist-main">
-                    <span className="act-title-row">
-                      <strong>{it.kind === "receive" && it.via === "swap" ? "Swap Received" : (ACTIVITY_LABELS[it.kind] ?? "Transaction")}</strong>
-                      {statusLabel && <span className={"status-pill " + (it.status === "reverted" ? "fail" : "pend")}>{statusLabel}</span>}
-                    </span>
-                    <span className="micro">{shortDate(it.at)}</span>
-                  </span>
-                  {amt.text && <span className={"hist-amt mono " + amt.tone}>{amt.text}</span>}
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
       {/* Daily limit */}
       {status && (
         <section className="card tight stack-sm" data-testid="limit-card">
@@ -315,7 +221,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
             </form>
           )}
           <span className="micro" data-testid="limit-scope">Caps native QMS sends only. Sends to allowlisted targets and ERC-20 or NFT transfers are not capped by this limit.</span>
-            <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced on chain." : "Deploys with your first send. Editable once deployed."}</span>
+          <span className="micro">{status.deployed ? "Resets at 00:00 UTC. Enforced on chain." : "Deploys with your first send. Editable once deployed."}</span>
         </section>
       )}
 
