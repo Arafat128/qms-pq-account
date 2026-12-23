@@ -474,20 +474,23 @@ const handlers: Handlers = {
 
   async unlock({ password }) {
     if (!(await core.hasVault())) throw new UserError("NO_VAULT", "Create or restore a wallet first");
-    const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
-    if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
-    try {
-      await exclusive(async () => { await core.unlock(password); touch(); });
-    } catch (e) {
-      if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
-        const fails = guard.fails + 1;
-        const retryAt = fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0;
-        await ext.set("unlockGuard", { fails, retryAt });
-        throw new UserError("BAD_PASSPHRASE", "Incorrect password");
+    await exclusive(async () => {
+      const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
+      if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
+      try {
+        await core.unlock(password);
+        touch();
+      } catch (e) {
+        if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
+          const fails = guard.fails + 1;
+          const retryAt = fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0;
+          await ext.set("unlockGuard", { fails, retryAt });
+          throw new UserError("BAD_PASSPHRASE", "Incorrect password");
+        }
+        throw e;
       }
-      throw e;
-    }
-    await ext.remove("unlockGuard");
+      await ext.remove("unlockGuard");
+    });
     touch();
     lastReconcile = null;
     prewarm();
@@ -623,21 +626,23 @@ const handlers: Handlers = {
     try { res = await exclusive(() => core.buildAndSend(review.params)); }
     catch (e) {
       // The send failed before anything was signed: the same review can be sent again while it is still valid.
-      if (isNothingSigned(e) && Date.now() <= review.expiresAt && !reviews.has(reviewId)) {
+      if (!core.isLocked() && isNothingSigned(e) && Date.now() <= review.expiresAt && !reviews.has(reviewId)) {
         reviews.set(reviewId, review);
         if (e !== null && typeof e === "object") reviewRetryable.add(e);
       }
       throw e;
     }
-    touch();
-    const to = review.params.to.toLowerCase();
-    if (res.status === "included") {
-      const known = await knownRecipients();
-      if (!known.includes(to)) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500)));
+    if (!core.isLocked()) {
+      touch();
+      const to = review.params.to.toLowerCase();
+      if (res.status === "included") {
+        const known = await knownRecipients().catch(() => null);
+        if (known && !known.includes(to) && !core.isLocked()) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500))).catch(() => undefined);
+      }
+      const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: await tokenList().catch(() => [...DEFAULT_TOKENS]) });
+      if (!core.isLocked()) await recordActivity(id, { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() }).catch(() => undefined);
     }
     void runWatch([id]);
-    const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: await tokenList() });
-    await recordActivity(id, { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount, warning: res.status === "pending" ? res.warning ?? null : null };
   },
 
@@ -671,21 +676,25 @@ const handlers: Handlers = {
 
   async revealRecoveryPhrase({ password }) {
     requireUnlocked();
-    const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
-    if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
-    let words: string;
-    try {
-      words = await core.revealRecoveryPhrase(password);
-    } catch (e) {
-      if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
-        const fails = guard.fails + 1;
-        await ext.set("unlockGuard", { fails, retryAt: fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0 });
-        throw new UserError("BAD_PASSPHRASE", "Incorrect password");
+    const words = await exclusive(async () => {
+      requireUnlocked();
+      const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
+      if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
+      let w: string;
+      try {
+        w = await core.revealRecoveryPhrase(password);
+      } catch (e) {
+        if (e instanceof CoreError && e.code === "BAD_PASSPHRASE") {
+          const fails = guard.fails + 1;
+          await ext.set("unlockGuard", { fails, retryAt: fails >= 3 ? Date.now() + Math.min(300_000, 1000 * 2 ** (fails - 2)) : 0 });
+          throw new UserError("BAD_PASSPHRASE", "Incorrect password");
+        }
+        if (e instanceof CoreError && e.code === "NOT_FOUND") throw new UserError("NO_RECOVERY_PHRASE", "This wallet has no recovery phrase yet. Create one in Backup.");
+        throw e;
       }
-      if (e instanceof CoreError && e.code === "NOT_FOUND") throw new UserError("NO_RECOVERY_PHRASE", "This wallet has no recovery phrase yet. Create one in Backup.");
-      throw e;
-    }
-    await ext.remove("unlockGuard");
+      await ext.remove("unlockGuard");
+      return w;
+    });
     touch();
     return { words: words.split(" ") };
   },
@@ -1335,6 +1344,7 @@ const ACCOUNT_EVENTS = new Set<Request["type"]>(["unlock", "lock", "switchAccoun
 async function handle(req: Request): Promise<unknown> {
   await ready;
   await enforceIdle();
+  if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
   const result = await (handlers[req.type] as (r: Request) => Promise<unknown>)(req);
   if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
   if (ACCOUNT_EVENTS.has(req.type)) { void dapp.notifyAccounts(); void wc.onAccountsChanged(); }
