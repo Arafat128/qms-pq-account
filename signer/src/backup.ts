@@ -16,9 +16,12 @@ const deriveKey = (pass: string, salt: Buffer) => scryptSync(pass.normalize("NFK
 
 export function createBackup(dir: string, passphrase: string): Buffer {
   if (passphrase.length < MIN_PASSPHRASE) throw new Error(`passphrase must be at least ${MIN_PASSPHRASE} characters`);
-  LmsKeystore.open(dir).status();
+  const opened = LmsKeystore.open(dir);
+  opened.status();
   const files: Record<string, string> = {};
-  for (const f of FILES) if (existsSync(join(dir, f))) files[f] = readFileSync(join(dir, f), "utf8");
+  // Always archive a plaintext seed inside the passphrase-sealed backup, even if the live key.json is encrypted.
+  files["key.json"] = JSON.stringify(opened.exportPlainKey(), null, 1);
+  for (const f of FILES) if (f !== "key.json" && existsSync(join(dir, f))) files[f] = readFileSync(join(dir, f), "utf8");
   const plain = Buffer.from(JSON.stringify({ version: 1, createdAt: new Date().toISOString(), files } satisfies Payload));
   const salt = randomBytes(16), iv = randomBytes(12);
   const c = createCipheriv("aes-256-gcm", deriveKey(passphrase, salt), iv);

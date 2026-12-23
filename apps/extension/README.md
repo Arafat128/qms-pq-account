@@ -199,8 +199,9 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 
 * **Two devices or storage rollback (QMS-07).** Two copies of one backup that both sign can reuse a one-time key. Restores
   start on a fresh random range and resyncs add jitter, which makes this unlikely but not impossible. Use one device.
-* **Spending policy scope (QMS-08).** The daily limit covers native QMS only (not tokens), and the UTC-day window allows up
-  to twice the limit across midnight.
+* **Spending policy scope (QMS-08).** Live PQAccountV2.2 accounts cap native QMS only. Account source v2.4 adds
+  per-token ERC-20 daily caps, which take effect only after a new factory is deployed and accounts migrate. NFT
+  transfers remain uncapped. The UTC-day window allows up to twice the limit across midnight.
 * **No external audit.** This is testnet software; get an audit before it holds real value.
 
 ## Screenshots

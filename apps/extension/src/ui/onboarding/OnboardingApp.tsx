@@ -139,7 +139,7 @@ function Create({ onBack, onCreated }: { onBack: () => void; onCreated: (s: Stat
       <StrengthMeter value={pass} password />
       <PassInput label="Confirm password" value={confirm} onChange={setConfirm} testId="create-confirm" />
       <KdfBar active={busy} />
-      <Checklist items={[[pass.length >= MIN_PASSWORD_LENGTH, "At least " + MIN_PASSWORD_LENGTH + " characters"], [strong, "Rated Fair or better"], [match, "Both entries match"]]} />
+      <Checklist items={[[pass.length >= MIN_PASSWORD_LENGTH, "At least " + MIN_PASSWORD_LENGTH + " characters"], [strong, "Rated Strong or better"], [match, "Both entries match"]]} />
       {error && <p className="err" role="alert">{error}</p>}
       <div className="btn-row">
         <Button variant="ghost" icon="back" onClick={onBack}>Back</Button>

@@ -44,12 +44,13 @@ describe("12-word recovery phrase (BIP-39)", () => {
 });
 
 describe("daily wallet password, separate from the recovery phrase", () => {
-  it("accepts an 8+ character password and still rejects weak ones", () => {
+  it("accepts a 12+ character password of about 64 bits and still rejects weak ones", () => {
     expect(checkPassword(NEW_PASSWORD).ok).toBe(true);
     expect(checkPassword("short").ok).toBe(false);
-    expect(checkPassword("aaaaaaaa").ok).toBe(false);
+    expect(checkPassword("aaaaaaaaaaaa").ok).toBe(false);
     expect(checkPassword("password").ok).toBe(false);
-    expect(checkPassword("Kite-58x").ok).toBe(true);
+    expect(checkPassword("Kite-58x").ok).toBe(false);
+    expect(checkPassword("Kite-58x-Quiet").ok).toBe(true);
     expect(checkPassphrase("Kite-58x").ok).toBe(false);
   });
 

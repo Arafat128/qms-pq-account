@@ -1,19 +1,59 @@
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash, createCipheriv, createDecipheriv, scryptSync } from "node:crypto";
 import {
   LMOTS, LMS, LMOTS_SHA256_N32_W4, LMS_SHA256_M32_H10, buildTree, encodePublicKey, lmsSignAt, lmsVerify,
   type LmsPublicKey,
 } from "./lms.ts";
 
-interface KeyFile { version: 1; lmsType: number; lmotsType: number; I: string; seed: string; root: string; testOnly: boolean }
+interface KeyFileV1 { version: 1; lmsType: number; lmotsType: number; I: string; seed: string; root: string; testOnly: boolean }
+interface KeyFileV2 {
+  version: 2; lmsType: number; lmotsType: number; I: string; root: string; testOnly: boolean;
+  kdf: "scrypt"; salt: string; iv: string; tag: string; seedEnc: string;
+}
+type KeyFile = KeyFileV1 | KeyFileV2;
 interface StateFile { version: 1; root: string; next: number; signed: Record<string, string> }
+
+const SCRYPT = { N: 1 << 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+export const MIN_KEYSTORE_PASSPHRASE = 12;
+export const KEYSTORE_PASSPHRASE_ENV = "LMS_KEYSTORE_PASSPHRASE";
 
 function writeAtomic(path: string, data: string | Buffer, mode = 0o600): void {
   const tmp = `${path}.tmp-${process.pid}`;
   const fd = openSync(tmp, "w", mode);
   try { writeSync(fd, typeof data === "string" ? Buffer.from(data) : data); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(tmp, path);
+  try { chmodSync(path, mode); } catch { /* best-effort on platforms that ignore mode */ }
+}
+
+function hardenDir(dir: string): void {
+  try { chmodSync(dir, 0o700); } catch { /* best-effort */ }
+  for (const f of ["key.json", "tree.bin", "state.json", "state.log"]) {
+    const p = join(dir, f);
+    if (existsSync(p)) try { chmodSync(p, 0o600); } catch { /* best-effort */ }
+  }
+}
+
+function passphraseFrom(opts?: { passphrase?: string }): string | undefined {
+  const p = opts?.passphrase ?? process.env[KEYSTORE_PASSPHRASE_ENV];
+  return p && p.length ? p : undefined;
+}
+
+function encryptSeed(seed: Buffer, passphrase: string): Pick<KeyFileV2, "kdf" | "salt" | "iv" | "tag" | "seedEnc"> {
+  if (passphrase.length < MIN_KEYSTORE_PASSPHRASE) throw new Error(`keystore passphrase must be at least ${MIN_KEYSTORE_PASSPHRASE} characters`);
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const key = scryptSync(passphrase.normalize("NFKC"), salt, 32, SCRYPT);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  const ct = Buffer.concat([c.update(seed), c.final()]);
+  return { kdf: "scrypt", salt: salt.toString("hex"), iv: iv.toString("hex"), tag: c.getAuthTag().toString("hex"), seedEnc: ct.toString("hex") };
+}
+
+function decryptSeed(file: KeyFileV2, passphrase: string): Buffer {
+  const key = scryptSync(passphrase.normalize("NFKC"), Buffer.from(file.salt, "hex"), 32, SCRYPT);
+  const d = createDecipheriv("aes-256-gcm", key, Buffer.from(file.iv, "hex"));
+  d.setAuthTag(Buffer.from(file.tag, "hex"));
+  try { return Buffer.concat([d.update(Buffer.from(file.seedEnc, "hex")), d.final()]); }
+  catch { throw new Error("wrong keystore passphrase or corrupted key.json"); }
 }
 
 interface LogEntry { at: string; next: number; leaf?: number; msg?: string; restored?: boolean }
@@ -38,42 +78,64 @@ function withLock<T>(dir: string, fn: () => T): T {
   try { return fn(); } finally { closeSync(fd); unlinkSync(lock); }
 }
 
-export interface GenerateOptions { seed?: Buffer; I?: Buffer; testOnly?: boolean; force?: boolean }
+export interface GenerateOptions { seed?: Buffer; I?: Buffer; testOnly?: boolean; force?: boolean; passphrase?: string }
 
 export class LmsKeystore {
   readonly dir: string;
   private key: KeyFile;
+  private seed: Buffer;
   private tree: Buffer[];
 
-  private constructor(dir: string, key: KeyFile, tree: Buffer[]) { this.dir = dir; this.key = key; this.tree = tree; }
+  private constructor(dir: string, key: KeyFile, seed: Buffer, tree: Buffer[]) { this.dir = dir; this.key = key; this.seed = seed; this.tree = tree; }
 
   static generate(dir: string, opts: GenerateOptions = {}): LmsKeystore {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (existsSync(join(dir, "key.json")) && !opts.force) throw new Error(`key already exists in ${dir}`);
     if (existsSync(join(dir, "state.json")) && !opts.testOnly) throw new Error(`state already exists in ${dir}; refusing to reset a live key's index`);
     const seed = opts.seed ?? randomBytes(32);
     const I = opts.I ?? randomBytes(16);
     const lp = LMS[LMS_SHA256_M32_H10], ot = LMOTS[LMOTS_SHA256_N32_W4];
     const T = buildTree(I, seed, lp, ot);
-    const key: KeyFile = {
-      version: 1, lmsType: lp.type, lmotsType: ot.type, I: I.toString("hex"), seed: seed.toString("hex"),
-      root: T[1].toString("hex"), testOnly: !!opts.testOnly,
-    };
-    writeAtomic(join(dir, "tree.bin"), Buffer.concat(T.slice(1)), 0o644);
+    const pass = opts.testOnly ? undefined : passphraseFrom(opts);
+    const base = { lmsType: lp.type, lmotsType: ot.type, I: I.toString("hex"), root: T[1].toString("hex"), testOnly: !!opts.testOnly };
+    const key: KeyFile = pass
+      ? { version: 2, ...base, ...encryptSeed(seed, pass) }
+      : { version: 1, ...base, seed: seed.toString("hex") };
+    writeAtomic(join(dir, "tree.bin"), Buffer.concat(T.slice(1)), 0o600);
     writeAtomic(join(dir, "state.json"), JSON.stringify({ version: 1, root: key.root, next: 0, signed: {} } satisfies StateFile, null, 1));
     writeAtomic(join(dir, "key.json"), JSON.stringify(key, null, 1));
-    return new LmsKeystore(dir, key, T);
+    hardenDir(dir);
+    return new LmsKeystore(dir, key, seed, T);
   }
 
-  static open(dir: string): LmsKeystore {
+  static open(dir: string, opts: { passphrase?: string } = {}): LmsKeystore {
     const key: KeyFile = JSON.parse(readFileSync(join(dir, "key.json"), "utf8"));
+    let seed: Buffer;
+    if (key.version === 2) {
+      const pass = passphraseFrom(opts);
+      if (!pass) throw new Error(`encrypted keystore requires ${KEYSTORE_PASSPHRASE_ENV} or an explicit passphrase`);
+      seed = decryptSeed(key, pass);
+    } else if (key.version === 1 && typeof key.seed === "string") {
+      seed = Buffer.from(key.seed, "hex");
+    } else {
+      throw new Error("unsupported key.json format");
+    }
     const raw = readFileSync(join(dir, "tree.bin"));
     const leaves = 1 << LMS[key.lmsType].h;
     if (raw.length !== 32 * (2 * leaves - 1)) throw new Error("tree.bin has the wrong size");
     const T: Buffer[] = new Array(2 * leaves);
     for (let r = 1; r < 2 * leaves; r++) T[r] = raw.subarray(32 * (r - 1), 32 * r);
     if (T[1].toString("hex") !== key.root) throw new Error("tree.bin root does not match key.json");
-    return new LmsKeystore(dir, key, T);
+    hardenDir(dir);
+    return new LmsKeystore(dir, key, seed, T);
+  }
+
+  /** Plaintext key.json payload for encrypted backups. Never write this to a live key directory. */
+  exportPlainKey(): KeyFileV1 {
+    return {
+      version: 1, lmsType: this.key.lmsType, lmotsType: this.key.lmotsType, I: this.key.I,
+      seed: this.seed.toString("hex"), root: this.key.root, testOnly: this.key.testOnly,
+    };
   }
 
   get publicKey(): LmsPublicKey {
@@ -82,6 +144,7 @@ export class LmsKeystore {
   get publicKeyBytes(): Buffer { return encodePublicKey(this.publicKey); }
   get capacity(): number { return 1 << LMS[this.key.lmsType].h; }
   get testOnly(): boolean { return this.key.testOnly; }
+  get encryptedAtRest(): boolean { return this.key.version === 2; }
 
   private logPaths(): string[] {
     const paths = [join(this.dir, "state.log")];
@@ -177,7 +240,7 @@ export class LmsKeystore {
 
   private compute(q: number, msg: Uint8Array, grind: number): Buffer {
     const lp = LMS[this.key.lmsType], ot = LMOTS[this.key.lmotsType];
-    const { sig } = lmsSignAt(Buffer.from(this.key.I, "hex"), Buffer.from(this.key.seed, "hex"), this.tree, q, msg, lp, ot, { grind });
+    const { sig } = lmsSignAt(Buffer.from(this.key.I, "hex"), this.seed, this.tree, q, msg, lp, ot, { grind });
     if (!lmsVerify(this.publicKey, msg, sig)) throw new Error("self-check failed: produced signature does not verify");
     return sig;
   }

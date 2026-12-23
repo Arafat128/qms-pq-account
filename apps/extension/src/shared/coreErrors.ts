@@ -6,7 +6,7 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   NO_VAULT: "Create or restore a wallet first",
   VAULT_EXISTS: "A wallet already exists in this browser",
   NOT_FOUND: "Account not found",
-  WEAK_PASSPHRASE: "That password is too weak. Use at least 8 characters with a mix of letters, numbers or symbols.",
+  WEAK_PASSPHRASE: "That password is too weak. Use at least 12 characters with a mix of letters, numbers or symbols.",
   ROLLBACK_DETECTED: "This wallet's key counter was behind the chain, usually because another device or an older copy of this wallet signed. Nothing was signed, and the wallet has skipped past the used keys. Review the transaction and send again.",
   BACKUP_REQUIRED: "A new signing key is ready, but your backup doesn't contain it yet. Download a fresh encrypted backup, then continue the rotation.",
   DAILY_LIMIT: "This amount is more than the account can still send today. Nothing was signed. Send less, or wait for the limit to reset at 00:00 UTC.",

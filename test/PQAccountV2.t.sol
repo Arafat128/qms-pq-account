@@ -76,7 +76,7 @@ contract PQAccountV2Test is V2TestBase {
         vm.expectRevert(PQAccountV2.NotEntryPoint.selector);
         account.validateUserOp(op, bytes32(0), 0);
 
-        bytes[] memory calls = new bytes[](9);
+        bytes[] memory calls = new bytes[](11);
         calls[0] = abi.encodeCall(PQAccountV2.setDailyLimit, (0));
         calls[1] = abi.encodeCall(PQAccountV2.cancelDailyLimitIncrease, ());
         calls[2] = abi.encodeCall(PQAccountV2.setGasCostCap, (2_000_000));
@@ -86,6 +86,8 @@ contract PQAccountV2Test is V2TestBase {
         calls[6] = abi.encodeCall(PQAccountV2.setAllowlisted, (recipient, true));
         calls[7] = abi.encodeCall(PQAccountV2.addDeposit, (1));
         calls[8] = abi.encodeCall(PQAccountV2.withdrawDepositTo, (payable(recipient), 1));
+        calls[9] = abi.encodeCall(PQAccountV2.setTokenDailyLimit, (other, 1));
+        calls[10] = abi.encodeCall(PQAccountV2.cancelTokenDailyLimitIncrease, (other));
         for (uint256 i = 0; i < calls.length; i++) {
             vm.prank(other);
             (bool ok, bytes memory ret) = address(account).call(calls[i]);
