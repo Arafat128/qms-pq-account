@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isAcceptablePassphrase, scorePassphrase } from "./passphrase";
+import { isAcceptablePassphrase, isAcceptablePassword, scorePassphrase } from "./passphrase";
 
 describe("passphrase meter", () => {
   it("rejects short, common and sequential passphrases", () => {
@@ -12,5 +12,9 @@ describe("passphrase meter", () => {
   });
   it("caps the score for anything under 12 characters", () => {
     expect(scorePassphrase("Zq!8#Lm2").score).toBeLessThanOrEqual(1);
+  });
+  it("rejects daily passwords under 12 characters or below the Strong rating", () => {
+    expect(isAcceptablePassword("Kite-58x")).toBe(false);
+    expect(isAcceptablePassword("orbit-Lantern-47-quiet-Harbor")).toBe(true);
   });
 });

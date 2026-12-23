@@ -10,8 +10,8 @@ import {PQAccountV2} from "./PQAccountV2.sol";
 ///         front-run with different values. Accounts are plain contracts (no proxy, no initializer), so there is
 ///         nothing to re-initialize.
 contract PQAccountV2Factory {
-    /// @notice Version of the PQAccountV2 code this factory deploys (2.3: separate rotation gas cost cap).
-    string public constant ACCOUNT_VERSION = "2.3";
+    /// @notice Version of the PQAccountV2 code this factory deploys (2.4: per-token ERC-20 daily outflow caps).
+    string public constant ACCOUNT_VERSION = "2.4";
     IEntryPoint public immutable entryPoint;
 
     event AccountCreated(address indexed account, bytes16 I, bytes32 root, uint128 dailyLimit, uint256 salt);

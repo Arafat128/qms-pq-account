@@ -244,7 +244,7 @@ contract R5AdversarialTest is V2TestBase {
                 c /= 6;
             }
             assertGe(account.rotationGasCostCapGwei(), ROT, "rotation cap fell below 0.05 QMS");
-            assertEq(account.VERSION(), "2.3");
+            assertEq(account.VERSION(), "2.4");
             if (pendingRoot() == C_ROOT) {
                 // the owner cancels with a tight cancel at 113 gwei on the next cancel-only leaf
                 one(tightCancel(nextCancelOnly, 113 gwei));

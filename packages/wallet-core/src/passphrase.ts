@@ -4,8 +4,8 @@ export const MIN_PASSPHRASE_CHARS = 12;
 export const MAX_PASSPHRASE_CHARS = 1024;
 export const MIN_PASSPHRASE_BITS = 64;
 /** Daily wallet password (unlocks the vault on this device; backups are protected by the 12-word recovery phrase). */
-export const MIN_PASSWORD_CHARS = 8;
-export const MIN_PASSWORD_BITS = 40;
+export const MIN_PASSWORD_CHARS = 12;
+export const MIN_PASSWORD_BITS = 64;
 
 const COMMON = [
   "password", "qwerty", "asdfgh", "zxcvbn", "123456", "654321", "letmein", "welcome", "admin", "iloveyou", "monkey",
@@ -65,7 +65,7 @@ export function checkPassphrase(p: unknown, minChars = MIN_PASSPHRASE_CHARS, min
   return { ok: problems.length === 0, bits, problems };
 }
 
-/** The wallet password: at least 8 characters and about 40 bits by the same conservative estimate (Argon2id 64 MiB stretches it). */
+/** The wallet password: at least 12 characters and about 64 bits by the same conservative estimate (Argon2id 64 MiB stretches it). */
 export const checkPassword = (p: unknown): PassphraseCheck => {
   const c = checkPassphrase(p, MIN_PASSWORD_CHARS, MIN_PASSWORD_BITS);
   return { ...c, problems: c.problems.map((x) => x.replace("passphrase", "password")) };

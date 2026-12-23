@@ -1,8 +1,9 @@
 # PQAccountV2
 
 LMS-only ERC-4337 account (EntryPoint v0.7) for QMS Testnet 2 (chain 19480). It is V1 plus delayed key rotation,
-a native spending policy and hardening. There is no ECDSA owner, no guardian, no social recovery, no proxy and no
-initializer. Recovery is the encrypted off-chain backup of the LMS key.
+a spending policy and hardening. Source version is 2.4 (per-token ERC-20 daily caps). The live factory on QMS
+Testnet 2 is still `v2_2` until a new deployment. There is no ECDSA owner, no guardian, no social recovery, no
+proxy and no initializer. Recovery is the encrypted off-chain backup of the LMS key.
 
 | | Address |
 |---|---|
@@ -85,9 +86,13 @@ only testnet dust.
 
 * Daily limit on native QMS sent by `execute`, `executeBatch` and `withdrawDepositTo` to anything but
   the account itself. Window: UTC day (`block.timestamp / 1 days`). Batches are atomic.
+* Per-token ERC-20 daily caps on `transfer`, `transferFrom`, `approve` and `increaseAllowance` decoded from
+  calldata. The default cap is 0, so token outflow is refused until the owner raises that token's cap.
+  Raising a token cap takes `securityDelay`; lowering is immediate. Allowlisted recipients and spenders bypass
+  the matching cap. Native QMS and each token are charged independently.
 * Allowlisted targets bypass the limit. Adding one takes `securityDelay`; removing is immediate.
-* Raising the limit, raising the gas cost cap and shortening the delay take `securityDelay`. Lowering any of
-  them, or lengthening the delay, is immediate and drops a pending loosening of the same setting.
+* Raising the limit, raising a token cap, raising the gas cost cap and shortening the delay take `securityDelay`.
+  Lowering any of them, or lengthening the delay, is immediate and drops a pending loosening of the same setting.
 * Pending changes apply lazily: views and checks read the matured value as soon as its time comes, and storage
   catches up on the next change to that setting.
 * **Fees.** `maxFeePerGas` must be non-zero for every operation, with or without a paymaster (QMS-01 R-02), so no
@@ -120,6 +125,7 @@ Account, sent as UserOp callData (EntryPoint) or, for the policy setters, throug
 | `cancelKeyRotation()` | Only as the whole callData, any leaf, only while pending. Applied in validation; the call is a no-op. |
 | `finalizeKeyRotation(bytes32 root)` | Only as the whole callData of a UserOp signed by the pending key, nonce epoch + 1. |
 | `setDailyLimit(uint128)` / `cancelDailyLimitIncrease()` | |
+| `setTokenDailyLimit(address,uint256)` / `cancelTokenDailyLimitIncrease(address)` | Per-token ERC-20 cap. Default 0. Raise delayed, lower immediate. |
 | `setGasCostCap(uint48 gwei)` / `cancelGasCostCapIncrease()` | |
 | `setSecurityDelay(uint32 seconds)` / `cancelSecurityDelayDecrease()` | |
 | `setAllowlisted(address, bool)` | |
@@ -129,6 +135,8 @@ Views: `nonceFor(uint64 epoch, uint256 q)`, `nonceForLeaf(uint256 q)`, `keyEpoch
 `lmsI()`, `lmsRoot()`, `leavesUsed()`, `retiredRoot(bytes32)`,
 `pendingKeyRotation() -> (bytes16 I, bytes32 root, uint48 executeAfter)`, `dailyLimit()`,
 `pendingDailyLimit() -> (uint128, uint48)`, `spentToday()`, `remainingToday()`,
+`tokenDailyLimit(address)`, `pendingTokenDailyLimit(address) -> (uint256, uint48)`,
+`tokenSpentToday(address)`, `tokenRemainingToday(address)`,
 `gasCostCapGwei()`, `pendingGasCostCap() -> (uint48, uint48)`, `securityDelay()`,
 `pendingSecurityDelay() -> (uint32, uint48)`, `isAllowlisted(address)`,
 `allowlistStatus(address) -> (bool allowed, uint48 pendingAfter)`, `getDeposit()`, `getNonce()`,
@@ -143,7 +151,9 @@ not send as an alarm), `KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, 
 `KeyRotationCancelled(uint64 indexed newEpoch, bytes16 I, bytes32 root)`,
 `KeyRotated(uint64 indexed epoch, bytes16 I, bytes32 root)`,
 `DailyLimitChanged(uint128 old, uint128 new)`, `DailyLimitIncreaseProposed(uint128, uint48)`,
-`DailyLimitIncreaseCancelled(uint128)`, `GasCostCapChanged(uint48, uint48)`,
+`DailyLimitIncreaseCancelled(uint128)`, `TokenDailyLimitChanged(address indexed, uint256, uint256)`,
+`TokenDailyLimitIncreaseProposed(address indexed, uint256, uint48)`,
+`TokenDailyLimitIncreaseCancelled(address indexed, uint256)`, `GasCostCapChanged(uint48, uint48)`,
 `GasCostCapIncreaseProposed(uint48, uint48)`, `GasCostCapIncreaseCancelled(uint48)`,
 `SecurityDelayChanged(uint32, uint32)`, `SecurityDelayDecreaseProposed(uint32, uint48)`,
 `SecurityDelayDecreaseCancelled(uint32)`, `AllowlistAddProposed(address indexed, uint48)`,
@@ -228,16 +238,19 @@ new). One was fixed (event emitted before the EntryPoint call in `withdrawDeposi
 ## Open risks
 
 * Not audited. Testnet only until an external audit.
-* The daily limit covers native QMS only. ERC-20 and NFT transfers are not limited.
-* A fixed UTC-day window allows up to twice the limit across a day boundary.
+* Source account v2.4 charges ERC-20 `transfer` / `transferFrom` / `approve` / `increaseAllowance` against a
+  per-token daily cap (default 0). NFT transfers, `decreaseAllowance`, and other token methods are not limited.
+  Currently deployed v2_2 accounts on QMS Testnet 2 still enforce the native QMS limit only, until a new factory
+  is deployed and users migrate.
+* The UTC-day window allows up to twice the limit across a day boundary.
 * **A stolen key is shared control, not a takeover, but there is no exclusive recovery either.** The contract
   guarantees that a thief's key never activates as long as the owner sends a cancel within `securityDelay` of each
   proposal: a cancel-only leaf is always left for it. It cannot guarantee the owner gets the account back. Both sides
   hold the same key, so the thief can cancel every owner proposal, and by alternating propose and cancel it can spend
   all 8 propose leaves; after that nobody can rotate this key again. The account is then frozen on the shared key:
-  either side can spend within the daily limit (no total bound over time), ERC-20s and NFTs are not limited at all,
-  and either side can burn the normal leaves. This is the limit of LMS-only control with no second key; a guardian
-  or a second committed cancel key would be needed to do better.
+  either side can spend within the native daily limit and any configured token caps (no total bound over time), NFTs
+  are not limited, and either side can burn the normal leaves. This is the limit of LMS-only control with no second
+  key; a guardian or a second committed cancel key would be needed to do better.
 * The owner must be watching. A thief's proposal finalizes after `securityDelay` (default 48 h) unless cancelled,
   so the wallet must alert on `KeyRotationRecorded` it did not send and cancel at once.
 * The owner's cancel must be includable. Anyone can fund the account or its EntryPoint deposit, so a drained balance

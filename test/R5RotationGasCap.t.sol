@@ -96,7 +96,7 @@ contract R5RotationGasCapTest is V2TestBase {
     }
 
     function test_rotationCapView() public {
-        assertEq(account.VERSION(), "2.3");
+        assertEq(account.VERSION(), "2.4");
         assertEq(account.ROTATION_GAS_COST_CAP_GWEI(), ROT);
         assertEq(account.rotationGasCostCapGwei(), ROT);
         vm.startPrank(address(account));
@@ -111,11 +111,11 @@ contract R5RotationGasCapTest is V2TestBase {
 
     function test_factoryDeploysV23() public {
         PQAccountV2Factory f = new PQAccountV2Factory(IEntryPoint(address(ep)));
-        assertEq(f.ACCOUNT_VERSION(), "2.3");
+        assertEq(f.ACCOUNT_VERSION(), "2.4");
         address predicted = f.getAddress(TEST_I, TEST_ROOT, LIMIT, 7);
         PQAccountV2 a = f.createAccount(TEST_I, TEST_ROOT, LIMIT, 7);
         assertEq(address(a), predicted);
-        assertEq(a.VERSION(), "2.3");
+        assertEq(a.VERSION(), "2.4");
         assertEq(a.rotationGasCostCapGwei(), ROT);
         assertEq(a.gasCostCapGwei(), 10_000_000);
     }

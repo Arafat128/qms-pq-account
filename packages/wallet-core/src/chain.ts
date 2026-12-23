@@ -586,9 +586,18 @@ export class RpcChainReader implements ChainReader {
 
   /** Full scan of one endpoint from block 0 to its own head, checked canonical afterwards. */
   private async scanEndpoint(rpc: JsonRpc, account: Address): Promise<{ head: bigint; logs: LandedUserOp[] }> {
-    const head = await this.headOf(rpc);
+    const latest = await rpc.call<{ number: Hex; hash?: Hex } | null>("eth_getBlockByNumber", ["latest", false]);
+    if (!latest || typeof latest.number !== "string") throw new LogScanError("the RPC returned no latest block", -1n);
+    const head = BigInt(latest.number);
     const logs = head >= 0n ? await this.scanWith(rpc, account, 0n, head) : [];
-    if (await this.headOf(rpc) < head) throw new LogScanError("the RPC's head moved backwards during the scan", -1n);
+    if (typeof latest.hash === "string") {
+      const at = await rpc.call<{ hash?: Hex } | null>("eth_getBlockByNumber", ["0x" + head.toString(16), false]);
+      if (!at || typeof at.hash !== "string" || at.hash.toLowerCase() !== latest.hash.toLowerCase()) {
+        throw new LogScanError("the chain reorganised while its logs were read; try again", -1n);
+      }
+    } else if (await this.headOf(rpc) < head) {
+      throw new LogScanError("the RPC's head moved backwards during the scan", -1n);
+    }
     return { head, logs };
   }
 

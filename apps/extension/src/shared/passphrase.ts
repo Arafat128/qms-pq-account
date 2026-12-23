@@ -42,6 +42,6 @@ export function scorePassphrase(p: string, minLength: number = MIN_PASSPHRASE_LE
 
 export const isAcceptablePassphrase = (p: string) => p.length >= MIN_PASSPHRASE_LENGTH && p.length <= 1024 && scorePassphrase(p).score >= MIN_PASSPHRASE_SCORE;
 
-/** The daily wallet password: at least 8 characters and rated Fair or better (the core re-checks it). */
+/** The daily wallet password: at least 12 characters and rated Strong or better (the core re-checks it). */
 export const scorePassword = (p: string): Strength => scorePassphrase(p, MIN_PASSWORD_LENGTH);
 export const isAcceptablePassword = (p: string) => p.length >= MIN_PASSWORD_LENGTH && p.length <= 1024 && scorePassword(p).score >= MIN_PASSWORD_SCORE;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LmsKeystore, testSeed } from "../src/keystore.ts";
@@ -93,6 +93,26 @@ test("the mirror log in LMS_STATE_BACKUP_DIR also blocks a rollback when the loc
     writeFileSync(join(k.dir, "state.log"), "");
     assert.throws(() => k.reserve(), /state rollback detected/);
   } finally { delete process.env.LMS_STATE_BACKUP_DIR; }
+});
+
+test("live key files are owner-only, and a passphrase encrypts the LMS seed at rest", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lms-enc-"));
+  const pass = "correct horse battery staple";
+  const live = LmsKeystore.generate(dir, { passphrase: pass });
+  const onDisk = readFileSync(join(dir, "key.json"), "utf8");
+  assert.equal(JSON.parse(onDisk).version, 2);
+  assert.equal(onDisk.includes("seedEnc"), true);
+  assert.equal("seed" in JSON.parse(onDisk), false);
+  assert.equal(live.encryptedAtRest, true);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(join(dir, "key.json")).mode & 0o777, 0o600);
+  assert.equal(statSync(join(dir, "tree.bin")).mode & 0o777, 0o600);
+  assert.throws(() => LmsKeystore.open(dir), /encrypted keystore requires/);
+  assert.throws(() => LmsKeystore.open(dir, { passphrase: "wrong passphrase!!" }), /wrong keystore passphrase/);
+  const opened = LmsKeystore.open(dir, { passphrase: pass });
+  const q = opened.reserve();
+  const sig = opened.sign(q, m1);
+  assert.equal(lmsVerify(opened.publicKey, m1, sig), true);
 });
 
 test("encrypted backup round-trips, rejects a wrong passphrase and never moves the counter backwards", async () => {

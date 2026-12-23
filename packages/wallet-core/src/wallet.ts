@@ -1953,7 +1953,7 @@ export class WalletCore {
     const held = await this.readPending(a.address);
     const added = !held.some((p) => p.hash === signed.hash);
     if (added) await this.writePending(a.address, [...held, { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
-    const settled = async () => { const l = await this.readPending(a.address); await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
+    const settled = async () => { if (this.isLocked()) return; const l = await this.readPending(a.address); if (this.isLocked()) return; await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
     let submitError: unknown;
     let unprovenReject = false;
     let receiptNote: string | undefined;

@@ -36,10 +36,14 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      can do it) never blocks the owner's cancel in a fee spike (V2.3). Their number is bounded by the leaf classes:
 ///      per key epoch at most PROPOSE_LEAVES proposals and as many cancels before the delay can end.
 ///
-///      Loosening changes (raise the daily limit, raise the gas cost cap, add to the allowlist, shorten the delay)
-///      take effect securityDelay after they are proposed. Tightening changes take effect at once and drop any
-///      pending loosening of the same setting. Pending changes are applied lazily: views and checks read the
-///      matured value; storage is updated by the next change to that setting.
+///      Loosening changes (raise the daily limit, raise a per-token ERC-20 daily cap, raise the gas cost cap, add to
+///      the allowlist, shorten the delay) take effect securityDelay after they are proposed. Tightening changes take
+///      effect at once and drop any pending loosening of the same setting. Pending changes are applied lazily: views
+///      and checks read the matured value; storage is updated by the next change to that setting.
+///
+///      Native QMS outflow is charged against dailyLimit. ERC-20 transfer, transferFrom, approve and increaseAllowance
+///      calldata is decoded and charged against a per-token daily cap (default 0, so token outflow is refused until
+///      the owner raises that token's cap). Allowlisted recipients and spenders bypass the matching cap.
 contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver {
     uint256 public constant LEAVES = 1024;
     uint256 public constant NORMAL_LEAVES = 1008;
@@ -53,7 +57,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     uint48 public constant MIN_GAS_COST_CAP_GWEI = 1_000_000; // 0.001 QMS per UserOp
     /// @notice Floor of the cap for propose, cancel and finalize, whatever the normal cap: 0.05 QMS per UserOp.
     uint48 public constant ROTATION_GAS_COST_CAP_GWEI = 50_000_000;
-    string public constant VERSION = "2.3";
+    string public constant VERSION = "2.4";
     /// @notice Per-field gas ceilings for propose, cancel and finalize UserOps. The wallet sends fixed limits
     ///         (cancel 320k/60k/60k, propose 400k/100k/70k; verification, call, preVerification), so these leave margin.
     uint256 public constant ROTATION_MAX_VERIFICATION_GAS = 600_000;
@@ -98,6 +102,21 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     mapping(address => AllowEntry) internal _allow;
     mapping(bytes32 => bool) public retiredRoot;
 
+    struct TokenLimit {
+        uint256 limit;
+        uint256 pendingLimit;
+        uint48 pendingAfter;
+        uint256 spent;
+        uint48 period;
+    }
+
+    mapping(address => TokenLimit) internal _tokenLimit;
+
+    bytes4 private constant ERC20_TRANSFER = 0xa9059cbb;
+    bytes4 private constant ERC20_TRANSFER_FROM = 0x23b872dd;
+    bytes4 private constant ERC20_APPROVE = 0x095ea7b3;
+    bytes4 private constant ERC20_INCREASE_ALLOWANCE = 0x39509351;
+
     event AccountInitialized(IEntryPoint indexed entryPoint, bytes16 I, bytes32 root, uint128 dailyLimit);
     event KeyRotationRecorded(uint64 indexed newEpoch, bytes16 I, bytes32 root);
     event KeyRotationProposed(uint64 indexed newEpoch, bytes16 I, bytes32 root, uint48 executeAfter);
@@ -115,6 +134,9 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     event AllowlistAddProposed(address indexed target, uint48 executeAfter);
     event AllowlistRemoved(address indexed target);
     event DepositWithdrawn(address indexed to, uint256 amount);
+    event TokenDailyLimitChanged(address indexed token, uint256 oldLimit, uint256 newLimit);
+    event TokenDailyLimitIncreaseProposed(address indexed token, uint256 newLimit, uint48 executeAfter);
+    event TokenDailyLimitIncreaseCancelled(address indexed token, uint256 newLimit);
 
     error NotEntryPoint();
     error NotAuthorized();
@@ -126,6 +148,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     error RotationNotReady(uint48 executeAfter);
     error RootMismatch();
     error DailyLimitExceeded(uint256 limit, uint256 wouldSpend);
+    error TokenDailyLimitExceeded(address token, uint256 limit, uint256 wouldSpend);
+    error InvalidErc20Calldata();
     error InvalidDelay(uint32 delay);
     error InvalidGasCostCap(uint48 capGwei);
     error NothingPending();
@@ -253,6 +277,31 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         _cancelLimitIncrease();
     }
 
+    /// @notice Per-token ERC-20 daily outflow cap. Default 0: token transfer/approve is refused until a cap is set.
+    ///         Raising a cap waits securityDelay; lowering is immediate and drops a pending raise of the same token.
+    function setTokenDailyLimit(address token, uint256 newLimit) external onlySelfOrEntryPoint {
+        if (token == address(0) || token == address(this) || token == address(_entryPoint)) revert ForbiddenTarget(token);
+        _settleTokenLimit(token);
+        TokenLimit storage t = _tokenLimit[token];
+        uint256 current = t.limit;
+        if (newLimit <= current) {
+            if (t.pendingAfter != 0) _cancelTokenLimitIncrease(token);
+            t.limit = newLimit;
+            emit TokenDailyLimitChanged(token, current, newLimit);
+        } else {
+            uint48 executeAfter = uint48(block.timestamp + securityDelay());
+            t.pendingLimit = newLimit;
+            t.pendingAfter = executeAfter;
+            emit TokenDailyLimitIncreaseProposed(token, newLimit, executeAfter);
+        }
+    }
+
+    function cancelTokenDailyLimitIncrease(address token) external onlySelfOrEntryPoint {
+        _settleTokenLimit(token);
+        if (_tokenLimit[token].pendingAfter == 0) revert NothingPending();
+        _cancelTokenLimitIncrease(token);
+    }
+
     function setGasCostCap(uint48 newCapGwei) external onlySelfOrEntryPoint {
         if (newCapGwei < MIN_GAS_COST_CAP_GWEI) revert InvalidGasCostCap(newCapGwei);
         _settleGasCap();
@@ -324,6 +373,28 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
 
     function pendingDailyLimit() external view returns (uint128 value, uint48 executeAfter) {
         return (_pendingLimit, _pendingLimitAfter);
+    }
+
+    function tokenDailyLimit(address token) public view returns (uint256) {
+        TokenLimit storage t = _tokenLimit[token];
+        uint48 after_ = t.pendingAfter;
+        return after_ != 0 && block.timestamp >= after_ ? t.pendingLimit : t.limit;
+    }
+
+    function pendingTokenDailyLimit(address token) external view returns (uint256 value, uint48 executeAfter) {
+        TokenLimit storage t = _tokenLimit[token];
+        return (t.pendingLimit, t.pendingAfter);
+    }
+
+    function tokenSpentToday(address token) public view returns (uint256) {
+        TokenLimit storage t = _tokenLimit[token];
+        return t.period == block.timestamp / SPEND_PERIOD ? t.spent : 0;
+    }
+
+    function tokenRemainingToday(address token) external view returns (uint256) {
+        uint256 limit = tokenDailyLimit(token);
+        uint256 spent = tokenSpentToday(token);
+        return spent >= limit ? 0 : limit - spent;
     }
 
     /// @notice The cap on (verificationGasLimit + callGasLimit + preVerificationGas) * maxFeePerGas for a UserOp
@@ -516,6 +587,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     function _call(address target, uint256 value, bytes calldata data) internal {
         if (target == address(_entryPoint)) revert ForbiddenTarget(target);
         _chargeOutflow(target, value);
+        _chargeTokenOutflow(target, data);
         (bool success, bytes memory result) = target.call{value: value}(data);
         if (!success) {
             assembly ("memory-safe") {
@@ -532,6 +604,41 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         if (spent > limit) revert DailyLimitExceeded(limit, spent);
         _spentInPeriod = uint128(spent);
         _spendPeriod = uint48(period);
+    }
+
+    /// @dev Decode ERC-20 transfer / transferFrom / approve / increaseAllowance and charge the per-token daily cap.
+    ///      Self-calls are policy, not token outflow. Amount 0, sends to self, and allowlisted recipients/spenders
+    ///      are not charged. A matching selector with truncated or dirty ABI encoding reverts.
+    function _chargeTokenOutflow(address token, bytes calldata data) internal {
+        if (token == address(this) || data.length < 4) return;
+        bytes4 sel = bytes4(data[0:4]);
+        address dest;
+        uint256 amount;
+        if (sel == ERC20_TRANSFER || sel == ERC20_APPROVE || sel == ERC20_INCREASE_ALLOWANCE) {
+            if (data.length < 68) revert InvalidErc20Calldata();
+            dest = _abiAddress(data[4:36]);
+            amount = uint256(bytes32(data[36:68]));
+        } else if (sel == ERC20_TRANSFER_FROM) {
+            if (data.length < 100) revert InvalidErc20Calldata();
+            dest = _abiAddress(data[36:68]);
+            amount = uint256(bytes32(data[68:100]));
+        } else {
+            return;
+        }
+        if (amount == 0 || dest == address(this) || _isAllowlisted(_allow[dest])) return;
+        uint256 period = block.timestamp / SPEND_PERIOD;
+        TokenLimit storage t = _tokenLimit[token];
+        uint256 spent = (t.period == period ? t.spent : 0) + amount;
+        uint256 limit = tokenDailyLimit(token);
+        if (spent > limit) revert TokenDailyLimitExceeded(token, limit, spent);
+        t.spent = spent;
+        t.period = uint48(period);
+    }
+
+    function _abiAddress(bytes calldata word) internal pure returns (address) {
+        uint256 raw = uint256(bytes32(word));
+        if (raw >> 160 != 0) revert InvalidErc20Calldata();
+        return address(uint160(raw));
     }
 
     function _isAllowlisted(AllowEntry memory e) internal view returns (bool) {
@@ -574,6 +681,24 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         emit DailyLimitIncreaseCancelled(_pendingLimit);
         delete _pendingLimit;
         delete _pendingLimitAfter;
+    }
+
+    function _settleTokenLimit(address token) internal {
+        TokenLimit storage t = _tokenLimit[token];
+        uint48 after_ = t.pendingAfter;
+        if (after_ != 0 && block.timestamp >= after_) {
+            emit TokenDailyLimitChanged(token, t.limit, t.pendingLimit);
+            t.limit = t.pendingLimit;
+            t.pendingLimit = 0;
+            t.pendingAfter = 0;
+        }
+    }
+
+    function _cancelTokenLimitIncrease(address token) internal {
+        TokenLimit storage t = _tokenLimit[token];
+        emit TokenDailyLimitIncreaseCancelled(token, t.pendingLimit);
+        t.pendingLimit = 0;
+        t.pendingAfter = 0;
     }
 
     function _settleGasCap() internal {

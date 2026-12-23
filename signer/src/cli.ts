@@ -45,6 +45,6 @@ switch (cmd) {
   }
   case "test-sign": out(`0x${LmsKeystore.open(dir).signUnmanaged(Number(values.q), msgBytes(), grind ?? 1).toString("hex")}`); break;
   default:
-    process.stderr.write("usage: cli.ts <keygen|pubkey|status|restore-state|reserve|sign|sign-next|test-sign> --dir <keydir> [--q n] [--msg 0x..] [--grind n] [--test --label s]\n");
+    process.stderr.write("usage: cli.ts <keygen|pubkey|status|restore-state|reserve|sign|sign-next|test-sign> --dir <keydir> [--q n] [--msg 0x..] [--grind n] [--test --label s]\nSet LMS_KEYSTORE_PASSPHRASE (12+ chars) to encrypt a live LMS seed at rest; test-only keys stay plaintext.\n");
     process.exit(2);
 }
