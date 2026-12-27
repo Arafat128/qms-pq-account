@@ -1,0 +1,125 @@
+export const GITHUB = "https://github.com/Arafat128/qms-pq-account";
+export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.0.0";
+export const LICENSE = "https://github.com/Arafat128/qms-pq-account/blob/main/LICENSE";
+export const ISSUES = "https://github.com/Arafat128/qms-pq-account/issues";
+export const BUNDLER = "https://qms-pq-bundler.onrender.com";
+export const EXPLORER = "https://testnet.qmsscan.io";
+export const TELEGRAM = "https://t.me/qmspqwallet";
+export const TELEGRAM_CHAT = "https://t.me/qmspqwallet_chat";
+
+export const CONTRACTS = [
+  {
+    name: "EntryPoint v0.7",
+    sub: "Canonical ERC-4337 entry point · QMS Testnet 2 (Chain ID 19480)",
+    value: "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    href: `${EXPLORER}/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032`,
+  },
+  {
+    name: "PQAccountV2.2 Factory",
+    sub: "Counterfactual smart account factory",
+    value: "0xc0e3F6e65979466694C74e10A09019a3279ded21",
+    href: `${EXPLORER}/address/0xc0e3F6e65979466694C74e10A09019a3279ded21`,
+  },
+  {
+    name: "LMSVerifierHarness",
+    sub: "On-chain RFC 8554 LMS signature verifier",
+    value: "0x935f540305094f125078bc0d2dbf5681e67b0eda",
+    href: `${EXPLORER}/address/0x935f540305094f125078bc0d2dbf5681e67b0eda`,
+  },
+  {
+    name: "Public ERC-4337 Bundler",
+    sub: "UserOperation JSON-RPC endpoint",
+    value: BUNDLER,
+    href: BUNDLER,
+  },
+] as const;
+
+export const EIP6963_SNIPPET = `window.addEventListener("eip6963:announceProvider", (event) => {
+  const { info, provider } = event.detail;
+  if (info.name.toLowerCase().includes("pq wallet")) {
+    provider.request({ method: "eth_requestAccounts" }).then((accounts) => {
+      console.log("Connected PQ Smart Account:", accounts[0]);
+    });
+  }
+});
+
+// Trigger installed EIP-6963 wallets to announce themselves
+window.dispatchEvent(new Event("eip6963:requestProvider"));`;
+
+export const FAQS = [
+  {
+    q: "Why does PQ Wallet use LMS signatures instead of ECDSA?",
+    a: "Standard Ethereum wallets rely on secp256k1 ECDSA, which a sufficiently powerful quantum computer could break using Shor's algorithm. PQ Wallet replaces ECDSA owner keys entirely with stateful Leighton-Micali Signatures (LMS, RFC 8554 / NIST SP 800-208), whose security depends solely on SHA-256 hash resistance.",
+  },
+  {
+    q: "How does stateful LMS key backup and recovery work?",
+    a: "Because each LMS leaf index can only be used once, safely restoring a wallet requires both your encrypted seed/recovery phrase and knowing which leaf indices were already spent. PQ Wallet tracks used leaves on-chain and locally with crash-safe reservation, and our Phase 2 sprint adds seamless encrypted backup with automatic on-chain index sync on restore.",
+  },
+  {
+    q: "How does ERC-4337 account abstraction work on QMS Testnet 2?",
+    a: "Instead of an EOA, your wallet is a smart contract (PQAccountV2.2) deployed counterfactually via our factory. When you approve a transaction, the extension signs an ERC-4337 UserOperation with LMS and sends it to the public bundler, which submits it to canonical EntryPoint v0.7 for on-chain verification by LMSVerifierHarness.",
+  },
+  {
+    q: "Which dApps can connect to PQ Wallet?",
+    a: "Any web3 dApp that supports EIP-6963 multi-wallet discovery (including wagmi, RainbowKit, and Web3Modal apps), standard EIP-1193 injected providers, or WalletConnect v2 can connect directly to PQ Wallet on QMS Testnet 2 (Chain ID 19480).",
+  },
+  {
+    q: "Is PQ Wallet open source and non-custodial?",
+    a: "Yes. All smart contracts, verifier code, and the browser extension are open source under the MIT License. Private keys are generated and encrypted locally in your browser using Argon2id + AES-256-GCM and are never transmitted to any server.",
+  },
+  {
+    q: "How do I report issues or join the PQ Wallet community?",
+    a: "Follow announcements in the PQ Wallet Telegram Channel, ask questions in the Community Chat, or file technical bug reports and feature requests on GitHub Issues.",
+  },
+] as const;
+
+export const STAGES = [
+  {
+    pill: "STAGE 01 · LMS MERKLE SIGNING",
+    kicker: "STAGE 01 / 04 · BROWSER EXTENSION & DAPP",
+    title: "LMS Merkle Tree Signing (EIP-6963)",
+    desc: "The extension reserves the next unused one-time LMS leaf, hashes the UserOperation with SHA-256, and generates a leaf-to-root Merkle authentication path locally.",
+    l1: "Signature Scheme",
+    v1: "LMS_SHA256_M32_H10",
+    l2: "dApp Discovery",
+    v2: "EIP-6963 / WC v2",
+    l3: "Leaf Protection",
+    v3: "Crash-Safe 1-Time",
+  },
+  {
+    pill: "STAGE 02 · ERC-4337 BUNDLER RELAY",
+    kicker: "STAGE 02 / 04 · PUBLIC BUNDLER",
+    title: "UserOperation Bundler Relay",
+    desc: "The signed UserOperation travels over JSON-RPC to the hardened public bundler, which simulates validation rules and batches operations for QMS Testnet 2.",
+    l1: "Bundler RPC",
+    v1: "qms-pq-bundler.onrender.com",
+    l2: "Method",
+    v2: "eth_sendUserOperation",
+    l3: "Protection",
+    v3: "Allowlist + Rate Limit",
+  },
+  {
+    pill: "STAGE 03 · ENTRYPOINT V0.7 GATEWAY",
+    kicker: "STAGE 03 / 04 · CANONICAL ENTRYPOINT",
+    title: "EntryPoint v0.7 Validation Gateway",
+    desc: "Canonical EntryPoint v0.7 receives the bundle on-chain, invokes validateUserOp on your PQ smart account, and handles gas accounting and execution routing.",
+    l1: "Contract",
+    v1: "0x0000...7da032",
+    l2: "Standard",
+    v2: "ERC-4337 v0.7",
+    l3: "Execution",
+    v3: "handleOps()",
+  },
+  {
+    pill: "STAGE 04 · ON-CHAIN LMS FINALITY",
+    kicker: "STAGE 04 / 04 · QMS TESTNET 2",
+    title: "PQAccountV2.2 + LMSVerifierHarness",
+    desc: "LMSVerifierHarness verifies the SHA-256 Merkle proof on-chain in 135,834 gas, enforces daily spending limits, executes the call, and emits finality back to your wallet.",
+    l1: "Verifier",
+    v1: "LMSVerifierHarness",
+    l2: "Validation Gas",
+    v2: "135,834 gas",
+    l3: "Network",
+    v3: "QMS Testnet 2 (19480)",
+  },
+] as const;

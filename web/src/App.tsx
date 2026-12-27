@@ -1,196 +1,534 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DecryptedText } from "./components/DecryptedText";
+import { TypeLines } from "./components/TypeLines";
+import {
+  BUNDLER, CONTRACTS, EIP6963_SNIPPET, EXPLORER, FAQS, GITHUB, ISSUES, LICENSE, RELEASE, STAGES, TELEGRAM, TELEGRAM_CHAT,
+} from "./content";
+import { formatCount, useLiveStats, usePrefersReducedMotion } from "./hooks";
+import { mountPipeline } from "./viz/pipeline";
 
-interface Op {
-  label: string; via: string; leaf: number; userOpHash: string; tx: string; block?: number;
-  receiptGasUsed?: number; userOpActualGasUsed: number; success: boolean; at?: string;
-}
-interface Status {
-  account: string; chainId: number; explorer: string; balance: string; deposit: string; keyEpoch: number;
-  keyMatchesChain: boolean; leaves: { used: number; capacity: number }; bundlerOnline: boolean; history: Op[];
-}
-interface Bench {
-  cap: number; verificationGasLimit: number; rows: { label: string; gas: number; kind: "ref" | "opt" | "worst" }[];
-  samples: { local: number; qms: number }; live: { ops: number; mean: number; min: number; max: number } | null;
-}
-type Phase = { kind: "idle" } | { kind: "sending" } | { kind: "done"; op: Op } | { kind: "error"; message: string };
+type Route = "/" | "/docs" | "/roadmap" | "/faq" | "/how-it-works";
 
-async function signerToken(): Promise<string> {
-  const meta = document.querySelector<HTMLMetaElement>('meta[name="signer-token"]');
-  if (meta?.content) return meta.content;
-  const r = await fetch("/api/session");
-  if (!r.ok) throw new Error("Could not start a signer session. Reload the app.");
-  return (await r.json()).token as string;
-}
+const NAV: { href: Route; label: string }[] = [
+  { href: "/", label: "Overview" },
+  { href: "/how-it-works", label: "How It Works" },
+  { href: "/docs", label: "Docs" },
+  { href: "/roadmap", label: "Roadmap" },
+  { href: "/faq", label: "FAQ" },
+];
 
-const short = (h: string, n = 6) => `${h.slice(0, n + 2)}…${h.slice(-4)}`;
-const fmt = (n?: number) => (n === undefined ? "—" : n.toLocaleString("en-US"));
-const qms = (s: string) => Number(s).toLocaleString("en-US", { maximumFractionDigits: 6 });
+function currentRoute(): Route {
+  const hash = window.location.hash.replace("#", "");
+  if (hash === "docs") return "/docs";
+  if (hash === "roadmap") return "/roadmap";
+  if (hash === "faq") return "/faq";
+  if (hash === "how-it-works") return "/how-it-works";
+  if (hash === "architecture") return "/";
+  const path = window.location.pathname.replace(/\/$/, "") || "/";
+  if (path === "/docs" || path === "/roadmap" || path === "/faq" || path === "/how-it-works") return path;
+  return "/";
+}
 
 export function App() {
-  const [status, setStatus] = useState<Status | null>(null);
-  const [loadError, setLoadError] = useState(false);
-  const [mode, setMode] = useState<"transfer" | "noop">("transfer");
-  const [to, setTo] = useState("");
-  const [amount, setAmount] = useState("0.0001");
-  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const [bench, setBench] = useState<Bench | null>(null);
-
-  const refresh = useCallback(async () => {
-    try {
-      const r = await fetch("/api/status");
-      if (!r.ok) throw new Error();
-      setStatus(await r.json());
-      setLoadError(false);
-    } catch { setLoadError(true); }
-  }, []);
+  const [route, setRoute] = useState<Route>(() => currentRoute());
+  const [menuOpen, setMenuOpen] = useState(false);
+  const stats = useLiveStats();
 
   useEffect(() => {
-    fetch("/api/benchmark").then((r) => (r.ok ? r.json() : null)).then(setBench).catch(() => setBench(null));
-  }, [status?.history.length]);
+    const sync = () => {
+      const next = currentRoute();
+      const hash = window.location.hash.replace("#", "");
+      if (window.location.hash && hash !== "architecture") window.history.replaceState({}, "", next);
+      setRoute(next);
+      setMenuOpen(false);
+      if (hash === "architecture") {
+        window.requestAnimationFrame(() => document.getElementById("architecture")?.scrollIntoView());
+        return;
+      }
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", sync);
+    sync();
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
+  }, []);
 
-  useEffect(() => { refresh(); const t = setInterval(refresh, 15000); return () => clearInterval(t); }, [refresh]);
-
-  async function send(e: React.FormEvent) {
-    e.preventDefault();
-    setPhase({ kind: "sending" });
-    try {
-      const token = await signerToken();
-      const chainId = status?.chainId ?? 19480;
-      const r = await fetch("/api/send", {
-        method: "POST", headers: { "content-type": "application/json", "x-signer-token": token },
-        body: JSON.stringify(mode === "transfer"
-          ? { kind: "transfer", to, amountQms: amount, chainId, confirm: true }
-          : { kind: "noop", chainId, confirm: true }),
-      });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error ?? "Send failed.");
-      setPhase({ kind: "done", op: j });
-      refresh();
-    } catch (err) { setPhase({ kind: "error", message: err instanceof Error ? err.message : "Send failed." }); }
-  }
-
-  const ex = status?.explorer ?? "https://testnet.qmsscan.io";
-  const used = status?.leaves.used ?? 0, cap = status?.leaves.capacity ?? 1024;
-  const history = [...(status?.history ?? [])].reverse();
+  const go = (href: string) => {
+    window.history.pushState({}, "", href);
+    setRoute(currentRoute());
+    setMenuOpen(false);
+    if (href.includes("architecture")) {
+      window.requestAnimationFrame(() => document.getElementById("architecture")?.scrollIntoView());
+      return;
+    }
+    window.scrollTo(0, 0);
+  };
 
   return (
-    <div className="page">
-      <header>
-        <div className="brand">
-          <div className="logo">PQ</div>
-          <div>
-            <h1>Post-Quantum Account</h1>
-            <p className="sub">ERC-4337 smart account secured by LMS hash-based signatures · QMS Testnet 2</p>
-          </div>
-        </div>
-        <div className="pills">
-          <span className={`pill ${status?.bundlerOnline ? "ok" : "warn"}`}>{status?.bundlerOnline ? "Bundler online" : "Bundler offline"}</span>
-          <span className="pill">Chain {status?.chainId ?? 19480}</span>
-        </div>
-      </header>
-
-      {loadError && <div className="banner">Can't reach the signer service. Start it and reload.</div>}
-
-      <section className="grid">
-        <div className="card wide">
-          <div className="label">Account</div>
-          <a className="mono big" href={status ? `${ex}/address/${status.account}` : undefined} target="_blank" rel="noreferrer">
-            {status?.account ?? "Loading…"}
+    <div className="shell">
+      <div className="frame">
+        <div className="gridbg" aria-hidden="true" />
+        <header className="nav">
+          <a className="brand" href="/" onClick={(e) => { e.preventDefault(); go("/"); }}>
+            <img src="/logo-white.png" alt="PQ Wallet" width="38" height="32" />
+            <span>PQ Wallet</span>
           </a>
-          <div className="meta">No ECDSA owner. Every operation is authorized by a one-time LMS signature (RFC 8554, SHA-256).</div>
-        </div>
-        <div className="card">
-          <div className="label">Balance</div>
-          <div className="value">{status ? qms(status.balance) : "—"} <span className="unit">QMS</span></div>
-          <div className="meta">Gas deposit {status ? qms(status.deposit) : "—"} QMS</div>
-        </div>
-        <div className="card">
-          <div className="label">One-time signatures used</div>
-          <div className="value">{used} <span className="unit">/ {cap}</span></div>
-          <div className="bar"><div style={{ width: `${Math.max(0.5, (100 * used) / cap)}%` }} /></div>
-          <div className="meta">Key epoch {status?.keyEpoch ?? 0} · LMS-H10 / W4 {status && !status.keyMatchesChain ? "· key mismatch" : ""}</div>
-        </div>
-      </section>
-
-      <section className="grid two">
-        <form className="card" onSubmit={send}>
-          <div className="label">New operation</div>
-          <div className="tabs">
-            <button type="button" className={mode === "transfer" ? "on" : ""} onClick={() => setMode("transfer")}>Transfer QMS</button>
-            <button type="button" className={mode === "noop" ? "on" : ""} onClick={() => setMode("noop")}>No-op call</button>
+          <nav className="links" aria-label="Primary">
+            {NAV.map((item) => (
+              <a key={item.href} href={item.href} className={route === item.href ? "on" : ""} onClick={(e) => { e.preventDefault(); go(item.href); }}>
+                {item.label}
+              </a>
+            ))}
+          </nav>
+          <div className="navr">
+            <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
+            <a className="dl" href={RELEASE} target="_blank" rel="noopener">Download v1.0.0 ↓</a>
           </div>
-          {mode === "transfer" ? (
-            <>
-              <label>Recipient<input className="mono" placeholder="0x…" value={to} onChange={(e) => setTo(e.target.value.trim())} required pattern="^0x[0-9a-fA-F]{40}$" /></label>
-              <label>Amount (QMS, max 0.01)<input value={amount} onChange={(e) => setAmount(e.target.value.trim())} required inputMode="decimal" /></label>
-            </>
-          ) : (
-            <p className="meta">Calls the account itself with no value. Useful to see the cost of authorization alone.</p>
-          )}
-          <button className="primary" disabled={phase.kind === "sending" || !status?.bundlerOnline}>
-            {phase.kind === "sending" ? "Signing and waiting for inclusion…" : "Sign with LMS and send"}
+          <button className="menu-toggle" type="button" aria-expanded={menuOpen} aria-label="Toggle navigation menu" onClick={() => setMenuOpen((v) => !v)}>
+            {menuOpen ? "Close" : "Menu"}
           </button>
-          {phase.kind === "done" && (
-            <div className="result ok" data-testid="result">
-              Included in block {phase.op.block}. Leaf {phase.op.leaf}, {fmt(phase.op.userOpActualGasUsed)} gas.{" "}
-              <a href={`${ex}/tx/${phase.op.tx}`} target="_blank" rel="noreferrer">View transaction</a>
-            </div>
-          )}
-          {phase.kind === "error" && <div className="result err">{phase.message}</div>}
-        </form>
-        <div className="card">
-          <div className="label">How a send works</div>
-          <ol className="steps">
-            <li>The signer reserves the next unused leaf and saves it to disk first.</li>
-            <li>The leaf index becomes the operation's nonce key, so it can only ever be used once on chain.</li>
-            <li>The operation hash is signed with LMS on this machine. The key never reaches the browser.</li>
-            <li>The bundler simulates it and submits it to EntryPoint v0.7.</li>
-          </ol>
+        </header>
+        {menuOpen && (
+          <div className="mobile-menu">
+            {NAV.map((item) => (
+              <a key={item.href} href={item.href} onClick={(e) => { e.preventDefault(); go(item.href); }}>{item.label}</a>
+            ))}
+            <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.0.0 ↓</a>
+          </div>
+        )}
+
+        {route === "/" && <Home stats={stats} go={go} />}
+        {route === "/how-it-works" && <HowItWorks />}
+        {route === "/docs" && <Docs key={typeof window !== "undefined" ? window.location.search : ""} />}
+        {route === "/roadmap" && <Roadmap />}
+        {route === "/faq" && <Faq />}
+        <Footer stats={stats} go={go} />
+      </div>
+    </div>
+  );
+}
+
+function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href: string) => void }) {
+  return (
+    <>
+      <section className="hero">
+        <div className="hl">
+          <div className="status">
+            <span className="chip"><i />QMS Testnet 2 · Live{stats.blockNumber ? ` · Block #${formatCount(stats.blockNumber)}` : ""}</span>
+            <span className="chip">ERC-4337 v0.7</span>
+            <span className="chip">LMS Post-Quantum</span>
+            <span className="chip">v1.0.0</span>
+          </div>
+          <h1>
+            <DecryptedText text="ZERO" /><br />
+            <span className="o"><DecryptedText text="ECDSA" /></span><br />
+            <span className="lm"><DecryptedText text="OWNER KEYS." /></span>
+          </h1>
+          <p className="lead">Post-quantum LMS ERC-4337 smart accounts and a browser extension wallet, built natively for QMS Testnet 2.</p>
+          <div className="cta">
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.0.0 ↓</a>
+            <a href="/how-it-works" onClick={(e) => { e.preventDefault(); go("/how-it-works"); }}>Explore 3D Pipeline →</a>
+            <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Read Docs →</a>
+          </div>
+        </div>
+        <div className="hr">
+          <div className="term">
+            <div className="bar"><span>userop.verify · pqaccountv2.2</span><span>live readout</span></div>
+            <TypeLines lines={[
+              { n: "01", k: "scheme", v: "LMS_SHA256_M32_H10" },
+              { n: "02", k: "lmots", v: "LMOTS_SHA256_N32_W4" },
+              { n: "03", k: "leaf", v: "reserved", note: "// crash-safe, one-time", accent: true },
+              { n: "04", k: "hash", v: "SHA-256(UserOperation)" },
+              { n: "05", k: "path", v: "leaf → root", note: "// local Merkle path" },
+              { n: "06", k: "route", v: "bundler → EntryPoint v0.7" },
+              { n: "07", k: "verify", v: "LMSVerifierHarness", accent: true },
+              { n: "08", k: "ecdsa", v: "none" },
+            ]} />
+          </div>
+          <div className="bignum">
+            <div><div className="n">{formatCount(stats.pqAccounts)}</div><div className="l">PQ Wallet accounts</div></div>
+            <div><div className="n">{formatCount(stats.pqUserOps)}</div><div className="l">PQ UserOperations</div></div>
+            <div><div className="n">{stats.blockNumber ? `#${formatCount(stats.blockNumber)}` : "—"}</div><div className="l">QMS Testnet 2 block</div></div>
+            <div><div className="n">{stats.bundlerOnline === undefined ? "—" : stats.bundlerOnline ? "ON" : "OFF"}</div><div className="l">Public bundler</div></div>
+          </div>
         </div>
       </section>
+      <Ticker />
+      <Features />
+      <Architecture />
+    </>
+  );
+}
 
-      {bench && (
-        <section className="card" data-testid="benchmark">
-          <div className="label">Gas benchmark · signature verification</div>
-          <p className="meta">Mean execution gas per signature (randomizer grinding 256). The dashed line is the 500,000 ERC-7562
-            verification cap; the bundler gives each operation {fmt(bench.verificationGasLimit)}.</p>
-          <div className="bench">
-            {bench.rows.map((r) => (
-              <div className="brow" key={r.label}>
-                <span>{r.label}</span>
-                <div className="btrack">
-                  <div className={`bfill ${r.kind}`} style={{ width: `${Math.min(100, (r.gas / bench.cap) * 100)}%` }} />
-                  <i className="cap" />
-                </div>
-                <span className="mono r">{fmt(r.gas)}</span>
-              </div>
-            ))}
-          </div>
-          <p className="meta">Local: Foundry, {bench.samples.local} signatures. QMS: live <span className="mono">eth_call</span> on QMS Testnet 2, {bench.samples.qms} signatures.
-            {bench.live && <> Live operations on this account cost {fmt(bench.live.mean)} gas per transaction on average ({fmt(bench.live.min)}–{fmt(bench.live.max)}, {bench.live.ops} ops, signature calldata included).</>}</p>
-        </section>
-      )}
-
-      <section className="card">
-        <div className="label">Activity</div>
-        <table>
-          <thead><tr><th>Operation</th><th>Leaf</th><th>Route</th><th className="r">Gas used</th><th>Transaction</th></tr></thead>
-          <tbody>
-            {history.map((o) => (
-              <tr key={o.userOpHash}>
-                <td>{o.label.replace(/^\d+\s/, "")}</td>
-                <td className="mono">{o.leaf}</td>
-                <td><span className={`tag ${o.via === "bundler" ? "b" : ""}`}>{o.via === "bundler" ? "Bundler" : "Direct"}</span></td>
-                <td className="r mono">{fmt(o.userOpActualGasUsed)}</td>
-                <td><a className="mono" href={`${ex}/tx/${o.tx}`} target="_blank" rel="noreferrer">{short(o.tx)}</a></td>
-              </tr>
-            ))}
-            {history.length === 0 && <tr><td colSpan={5} className="meta">No operations yet.</td></tr>}
-          </tbody>
-        </table>
-      </section>
-
-      <footer>Testnet only. Test QMS has no value. Each send must be confirmed here; this demo session stops after 0.05 QMS of transfers in total.</footer>
+function Ticker() {
+  const items = ["Smart Account · ERC-4337", "Browser Extension · EIP-6963", "WalletConnect v2", "Live Bundler", "Argon2id + AES-256-GCM", "MIT License"];
+  const loop = [...items, ...items];
+  return (
+    <div className="ticker" aria-hidden="true">
+      <div className="ticker-track">
+        {loop.map((item, i) => (
+          <span key={`${item}-${i}`}>{item}<i>/</i></span>
+        ))}
+      </div>
     </div>
+  );
+}
+
+function Features() {
+  return (
+    <section className="features">
+      <article>
+        <h3>Smart Account (ERC-4337)</h3>
+        <p>Post-quantum smart contract accounts on QMS Testnet 2, deployed counterfactually through the PQAccountV2.2 factory with the canonical EntryPoint v0.7.</p>
+        <span>Chain ID 19480</span>
+      </article>
+      <article>
+        <h3>Browser Extension (EIP-6963)</h3>
+        <p>Manifest V3 wallet for Chrome and Edge that announces itself to dApps through EIP-6963 and connects over an injected EIP-1193 provider or WalletConnect v2.</p>
+        <a href={RELEASE} target="_blank" rel="noopener">Release v1.0.0 ↗</a>
+      </article>
+      <article>
+        <h3>Live Bundler</h3>
+        <p>A dedicated public ERC-4337 UserOperation bundler behind a hardened JSON-RPC proxy with strict method allowlisting and rate limiting.</p>
+        <a href={BUNDLER} target="_blank" rel="noopener">qms-pq-bundler.onrender.com ↗</a>
+      </article>
+      <article>
+        <h3>Post-Quantum Security</h3>
+        <p>Stateful LMS hash-based signatures (RFC 8554 / NIST SP 800-208) verified on-chain instead of quantum-vulnerable ECDSA, with zero ECDSA owner keys.</p>
+        <span>LMS_SHA256_M32_H10</span>
+      </article>
+    </section>
+  );
+}
+
+function Architecture() {
+  const section = useRef<HTMLElement>(null);
+  const reduce = usePrefersReducedMotion();
+  const [progress, setProgress] = useState(reduce ? 1 : 0.25);
+
+  useEffect(() => {
+    if (reduce) {
+      setProgress(1);
+      return;
+    }
+    const onScroll = () => {
+      const el = section.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const view = window.innerHeight;
+      const raw = (view - rect.top) / (rect.height + view * 0.2);
+      setProgress(Math.max(0.08, Math.min(1, raw)));
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [reduce]);
+
+  const hot = Math.min(3, Math.floor(progress * 4));
+
+  return (
+    <section className="arch" id="architecture" ref={section}>
+      <div className="sechead">
+        <div className="idx">02 / Architecture<br />&amp; Benchmarks</div>
+        <h2>Engineered for<br />quantum resilience</h2>
+        <div className="side">4 stages · browser → chain</div>
+      </div>
+      <div className="pipe">
+        <div className="rail"><b style={{ width: `${progress * 100}%` }} /></div>
+        {[
+          ["STAGE 01", "LMS Sign", "The extension reserves the next unused one-time LMS leaf, hashes the UserOperation with SHA-256, and generates a leaf-to-root Merkle authentication path locally.", "Crash-safe 1-time leaf"],
+          ["STAGE 02", "Bundle UserOp", "The signed UserOperation goes to the dedicated public ERC-4337 bundler, behind a hardened JSON-RPC proxy with strict method allowlisting and rate limiting.", "Public bundler"],
+          ["STAGE 03", "EntryPoint v0.7", "The bundler submits the UserOperation to the canonical ERC-4337 EntryPoint v0.7 deployed on QMS Testnet 2.", "Chain ID 19480"],
+          ["STAGE 04", "On-Chain Verify", "PQAccountV2.2 and LMSVerifierHarness verify the LMS signature on-chain, with no ECDSA owner keys and no centralized co-signer.", "RFC 8554 / NIST SP 800-208"],
+        ].map((node, i) => (
+          <div className={`node${i <= hot ? " hot" : ""}`} key={node[0]}>
+            <div className="top"><span className="no">{node[0]}</span><span className="sq" /></div>
+            <h3>{node[1]}</h3>
+            <p>{node[2]}</p>
+            <div className="foot">{node[3]}</div>
+          </div>
+        ))}
+      </div>
+      <div className="mods">
+        <div className="mod"><div className="t">Guardrail</div><h4>Crash-Safe Leaf Reservation</h4><p>Each one-time LMS leaf index is atomically reserved before signing so a browser crash can never trigger state reuse.</p></div>
+        <div className="mod"><div className="t">Guardrail</div><h4>Foreign-Signer Detection</h4><p>Reconciles local leaf counters against on-chain account state before dispatching new UserOperations.</p></div>
+        <div className="mod"><div className="t">Guardrail</div><h4>Delayed Key Rotation</h4><p>Time-locked owner root replacement protects accounts against unauthorized key takeover.</p></div>
+        <div className="mod"><div className="t">Guardrail</div><h4>Daily Spending Limit</h4><p>Enforceable on-chain native value caps per 24-hour window directly inside PQAccountV2.2.</p></div>
+      </div>
+      <div className="specs">
+        <div className="sechead compact">
+          <div className="idx">Specs</div>
+          <h2>Cryptographic specs</h2>
+          <div className="side">LMS · SHA-256</div>
+        </div>
+        <div className="stat-row">
+          <div><b>135,834</b><span>validateUserOp gas</span></div>
+          <div><b>1,024</b><span>One-time leaves / key</span></div>
+          <div><b>0</b><span>ECDSA owner keys</span></div>
+        </div>
+        <ul>
+          <li><b>Signature Scheme</b> LMS_SHA256_M32_H10 + LMOTS_SHA256_N32_W4 (RFC 8554 / NIST SP 800-208).</li>
+          <li><b>ERC-7562 Compliance</b> On-chain validation measured at 135,834 gas, well under the 500,000 verification gas ceiling.</li>
+          <li><b>Local Vault Encryption</b> Argon2id key derivation + AES-256-GCM encrypted browser storage with 12-word recovery phrase.</li>
+        </ul>
+      </div>
+    </section>
+  );
+}
+
+function HowItWorks() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const apiRef = useRef<ReturnType<typeof mountPipeline> | null>(null);
+  const reduce = usePrefersReducedMotion();
+  const [stage, setStage] = useState(0);
+  const [cycle, setCycle] = useState(true);
+  const info = STAGES[stage];
+
+  useEffect(() => {
+    if (!canvasRef.current || !stageRef.current) return;
+    const mounted = mountPipeline({
+      canvas: canvasRef.current,
+      stageEl: stageRef.current,
+      reduce,
+      onStage: setStage,
+    });
+    apiRef.current = mounted;
+    return () => mounted();
+  }, [reduce]);
+
+  return (
+    <section className="page-block">
+      <div className="sechead">
+        <div className="idx">How It Works</div>
+        <h2>How post-quantum<br />ERC-4337 works</h2>
+        <div className="side">Orbit the 3D pipeline</div>
+      </div>
+      <p className="page-lead">Orbit the 3D pipeline or select a stage to inspect how an LMS-signed UserOperation travels from your browser to on-chain finality on QMS Testnet 2.</p>
+      <div className="viz-toolbar">
+        {STAGES.map((s, i) => (
+          <button key={s.pill} type="button" className={stage === i ? "on" : ""} onClick={() => { setCycle(false); apiRef.current?.setStage(i); }}>
+            {i + 1}. {["LMS Sign", "Bundle UserOp", "EntryPoint v0.7", "On-Chain Verify"][i]}
+          </button>
+        ))}
+        <button type="button" className={cycle ? "on" : ""} onClick={() => { const next = !cycle; setCycle(next); apiRef.current?.setAutoCycle(next); }}>
+          Auto-Cycle
+        </button>
+      </div>
+      <div className="viz-stage" ref={stageRef}>
+        <canvas ref={canvasRef} aria-label="Interactive 3D visualization of the PQ Wallet ERC-4337 post-quantum transaction flow" />
+        <div className="viz-badge">{info.pill}</div>
+        <div className="viz-hint">Drag to orbit 3D</div>
+      </div>
+      <div className="telemetry">
+        <div>
+          <div className="kicker">{info.kicker}</div>
+          <h3>{info.title}</h3>
+          <p>{info.desc}</p>
+        </div>
+        <div><span>{info.l1}</span><b>{info.v1}</b></div>
+        <div><span>{info.l2}</span><b>{info.v2}</b></div>
+        <div><span>{info.l3}</span><b>{info.v3}</b></div>
+      </div>
+    </section>
+  );
+}
+
+function Docs() {
+  const initial = new URLSearchParams(window.location.search).get("tab");
+  const [tab, setTab] = useState(initial === "security" || initial === "dapp" || initial === "contracts" ? initial : "quickstart");
+  const copy = async (text: string, btn: HTMLButtonElement) => {
+    try { await navigator.clipboard.writeText(text); } catch { /* ignore */ }
+    const orig = btn.textContent;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = orig; }, 1200);
+  };
+  return (
+    <section className="page-block">
+      <div className="sechead">
+        <div className="idx">Docs</div>
+        <h2>Developer &amp;<br />user docs</h2>
+        <div className="side">Install · integrate · verify</div>
+      </div>
+      <p className="page-lead">Everything needed to install PQ Wallet, integrate dApps via EIP-6963, and verify QMS Testnet 2 contracts.</p>
+      <div className="tabs" role="tablist" aria-label="Documentation sections">
+        {[["quickstart", "Quickstart"], ["dapp", "dApp Integration"], ["contracts", "Contracts & RPC"], ["security", "Security Model"]].map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => {
+            setTab(id);
+            const next = id === "quickstart" ? "/docs" : `/docs?tab=${id}`;
+            window.history.replaceState({}, "", next);
+          }}>{label}</button>
+        ))}
+      </div>
+      {tab === "quickstart" && (
+        <div className="doc-steps">
+          <article><span>01</span><h3>Install Extension v1.0.0</h3><p>Download the signed release archive from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a>, open Chrome or Edge Extensions, enable Developer Mode, and load the unpacked bundle.</p></article>
+          <article><span>02</span><h3>Initialize LMS Vault</h3><p>Generate a fresh post-quantum LMS key tree secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and confirm network selection: QMS Testnet 2 (Chain ID 19480).</p></article>
+          <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.2 via the factory and verifies your LMS signature on-chain.</p></article>
+        </div>
+      )}
+      {tab === "dapp" && (
+        <div className="code-wrap">
+          <p>PQ Wallet announces an EIP-1193 provider via EIP-6963 (automatically supported by wagmi, RainbowKit, Web3Modal, and custom dApps) and also supports WalletConnect v2 sessions.</p>
+          <div className="code-head"><span>EIP-6963 Discovery · JavaScript / TypeScript</span><button type="button" onClick={(e) => copy(EIP6963_SNIPPET, e.currentTarget)}>Copy</button></div>
+          <pre>{EIP6963_SNIPPET}</pre>
+        </div>
+      )}
+      {tab === "contracts" && (
+        <ul className="contract-list">
+          {CONTRACTS.map((c) => (
+            <li key={c.name}>
+              <div><b>{c.name}</b><span>{c.sub}</span></div>
+              <div>
+                <a href={c.href} target="_blank" rel="noopener">{c.value} ↗</a>
+                <button type="button" onClick={(e) => copy(c.value, e.currentTarget)}>Copy</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {tab === "security" && (
+        <div className="sec-grid">
+          <article><h3>Hash-Based Stateful LMS</h3><p>Built on RFC 8554 and NIST SP 800-208 using SHA-256 (LMS_SHA256_M32_H10). Security relies strictly on cryptographic hash pre-image resistance rather than elliptic curves vulnerable to Shor's algorithm.</p></article>
+          <article><h3>One-Time Leaf Protection</h3><p>Every signature consumes a unique one-time leaf index (0–1,023). The extension reserves the leaf atomically before signing and cross-checks on-chain state to prevent accidental leaf reuse.</p></article>
+          <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated directly by PQAccountV2.2 + LMSVerifierHarness without relying on any centralized co-signer.</p></article>
+          <article><h3>Non-Custodial Local Signing</h3><p>Private seeds and Merkle state never leave your device. Vault material is encrypted at rest using Argon2id and AES-256-GCM, reinforced by delayed key rotation and on-chain daily spending limits.</p></article>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Roadmap() {
+  return (
+    <section className="page-block">
+      <div className="sechead">
+        <div className="idx">Roadmap</div>
+        <h2>Path to<br />QMS Mainnet</h2>
+        <div className="side">Testnet → mainnet</div>
+      </div>
+      <p className="page-lead">Clear, milestone-driven execution from live post-quantum testnet infrastructure to mainnet readiness.</p>
+      <div className="road-grid">
+        <article>
+          <div className="road-top"><span>Phase 01</span><b>Live</b></div>
+          <h3>Testnet Foundation</h3>
+          <ul>
+            <li>PQAccountV2.2 &amp; LMSVerifierHarness verified on QMS Testnet 2</li>
+            <li>Dedicated public ERC-4337 v0.7 Bundler live</li>
+            <li>Chrome &amp; Edge Extension v1.0.0 with EIP-6963 &amp; WalletConnect v2</li>
+            <li>Argon2id + AES-256-GCM vault &amp; on-chain daily spending limits</li>
+          </ul>
+        </article>
+        <article>
+          <div className="road-top"><span>Phase 02</span><b>90-Day Sprint</b></div>
+          <h3>UX &amp; Ecosystem</h3>
+          <ul>
+            <li>Encrypted LMS key-backup &amp; automatic on-chain state-sync recovery</li>
+            <li>Sponsored-gas ERC-4337 Paymaster for frictionless onboarding</li>
+            <li>QMS ecosystem dApp onboarding &amp; integration starter kits</li>
+            <li>Guided multi-tree key rotation UX before leaf exhaustion</li>
+          </ul>
+        </article>
+        <article>
+          <div className="road-top"><span>Phase 03</span><b>Mainnet Prep</b></div>
+          <h3>Hardening &amp; Scale</h3>
+          <ul>
+            <li>External smart contract &amp; cryptographic security audit</li>
+            <li>Further LMS on-chain verification gas optimizations</li>
+            <li>Hardware &amp; multi-device backup verification workflows</li>
+            <li>PQ Wallet Mobile App (iOS &amp; Android) with native LMS signing &amp; WalletConnect</li>
+            <li>QMS Mainnet production deployment &amp; monitoring</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  );
+}
+
+function Faq() {
+  const [open, setOpen] = useState(0);
+  return (
+    <section className="page-block">
+      <div className="sechead">
+        <div className="idx">FAQ</div>
+        <h2>Frequently asked<br />questions</h2>
+        <div className="side">Keys · recovery · dApps</div>
+      </div>
+      <p className="page-lead">Key answers on post-quantum cryptography, stateful key recovery, and connecting dApps on QMS.</p>
+      <div className="faq-list">
+        {FAQS.map((item, i) => (
+          <div className={`faq-item${open === i ? " open" : ""}`} key={item.q}>
+            <button type="button" aria-expanded={open === i} onClick={() => setOpen(open === i ? -1 : i)}>
+              <span>{item.q}</span><i>{open === i ? "–" : "+"}</i>
+            </button>
+            {open === i && (
+              <p>
+                {item.q.startsWith("Is PQ Wallet") ? (
+                  <>Yes. All smart contracts, verifier code, and the browser extension are open source under the <a href={LICENSE} target="_blank" rel="noopener">MIT License</a>. Private keys are generated and encrypted locally in your browser using Argon2id + AES-256-GCM and are never transmitted to any server.</>
+                ) : item.q.startsWith("How do I report") ? (
+                  <>Follow announcements in the <a href={TELEGRAM} target="_blank" rel="noopener">PQ Wallet Telegram Channel</a>, ask questions in the <a href={TELEGRAM_CHAT} target="_blank" rel="noopener">Community Chat</a>, or file technical bug reports and feature requests on <a href={ISSUES} target="_blank" rel="noopener">GitHub Issues</a>.</>
+                ) : item.a}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Footer({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href: string) => void }) {
+  const live = useMemo(() => {
+    const bundler = stats.bundlerOnline === undefined ? "—" : stats.bundlerOnline ? "ONLINE" : "OFFLINE";
+    return `PQ WALLET ACCOUNTS ${formatCount(stats.pqAccounts)} · PQ USEROPERATIONS ${formatCount(stats.pqUserOps)} · BUNDLER ${bundler} · BLOCK ${stats.blockNumber ? `#${formatCount(stats.blockNumber)}` : "—"}`;
+  }, [stats]);
+  return (
+    <footer className="site-footer">
+      <div className="footer-top">
+        <div>
+          <a className="brand" href="/" onClick={(e) => { e.preventDefault(); go("/"); }}>
+            <img src="/logo-white.png" alt="" width="38" height="32" />
+            <span>PQ Wallet</span>
+          </a>
+          <p>The post-quantum smart account wallet built for QMS.</p>
+        </div>
+        <div>
+          <h4>Protocol</h4>
+          <a href="/" onClick={(e) => { e.preventDefault(); go("/"); }}>Overview</a>
+          <a href="/how-it-works" onClick={(e) => { e.preventDefault(); go("/how-it-works"); }}>How It Works</a>
+          <a href="/#architecture" onClick={(e) => { e.preventDefault(); go("/#architecture"); }}>Architecture</a>
+          <a href="/docs?tab=security" onClick={(e) => { e.preventDefault(); go("/docs?tab=security"); }}>Security</a>
+        </div>
+        <div>
+          <h4>Build</h4>
+          <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Docs</a>
+          <a href="/roadmap" onClick={(e) => { e.preventDefault(); go("/roadmap"); }}>Roadmap</a>
+          <a href={GITHUB} target="_blank" rel="noopener">GitHub</a>
+          <a href={RELEASE} target="_blank" rel="noopener">Extension v1.0.0</a>
+        </div>
+        <div>
+          <h4>Community</h4>
+          <a href={TELEGRAM} target="_blank" rel="noopener">Telegram Channel</a>
+          <a href={TELEGRAM_CHAT} target="_blank" rel="noopener">Community Chat</a>
+          <a href={EXPLORER} target="_blank" rel="noopener">Explorer</a>
+        </div>
+        <div>
+          <h4>Legal</h4>
+          <a href={LICENSE} target="_blank" rel="noopener">MIT License</a>
+          <a href="/faq" onClick={(e) => { e.preventDefault(); go("/faq"); }}>FAQ</a>
+          <a href={ISSUES} target="_blank" rel="noopener">Report an Issue</a>
+        </div>
+      </div>
+      <div className="status-banner">
+        <div>QMS TESTNET 2 · CHAIN ID 19480</div>
+        <strong>LIVE ON-CHAIN · ENTRYPOINT V0.7 · LMS POST-QUANTUM</strong>
+        <p>{live}</p>
+      </div>
+      <div className="footer-bottom">© 2026 PQ WALLET · MIT LICENSE</div>
+    </footer>
   );
 }
