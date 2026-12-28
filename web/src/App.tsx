@@ -85,7 +85,7 @@ export function App() {
           </nav>
           <div className="navr">
             <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
-            <a className="dl" href={RELEASE} target="_blank" rel="noopener">Download v1.0.0 ↓</a>
+            <a className="dl" href={RELEASE} target="_blank" rel="noopener">Download v1.1.0 ↓</a>
           </div>
           <button className="menu-toggle" type="button" aria-expanded={menuOpen} aria-label="Toggle navigation menu" onClick={() => setMenuOpen((v) => !v)}>
             {menuOpen ? "Close" : "Menu"}
@@ -97,7 +97,7 @@ export function App() {
               <a key={item.href} href={item.href} onClick={(e) => { e.preventDefault(); go(item.href); }}>{item.label}</a>
             ))}
             <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
-            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.0.0 ↓</a>
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.1.0 ↓</a>
           </div>
         )}
 
@@ -121,7 +121,7 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
             <span className="chip"><i />QMS Testnet 2 · Live{stats.blockNumber ? ` · Block #${formatCount(stats.blockNumber)}` : ""}</span>
             <span className="chip">ERC-4337 v0.7</span>
             <span className="chip">LMS Post-Quantum</span>
-            <span className="chip">v1.0.0</span>
+            <span className="chip">v1.1.0</span>
           </div>
           <h1>
             <DecryptedText text="ZERO" /><br />
@@ -130,7 +130,7 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
           </h1>
           <p className="lead">Post-quantum LMS ERC-4337 smart accounts and a browser extension wallet, built natively for QMS Testnet 2.</p>
           <div className="cta">
-            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.0.0 ↓</a>
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.1.0 ↓</a>
             <a href="/how-it-works" onClick={(e) => { e.preventDefault(); go("/how-it-works"); }}>Explore 3D Pipeline →</a>
             <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Read Docs →</a>
           </div>
@@ -189,7 +189,7 @@ function Features() {
       <article>
         <h3>Browser Extension (EIP-6963)</h3>
         <p>Manifest V3 wallet for Chrome and Edge that announces itself to dApps through EIP-6963 and connects over an injected EIP-1193 provider or WalletConnect v2.</p>
-        <a href={RELEASE} target="_blank" rel="noopener">Release v1.0.0 ↗</a>
+        <a href={RELEASE} target="_blank" rel="noopener">Release v1.1.0 ↗</a>
       </article>
       <article>
         <h3>Live Bundler</h3>
@@ -366,7 +366,7 @@ function Docs() {
       </div>
       {tab === "quickstart" && (
         <div className="doc-steps">
-          <article><span>01</span><h3>Install Extension v1.0.0</h3><p>Download the signed release archive from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a>, open Chrome or Edge Extensions, enable Developer Mode, and load the unpacked bundle.</p></article>
+          <article><span>01</span><h3>Install Extension v1.1.0</h3><p>Download the signed release archive from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a>, open Chrome or Edge Extensions, enable Developer Mode, and load the unpacked bundle.</p></article>
           <article><span>02</span><h3>Initialize LMS Vault</h3><p>Generate a fresh post-quantum LMS key tree secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and confirm network selection: QMS Testnet 2 (Chain ID 19480).</p></article>
           <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.2 via the factory and verifies your LMS signature on-chain.</p></article>
         </div>
@@ -419,7 +419,7 @@ function Roadmap() {
           <ul>
             <li>PQAccountV2.2 &amp; LMSVerifierHarness verified on QMS Testnet 2</li>
             <li>Dedicated public ERC-4337 v0.7 Bundler live</li>
-            <li>Chrome &amp; Edge Extension v1.0.0 with EIP-6963 &amp; WalletConnect v2</li>
+            <li>Chrome &amp; Edge Extension v1.1.0 with EIP-6963 &amp; WalletConnect v2</li>
             <li>Argon2id + AES-256-GCM vault &amp; on-chain daily spending limits</li>
           </ul>
         </article>
@@ -508,7 +508,7 @@ function Footer({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (hr
           <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Docs</a>
           <a href="/roadmap" onClick={(e) => { e.preventDefault(); go("/roadmap"); }}>Roadmap</a>
           <a href={GITHUB} target="_blank" rel="noopener">GitHub</a>
-          <a href={RELEASE} target="_blank" rel="noopener">Extension v1.0.0</a>
+          <a href={RELEASE} target="_blank" rel="noopener">Extension v1.1.0</a>
         </div>
         <div>
           <h4>Community</h4>
