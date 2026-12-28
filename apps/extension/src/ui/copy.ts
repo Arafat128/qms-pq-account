@@ -117,6 +117,18 @@ export function recoveryLines(r: { skippedLeaves: number; blockedProposeLeaves: 
   return out;
 }
 
+/** Ordinary LMS leaves available for sends. The rest of the 1,024-leaf key is reserved for rotation. */
+export const ORDINARY_LEAF_LIMIT = 1008;
+
+export function reservedLeafCount(total: number): number {
+  return Math.max(0, total - ORDINARY_LEAF_LIMIT);
+}
+
+/** Home signing-key copy: remaining is ordinary leaves, not unused leaves out of 1,024. */
+export function leafHomeSummary(leaf: { remaining: number; total: number }): string {
+  return `${leaf.remaining} ordinary signatures left. ${reservedLeafCount(leaf.total)} reserved for key rotation and cancellation.`;
+}
+
 /** After a restore or "Recover from chain". */
 export const RESTORE_ROTATION_TEXT = "You can still rotate your key and cancel a pending key change from this device.";
 export const BACKUP_RPC_NUDGE = "Recommended: add at least one backup RPC. It lets the wallet compare its network sources, and sends pause if they disagree about your account's key use.";

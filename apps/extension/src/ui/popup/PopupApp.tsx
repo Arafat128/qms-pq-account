@@ -112,7 +112,7 @@ export function PopupApp() {
     persistRead(next);
   }, [readIds, notifications, persistRead]);
 
-  if (!state) return <div className="app center"><Logo size={56} spin /></div>;
+  if (!state) return <div className="app center"><Logo size={56} /></div>;
   if (!state.hasVault) return <NoVault />;
   if (state.locked) return <Unlock state={state} onUnlocked={(s) => { setState(s); setRoute({ name: "home" }); }} />;
 

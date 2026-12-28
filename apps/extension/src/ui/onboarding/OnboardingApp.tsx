@@ -32,7 +32,7 @@ export function OnboardingApp() {
   const loaded = state !== null;
   useEffect(() => { if (loaded) history.replaceState(null, "", step === "welcome" ? location.pathname : `#${step}`); }, [step, loaded]);
 
-  if (!state) return <div className="page-wrap center"><Logo size={64} spin /></div>;
+  if (!state) return <div className="page-wrap center"><Logo size={64} /></div>;
   const progress = step === "create" ? 1 : step === "backup" ? 2 : step === "done" ? 3 : 0;
 
   return (
@@ -84,7 +84,7 @@ function Feature({ icon, title, children }: { icon: IconName; title: string; chi
 function Welcome({ onCreate, onRestore }: { onCreate: () => void; onRestore: () => void }) {
   return (
     <div className="welcome" data-testid="welcome">
-      <div className="hero-logo"><Logo size={92} spin /></div>
+      <div className="hero-logo"><Logo size={92} /></div>
       <h1 className="display">A wallet built for<br /><span className="grad-text">the quantum era</span></h1>
       <p className="lead wide">Every transaction is signed with LMS, a hash-based post-quantum signature, and checked on-chain by your own smart account on QMS. No ECDSA key exists that a quantum computer could break.</p>
       <div className="features">

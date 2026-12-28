@@ -6,7 +6,7 @@ export function NoVault() {
   return (
     <div className="app center hero-pop screen">
       <div className="glow" />
-      <Logo size={72} spin />
+      <Logo size={72} />
       <h1 className="title">PQ Wallet</h1>
       <p className="lead">A smart-account wallet secured by post-quantum LMS signatures.</p>
       <Button icon="plus" onClick={() => openFullPage()} data-testid="setup">Set up wallet</Button>

@@ -32,6 +32,12 @@ describe("Home tab history and scroll clearance", () => {
     expect(popup).toContain('label: "Activity"');
   });
 
+  it("labels Home signing keys as ordinary signatures left and keys used", () => {
+    const home = read("./Home.tsx");
+    expect(home).toContain("leafHomeSummary");
+    expect(home).toContain("keys used");
+  });
+
   it("expands the wallet shell when popup.html is opened in a full browser tab", () => {
     const css = read("../../styles.css");
     expect(css).toContain("@media (min-width: 500px) and (min-height: 700px)");

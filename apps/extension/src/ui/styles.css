@@ -46,7 +46,6 @@ img { display: block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes shimmer { from { background-position: -200px 0; } to { background-position: 200px 0; } }
 .screen, .panel { animation: rise 0.2s ease both; }
-.logo.spin { animation: spin 14s linear infinite; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

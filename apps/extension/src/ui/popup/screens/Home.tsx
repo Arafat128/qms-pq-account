@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } from "../../../shared/messages";
 import { api, errorText } from "../../api";
-import { foreignSlotsText, rotationUrgency } from "../../copy";
+import { foreignSlotsText, leafHomeSummary, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
@@ -224,7 +224,8 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         {leaf ? <LeafRing used={leaf.used} total={leaf.total} /> : <span className="skeleton ring-skel" />}
         <div className="leaf-copy">
           <strong>Post-quantum signing keys</strong>
-          <p className="micro">{leaf ? `${leaf.remaining} one-time signatures left.` : "Checking…"}</p>
+          <p className="micro" data-testid="leaf-summary">{leaf ? leafHomeSummary(leaf) : "Checking…"}</p>
+          {leaf && <p className="micro" data-testid="leaf-used">{leaf.used} of {leaf.total} keys used.</p>}
           <div className="leaf-links">
             <button type="button" className="link" onClick={() => nav({ name: "rotation" })} data-testid="open-rotation">Manage rotation →</button>
           </div>
