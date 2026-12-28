@@ -1,5 +1,3 @@
-import { useId } from "react";
-
 export type KnownTokenSymbol = "QMS" | "WQMS" | "USDC" | "USDT" | "ETH" | "WETH" | "BTC" | "WBTC" | "DAI";
 
 const KNOWN_MAP: Record<string, KnownTokenSymbol> = {
@@ -34,7 +32,6 @@ export function TokenIcon({
   size?: number;
   className?: string;
 }) {
-  const uid = useId().replace(/:/g, "");
   const known = resolveKnownToken(symbol);
   const label = `${symbol} icon`;
 
@@ -98,78 +95,16 @@ export function TokenIcon({
   if (known === "QMS" || known === "WQMS") {
     const wrapped = known === "WQMS";
     return (
-      <svg
-        className={className ? `token-icon ${className}` : "token-icon"}
-        width={size}
-        height={size}
-        viewBox="0 0 32 32"
+      <span
+        className={className ? `token-icon qms-mark ${className}` : "token-icon qms-mark"}
+        style={{ width: size, height: size }}
         role="img"
         aria-label={label}
         data-token-icon={known}
       >
-        <defs>
-          <linearGradient id={`qms-${uid}`} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#38F2E6" />
-            <stop offset="55%" stopColor="#26B8FF" />
-            <stop offset="100%" stopColor="#3B82F6" />
-          </linearGradient>
-        </defs>
-        <circle cx="16" cy="16" r="16" fill="#080E24" />
-        {wrapped && (
-          <circle
-            cx="16"
-            cy="16"
-            r="14.6"
-            fill="none"
-            stroke="#00D4D8"
-            strokeWidth="1.4"
-            strokeDasharray="3 2"
-            opacity="0.85"
-          />
-        )}
-        {/* Official PQ / QMS quantum orbit Q mark */}
-        <ellipse
-          cx="16"
-          cy="16"
-          rx="10.2"
-          ry="4.3"
-          fill="none"
-          stroke={`url(#qms-${uid})`}
-          strokeWidth="1.5"
-          transform="rotate(-28 16 16)"
-          opacity="0.95"
-        />
-        <ellipse
-          cx="16"
-          cy="16"
-          rx="10.2"
-          ry="4.3"
-          fill="none"
-          stroke={`url(#qms-${uid})`}
-          strokeWidth="1.35"
-          transform="rotate(30 16 16)"
-          opacity="0.55"
-        />
-        <circle cx="24.5" cy="11.4" r="1.65" fill="#47D7FF" />
-        <circle cx="16" cy="16" r="4.3" fill="none" stroke={`url(#qms-${uid})`} strokeWidth="2.35" />
-        <path d="M18.6 18.6l3.2 3.2" stroke={`url(#qms-${uid})`} strokeWidth="2.4" strokeLinecap="round" />
-        {wrapped && (
-          <g>
-            <circle cx="25.5" cy="25.5" r="5.5" fill="#00D4D8" stroke="#080E24" strokeWidth="1.4" />
-            <text
-              x="25.5"
-              y="27.8"
-              textAnchor="middle"
-              fontSize="6.4"
-              fontWeight="800"
-              fill="#051318"
-              fontFamily="Inter, system-ui, sans-serif"
-            >
-              W
-            </text>
-          </g>
-        )}
-      </svg>
+        <img src="/tokens/qms.png" alt="" width={size} height={size} />
+        {wrapped && <span className="token-wrap-badge">W</span>}
+      </span>
     );
   }
 
@@ -279,7 +214,7 @@ export function TokenIcon({
         fontSize="11.5"
         fontWeight="700"
         fill="#EEF2FF"
-        fontFamily="Inter, system-ui, sans-serif"
+        fontFamily="Space Grotesk, sans-serif"
       >
         {mono}
       </text>

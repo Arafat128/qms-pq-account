@@ -22,9 +22,13 @@ describe("Home tab history and scroll clearance", () => {
     expect(popup).toContain('data-testid={`tab-${t.name}`}');
   });
 
-  it("gives the popup scroll container enough bottom padding to clear the floating tab bar", () => {
+  it("keeps the tab bar in document flow so Home content is not covered", () => {
     const css = read("../../styles.css");
-    expect(css).toMatch(/\.content \{\s*(?:\/\*[\s\S]*?\*\/\s*)?padding:\s*8px 14px 108px;/);
-    expect(css).toContain(".tabbar-dock");
+    const popup = read("../PopupApp.tsx");
+    expect(css).toMatch(/\.content \{[^}]*overflow-y:\s*auto/);
+    expect(css).toMatch(/\.tabbar \{[^}]*flex:\s*none/);
+    expect(css).not.toContain(".tabbar-dock");
+    expect(popup).not.toContain("tab-qr");
+    expect(popup).toContain('label: "Activity"');
   });
 });

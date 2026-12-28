@@ -69,7 +69,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </Notice>
       )}
 
-      {/* Digital Bank Royal-Blue Hero Balance Card */}
       <section className="balance-card">
         <div className="bc-head">
           <span className="bc-label">Balance</span>
@@ -87,7 +86,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </div>
       </section>
 
-      {/* 3-Column Dark Rounded Action Tiles */}
       <div className="actions-grid">
         <button type="button" className="action-tile" onClick={() => nav({ name: "send" })} data-testid="go-send">
           <span className="action-disc"><Icon name="send" size={16} /></span>
@@ -103,7 +101,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </button>
       </div>
 
-      {/* Compact inline status strip for non-critical action items */}
       {!state.backupDone && (
         <button type="button" className="status-strip warn" onClick={() => nav({ name: "backup" })} data-testid="backup-strip">
           <Icon name="shield" size={15} />
@@ -126,7 +123,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </button>
       )}
 
-      {/* Tokens section */}
       <section className="section-block" data-testid="tokens-card">
         <div className="section-head">
           <h3>Tokens</h3>
@@ -174,7 +170,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </div>
       </section>
 
-      {/* Daily limit */}
       {status && (
         <section className="card tight stack-sm" data-testid="limit-card">
           <div className="row">
@@ -225,7 +220,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         </section>
       )}
 
-      {/* One-time keys & Backup */}
       <section className="card leaf-card" data-testid="leaf-card">
         {leaf ? <LeafRing used={leaf.used} total={leaf.total} /> : <span className="skeleton ring-skel" />}
         <div className="leaf-copy">
@@ -233,7 +227,6 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
           <p className="micro">{leaf ? `${leaf.remaining} one-time signatures left.` : "Checking…"}</p>
           <div className="leaf-links">
             <button type="button" className="link" onClick={() => nav({ name: "rotation" })} data-testid="open-rotation">Manage rotation →</button>
-            <button type="button" className="link muted-link" onClick={() => nav({ name: "backup" })} data-testid="go-backup">Backup</button>
           </div>
         </div>
       </section>

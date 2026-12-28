@@ -144,7 +144,7 @@ export function ConnectedSites({ nav, mode = "all" }: { nav: Nav; mode?: "all" |
   );
 
   return (
-    <div className="screen stack" data-testid="connected-sites">
+    <div className="screen stack" data-testid={wcOnly ? "connect-screen" : "connected-sites"}>
       <ScreenHead title={wcOnly ? "Connect an app" : "Connected sites"} onBack={() => nav({ name: wcOnly ? "home" : "settings" })} />
       {error && <p className="err" role="alert" data-testid="sites-error">{error}</p>}
       {wcOnly && wc}

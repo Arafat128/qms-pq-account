@@ -11,8 +11,8 @@ export function QrCode({ value, size = 184 }: { value: string; size?: number }) 
   }, [value]);
   return (
     <svg className="qr" width={size} height={size} viewBox={`-2 -2 ${n + 4} ${n + 4}`} role="img" aria-label="Address QR code" shapeRendering="crispEdges">
-      <rect x="-2" y="-2" width={n + 4} height={n + 4} fill="#f8fafc" rx="2" />
-      <path d={d} fill="#0b1124" />
+      <rect x="-2" y="-2" width={n + 4} height={n + 4} fill="#F2F3F0" rx="0" />
+      <path d={d} fill="#0B0C0E" />
     </svg>
   );
 }

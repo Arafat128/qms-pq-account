@@ -13,7 +13,7 @@ export function Receive({ view, nav }: { view: AccountView | null; nav: Nav }) {
       {view && (
         <>
           <div className="qr-card" data-testid="qr">
-            <QrCode value={view.address} size={176} />
+            <QrCode value={view.address} size={148} />
             <strong>{view.label}</strong>
             <AddressBlock address={view.address} />
             <div className="btn-row">

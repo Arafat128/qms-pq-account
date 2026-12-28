@@ -37,7 +37,7 @@ export function OnboardingApp() {
 
   return (
     <div className="page-wrap">
-      <div className="backdrop" aria-hidden="true"><span className="orb a" /><span className="orb b" /><span className="lattice" /></div>
+      <div className="backdrop" aria-hidden="true"><span className="lattice" /></div>
       <header className="page-top">
         <div className="brand"><Logo size={34} /><span>PQ Wallet</span><span className="micro">Post-Quantum</span></div>
         <span className="net-pill"><i className="dot" />QMS Testnet 2</span>
