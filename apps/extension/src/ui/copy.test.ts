@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { urgencyOf, type RotationStepView } from "../shared/messages";
-import { foreignSlotsText, gasCapLines, pendingCheckText, PROPOSE_BLOCKED_NOTICE, rotationUrgency, FOREIGN_ACK_EXPLAINER, FOREIGN_ACK_CHECK, fundsNotice, LOOKALIKE_WARNING, pendingSendsSummary, RELEASE_WARNING, releasedToast, stepHints, stepTitle, stepTone, WATCH_RESTART_HINT } from "./copy";
+import { foreignSlotsText, gasCapLines, pendingCheckText, PROPOSE_BLOCKED_NOTICE, rotationUrgency, FOREIGN_ACK_EXPLAINER, FOREIGN_ACK_CHECK, fundsNotice, LOOKALIKE_WARNING, pendingSendsSummary, RELEASE_WARNING, releasedToast, stepHints, stepTitle, stepTone, WATCH_RESTART_HINT, leafHomeSummary, reservedLeafCount } from "./copy";
 
 const step = (p: Partial<RotationStepView>): RotationStepView => ({ phase: "proposed", txHash: null, executeAfter: 100, pending: false, message: null, ...p });
 
@@ -124,6 +124,12 @@ describe("R5 follow-up wording", () => {
     expect(pendingCheckText({ ...c, cleared: 1, foreign: true })).toMatch(/security review/);
     expect(pendingCheckText({ ...c, unattributed: true })).toMatch(/check your activity/);
     expect(pendingCheckText({ ...c, incomplete: true })).toMatch(/tries again/);
+  });
+
+  it("describes ordinary signatures left and the reserved rotation keys", () => {
+    expect(reservedLeafCount(1024)).toBe(16);
+    expect(leafHomeSummary({ remaining: 1008, total: 1024 })).toBe("1008 ordinary signatures left. 16 reserved for key rotation and cancellation.");
+    expect(leafHomeSummary({ remaining: 998, total: 1024 })).toContain("998 ordinary signatures left");
   });
 
   it("public copy has no dev details", () => {

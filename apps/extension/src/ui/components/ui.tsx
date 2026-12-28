@@ -111,8 +111,8 @@ export function LeafRing({ used, total, size = 88 }: { used: number; total: numb
     <svg className={`ring ring-${tone}`} width={size} height={size} viewBox="0 0 88 88" aria-label={`${used} of ${total} one-time keys used`}>
       <circle cx="44" cy="44" r={r} className="ring-track" />
       <circle cx="44" cy="44" r={r} className="ring-fill" strokeDasharray={c} strokeDashoffset={c * (1 - Math.max(frac, 0.004))} transform="rotate(-90 44 44)" />
-      <text x="44" y="42" textAnchor="middle" className="ring-num">{used}</text>
-      <text x="44" y="56" textAnchor="middle" className="ring-sub">/ {total}</text>
+      <text x="44" y="40" textAnchor="middle" className="ring-num">{used}</text>
+      <text x="44" y="56" textAnchor="middle" className="ring-sub">used</text>
     </svg>
   );
 }

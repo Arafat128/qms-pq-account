@@ -105,7 +105,7 @@ export function Activity() {
   return (
     <div className="screen stack">
       <div className="screen-head spread">
-        <h2>History</h2>
+        <h2>Activity</h2>
         <a className="link accent-link" href={EXPLORER_URL} target="_blank" rel="noopener noreferrer">Explorer <Icon name="external" size={12} /></a>
       </div>
       {items === null && <div className="skeleton list-skel" />}

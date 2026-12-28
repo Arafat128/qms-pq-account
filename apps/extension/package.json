@@ -10,8 +10,8 @@
     "e2e": "node e2e/run.mjs"
   },
   "dependencies": {
-    "@fontsource/inter": "^5.1.0",
     "@fontsource/jetbrains-mono": "^5.1.0",
+    "@fontsource/space-grotesk": "^5.3.1",
     "@noble/hashes": "1.8.0",
     "@qms-pq/wallet-core": "file:../../packages/wallet-core",
     "@reown/walletkit": "1.7.0",

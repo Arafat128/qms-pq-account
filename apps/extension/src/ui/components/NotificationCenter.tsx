@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { urgencyOf, type AccountView, type SecurityAlertView, type StateView } from "../../shared/messages";
 import { recoveryLines, rotationUrgency } from "../copy";
 import { Icon, type IconName } from "./Icon";
-import { Button, Countdown } from "./ui";
+import { Countdown } from "./ui";
 import type { Nav } from "../popup/PopupApp";
 
 export interface WalletNotification {
@@ -222,11 +222,6 @@ export function NotificationCenter({
         </div>
       )}
 
-      {items.length > 0 && (
-        <div className="btn-row">
-          <Button variant="ghost" onClick={() => nav({ name: "home" })}>Back to home</Button>
-        </div>
-      )}
     </div>
   );
 }

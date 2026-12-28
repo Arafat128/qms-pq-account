@@ -33,7 +33,7 @@ export function Unlock({ state, onUnlocked }: { state: StateView; onUnlocked: (s
     <form className="app center unlock screen" onSubmit={submit}>
       <div className="glow" />
       <div className="w100"><SecurityAlerts locked /></div>
-      <Logo size={76} spin />
+      <Logo size={76} />
       <h1 className="title">Welcome back</h1>
       <p className="lead">Enter your password to unlock.</p>
       <div className="stack w100">

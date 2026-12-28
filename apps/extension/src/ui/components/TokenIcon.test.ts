@@ -15,22 +15,23 @@ describe("TokenIcon", () => {
     expect(resolveKnownToken("FOOBAR")).toBeNull();
   });
 
-  it("renders distinct official branded SVGs for each supported token", () => {
+  it("renders distinct official branded marks for each supported token", () => {
     const rendered = new Map<string, string>();
     for (const sym of OFFICIAL) {
       const html = renderToStaticMarkup(createElement(TokenIcon, { symbol: sym, size: 32 }));
-      expect(html).toContain("<svg");
       expect(html).toContain(`data-token-icon="${sym}"`);
       expect(html).toContain(`aria-label="${sym} icon"`);
       expect(html).not.toContain("http://");
       expect(html).not.toContain("https://");
       rendered.set(sym, html);
     }
-    expect(rendered.get("USDC")).toContain("#2775CA");
+    expect(rendered.get("USDC")).toContain("<svg");
     expect(rendered.get("USDT")).toContain("#26A17B");
     expect(rendered.get("ETH")).toContain("#627EEA");
     expect(rendered.get("BTC")).toContain("#F7931A");
     expect(rendered.get("DAI")).toContain("#F5AC37");
+    expect(rendered.get("QMS")).toContain('src="/tokens/qms.png"');
+    expect(rendered.get("WQMS")).toContain('src="/tokens/qms.png"');
     expect(rendered.get("QMS")).not.toBe(rendered.get("WQMS"));
     expect(rendered.get("ETH")).not.toBe(rendered.get("WETH"));
     expect(rendered.get("BTC")).not.toBe(rendered.get("WBTC"));

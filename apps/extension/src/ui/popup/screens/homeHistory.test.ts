@@ -22,9 +22,25 @@ describe("Home tab history and scroll clearance", () => {
     expect(popup).toContain('data-testid={`tab-${t.name}`}');
   });
 
-  it("gives the popup scroll container enough bottom padding to clear the floating tab bar", () => {
+  it("keeps the tab bar in document flow so Home content is not covered", () => {
     const css = read("../../styles.css");
-    expect(css).toMatch(/\.content \{\s*(?:\/\*[\s\S]*?\*\/\s*)?padding:\s*8px 14px 108px;/);
-    expect(css).toContain(".tabbar-dock");
+    const popup = read("../PopupApp.tsx");
+    expect(css).toMatch(/\.content \{[^}]*overflow-y:\s*auto/);
+    expect(css).toMatch(/\.tabbar \{[^}]*flex:\s*none/);
+    expect(css).not.toContain(".tabbar-dock");
+    expect(popup).not.toContain("tab-qr");
+    expect(popup).toContain('label: "Activity"');
+  });
+
+  it("labels Home signing keys as ordinary signatures left and keys used", () => {
+    const home = read("./Home.tsx");
+    expect(home).toContain("leafHomeSummary");
+    expect(home).toContain("keys used");
+  });
+
+  it("expands the wallet shell when popup.html is opened in a full browser tab", () => {
+    const css = read("../../styles.css");
+    expect(css).toContain("@media (min-width: 500px) and (min-height: 700px)");
+    expect(css).toMatch(/body\.popup \.app \{[^}]*height:\s*calc\(100vh - 32px\)/);
   });
 });

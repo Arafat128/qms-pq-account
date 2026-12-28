@@ -114,7 +114,7 @@ connect-src 'self' https: http://127.0.0.1:* http://localhost:*
 object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 ```
 
-No remote code, no `eval`/`new Function`, no inline script or style tags, no `wasm-unsafe-eval`. Fonts (Inter,
+No remote code, no `eval`/`new Function`, no inline script or style tags, no `wasm-unsafe-eval`. Fonts (Space Grotesk,
 JetBrains Mono) are bundled. The QR code is drawn as inline SVG. The build output was checked for `eval` and `new Function`.
 `connect-src` allows https so a user-chosen RPC works; actual network access is limited to the URLs in settings. The
 only other sources are the WalletConnect relay and Verify hosts, and the build fails if any other source is added.

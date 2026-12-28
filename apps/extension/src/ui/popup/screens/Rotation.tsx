@@ -80,7 +80,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           <LeafRing used={view.leaf.used} total={view.leaf.total} size={96} />
           <div className="stack-sm">
             <Row k="Used" v={view.leaf.used} mono />
-            <Row k="Left" v={view.leaf.remaining} mono />
+            <Row k="Ordinary left" v={view.leaf.remaining} mono />
             <Row k="Status" v={<span className={phase && FOREIGN.has(phase) ? "warn-text" : phase === "not-proposed" && !view.leaf.warn ? "ok-text" : "warn-text"} data-testid="rotation-phase">{phase ? PHASE_LABEL[phase] : "…"}</span>} />
             {(phase === "proposed" || phase === "foreign-pending") && executeAfter && <Row k="Activates in" v={<Countdown until={executeAfter} chainTime={view.status.rotation.chainTime} />} />}
             {urgency && <Row k="Keys" v={<span className={urgency.tone === "danger" ? "err-text" : "warn-text"} data-testid="rotation-urgency">{urgency.title}</span>} />}
