@@ -31,4 +31,10 @@ describe("Home tab history and scroll clearance", () => {
     expect(popup).not.toContain("tab-qr");
     expect(popup).toContain('label: "Activity"');
   });
+
+  it("expands the wallet shell when popup.html is opened in a full browser tab", () => {
+    const css = read("../../styles.css");
+    expect(css).toContain("@media (min-width: 500px) and (min-height: 700px)");
+    expect(css).toMatch(/body\.popup \.app \{[^}]*height:\s*calc\(100vh - 32px\)/);
+  });
 });
