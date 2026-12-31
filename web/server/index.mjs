@@ -73,7 +73,16 @@ export function createSiteServer() {
     }
 
     const pathname = url.split("?")[0];
-    let file = safeFile(pathname === "/" ? "/index.html" : pathname);
+    let file;
+    try {
+      file = safeFile(pathname === "/" ? "/index.html" : pathname);
+    } catch (e) {
+      if (!(e instanceof URIError)) throw e;
+      applySecurityHeaders(res);
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad request");
+      return;
+    }
     if (file && existsSync(file) && statSync(file).isFile()) {
       sendFile(res, file);
       return;
