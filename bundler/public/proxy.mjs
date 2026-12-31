@@ -220,6 +220,29 @@ export function createProxyHandler(options = {}) {
   const healthTimeoutMs = options.healthTimeoutMs ?? 3_000;
   const trustProxy = options.trustProxy ?? true;
   const now = options.now || (() => Date.now());
+  const healthLimiter = new RateLimiter({
+    limit: options.healthRateLimit ?? 30,
+    windowMs: options.rateWindowMs ?? 60_000,
+    maxEntries: options.maxRateEntries ?? 10_000,
+    now,
+  });
+  let healthInflight = null;
+  function probeHealth() {
+    if (!healthInflight) {
+      healthInflight = (async () => {
+        try {
+          const probeBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] });
+          const up = await postUpstream({ host: upstreamHost, port: upstreamPort, body: probeBody, timeoutMs: healthTimeoutMs });
+          if (up.status === 200) {
+            const parsed = JSON.parse(up.body.toString("utf8"));
+            if (typeof parsed?.result === "string" && parsed.result.toLowerCase() === expectedChainId) return true;
+          }
+        } catch { /* unreachable */ }
+        return false;
+      })().finally(() => { healthInflight = null; });
+    }
+    return healthInflight;
+  }
 
   const sendLimiter = new RateLimiter({
     limit: options.sendRateLimit ?? 10,
@@ -243,18 +266,14 @@ export function createProxyHandler(options = {}) {
         return;
       }
       const headOnly = req.method === "HEAD";
-      try {
-        const probeBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] });
-        const up = await postUpstream({ host: upstreamHost, port: upstreamPort, body: probeBody, timeoutMs: healthTimeoutMs });
-        if (up.status === 200) {
-          const parsed = JSON.parse(up.body.toString("utf8"));
-          if (typeof parsed?.result === "string" && parsed.result.toLowerCase() === expectedChainId) {
-            sendJson(res, 200, { ok: true, chainId: expectedChainId }, {}, headOnly);
-            return;
-          }
-        }
-      } catch {
-        // Upstream starting or unreachable
+      const hRate = healthLimiter.check(extractClientIp(req, trustProxy));
+      if (!hRate.allowed) {
+        sendJson(res, 429, { error: "Too many health requests" }, { "Retry-After": String(hRate.retryAfterSec) }, headOnly);
+        return;
+      }
+      if (await probeHealth()) {
+        sendJson(res, 200, { ok: true, chainId: expectedChainId }, {}, headOnly);
+        return;
       }
       sendJson(res, 503, { ok: false, status: "starting" }, { "Retry-After": "5" }, headOnly);
       return;
@@ -343,7 +362,7 @@ export function createProxyHandler(options = {}) {
     }
 
     const clientIp = extractClientIp(req, trustProxy);
-    const limiter = parsed.method === "eth_sendUserOperation" ? sendLimiter : readLimiter;
+    const limiter = (parsed.method === "eth_sendUserOperation" || parsed.method === "eth_estimateUserOperationGas") ? sendLimiter : readLimiter;
     const rate = limiter.check(clientIp);
     if (!rate.allowed) {
       sendJson(

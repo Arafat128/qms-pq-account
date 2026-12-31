@@ -5,7 +5,7 @@
   "scripts": {
     "start": "node --import ./loopback.mjs ./node_modules/@pimlico/alto/esm/cli/alto.js --config alto.config.json",
     "start:public": "node public/start.mjs",
-    "test": "node --test public/proxy.test.mjs public/loopback.test.mjs"
+    "test": "node --test public/*.test.mjs"
   },
   "dependencies": { "@pimlico/alto": "0.0.21" }
 }
