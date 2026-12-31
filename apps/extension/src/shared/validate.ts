@@ -35,7 +35,9 @@ const AMOUNT = /^(0|[1-9][0-9]{0,17})(\.[0-9]{1,18})?$/;
 export function parseAmount(input: string, decimals = 18): bigint | null {
   const s = input.trim();
   if (!AMOUNT.test(s)) return null;
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
   const [whole, frac = ""] = s.split(".");
+  if (frac.length > decimals) return null;
   return BigInt(whole!) * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, "0") || "0");
 }
 

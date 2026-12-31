@@ -35,7 +35,7 @@ const UNLIMITED_THRESHOLD = 1n << 255n;
 
 /** Decodes standard 68-byte ERC-20 approve(address,uint256) or transfer(address,uint256) calldata. */
 export function decodeErc20Call(data: string): DecodedErc20Call | null {
-  if (typeof data !== "string" || data.length !== 2 + 8 + 64 + 64 || !/^0x[0-9a-fA-F]{136}$/.test(data)) return null;
+  if (typeof data !== "string" || data.length < 2 + 8 + 64 + 64 || data.length % 2 !== 0 || !/^0x[0-9a-fA-F]+$/.test(data)) return null;
   const sel = data.slice(0, 10).toLowerCase();
   const kind = sel === "0x095ea7b3" ? "approve" : sel === "0xa9059cbb" ? "transfer" : null;
   if (!kind) return null;

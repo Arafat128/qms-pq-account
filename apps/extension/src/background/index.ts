@@ -14,6 +14,7 @@ import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from ".
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
+import { createDeferredKeys, openDeferred, sealDeferred, type DeferredKeys, type SealedDeferred } from "./deferredActivity";
 import { createDappHost, DappUserError } from "./dappHost";
 import { ScanRpc, emptyIncoming, scanIncoming, type IncomingItem, type IncomingState } from "./incoming";
 import { createWcHost } from "./wcHost";
@@ -254,6 +255,66 @@ function withActivityWrites<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+// Activity of sends that finished while the wallet was locked. Encrypted to a vault-held key and flushed on unlock.
+interface DeferredActivity { id: string; recipient: string | null; item: ActivityItem }
+const DEFERRED_STORAGE = "deferredActivity";
+const DEFERRED_KEY = "deferred-activity-key";
+let deferredQueue: Promise<unknown> = Promise.resolve();
+function withDeferred<T>(fn: () => Promise<T>): Promise<T> {
+  const run = deferredQueue.then(fn, fn);
+  deferredQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function deferredPublicKey(): Promise<JsonWebKey> {
+  let keys: DeferredKeys | null = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
+  if (!keys) {
+    keys = await createDeferredKeys();
+    await core.putAppData(DEFERRED_KEY, JSON.stringify(keys));
+  }
+  return keys.publicKey;
+}
+
+async function flushDeferredActivity(): Promise<void> {
+  await withDeferred(async () => {
+    if (core.isLocked()) return;
+    const pending = (await ext.get<SealedDeferred[]>(DEFERRED_STORAGE)) ?? [];
+    if (pending.length === 0) return;
+    const keys = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
+    if (!keys) return;
+    const remaining: SealedDeferred[] = [];
+    for (const sealed of pending) {
+      if (core.isLocked()) { remaining.push(sealed); continue; }
+      try {
+        const d = await openDeferred<DeferredActivity>(keys.privateKey, sealed);
+        await withActivityWrites(async () => {
+          const list = await readSealed<ActivityItem[]>(activityKey(d.id), []);
+          const exists = d.item.userOpHash && list.some((a) => a.userOpHash === d.item.userOpHash);
+          if (!exists) await core.putAppData(activityKey(d.id), JSON.stringify([d.item, ...list].slice(0, ACTIVITY_LIMIT)));
+        });
+        if (d.recipient) {
+          const known = await knownRecipients();
+          if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
+        }
+      } catch {
+        remaining.push(sealed);
+      }
+    }
+    if (remaining.length) await ext.set(DEFERRED_STORAGE, remaining);
+    else await ext.remove(DEFERRED_STORAGE);
+  });
+}
+
+async function deferActivity(publicKey: JsonWebKey, d: DeferredActivity): Promise<void> {
+  const sealed = await sealDeferred(publicKey, d);
+  await withDeferred(async () => {
+    const pending = (await ext.get<SealedDeferred[]>(DEFERRED_STORAGE)) ?? [];
+    await ext.set(DEFERRED_STORAGE, [...pending, sealed]);
+  });
+  // The user may have unlocked between the lock check and this write.
+  if (!core.isLocked()) await flushDeferredActivity().catch(() => undefined);
+}
+
 async function recordActivity(accountId: string, item: ActivityItem) {
   await withActivityWrites(async () => {
     const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
@@ -457,6 +518,7 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
 
 }
 
+
 const handlers: Handlers = {
   getState: () => stateView(),
 
@@ -490,6 +552,7 @@ const handlers: Handlers = {
         throw e;
       }
       await ext.remove("unlockGuard");
+      await flushDeferredActivity().catch(() => undefined);
     });
     touch();
     lastReconcile = null;
@@ -545,6 +608,7 @@ const handlers: Handlers = {
     await recordActivity(id, { kind: "daily-limit", method: "Cancel limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
+
 
   async listTokenBalances() {
     const id = await activeAccountId();
@@ -622,8 +686,12 @@ const handlers: Handlers = {
       if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
+    let deferredKey: JsonWebKey | null = null;
     let res;
-    try { res = await exclusive(() => core.buildAndSend(review.params)); }
+    try { touch(); res = await exclusive(async () => {
+      deferredKey = await deferredPublicKey().catch(() => null);
+      return core.buildAndSend(review.params);
+    }); }
     catch (e) {
       // The send failed before anything was signed: the same review can be sent again while it is still valid.
       if (!core.isLocked() && isNothingSigned(e) && Date.now() <= review.expiresAt && !reviews.has(reviewId)) {
@@ -632,15 +700,23 @@ const handlers: Handlers = {
       }
       throw e;
     }
+    let recipientSaved = res.status !== "included";
+    let recorded = false;
+    const to = review.params.to.toLowerCase();
     if (!core.isLocked()) {
       touch();
-      const to = review.params.to.toLowerCase();
       if (res.status === "included") {
         const known = await knownRecipients().catch(() => null);
-        if (known && !known.includes(to) && !core.isLocked()) await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500))).catch(() => undefined);
+        if (known && !known.includes(to) && !core.isLocked()) {
+          recipientSaved = await core.putAppData("recipients", JSON.stringify([...known, to].slice(-500))).then(() => true, () => false);
+        } else if (known && known.includes(to)) recipientSaved = true;
       }
-      const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: await tokenList().catch(() => [...DEFAULT_TOKENS]) });
-      if (!core.isLocked()) await recordActivity(id, { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() }).catch(() => undefined);
+    }
+    const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: core.isLocked() ? [...DEFAULT_TOKENS] : await tokenList().catch(() => [...DEFAULT_TOKENS]) });
+    const item: ActivityItem = { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() };
+    if (!core.isLocked()) recorded = await recordActivity(id, item).then(() => true, () => false);
+    if ((!recorded || !recipientSaved) && deferredKey) {
+      await deferActivity(deferredKey, { id, recipient: recipientSaved ? null : to, item }).catch(() => undefined);
     }
     void runWatch([id]);
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount, warning: res.status === "pending" ? res.warning ?? null : null };
