@@ -1386,6 +1386,58 @@ export class WalletCore {
     return this.sendCall(a, callData, "normal");
   }
 
+  private policyTarget(value: string, what: string): Address {
+    if (typeof value !== "string" || !isAddress(value, { strict: false })) fail("INVALID_INPUT", `${what} must be an address`);
+    const addr = getAddress(value);
+    if (/^0x0{40}$/.test(addr)) fail("INVALID_INPUT", `${what} must not be the zero address`);
+    return addr;
+  }
+
+  private async deployedAccount(accountId: string): Promise<AccountRecord> {
+    const a = this.acct(accountId);
+    const cs = await this.chain.accountState(a.address);
+    if (!cs.deployed) fail("INVALID_INPUT", "this account is not deployed yet; deploy it first (send from it), then change its spending policy on chain");
+    return a;
+  }
+
+  /**
+   * PQAccountV2.4: sets the per-token ERC-20 daily outflow cap (token base units) via a UserOp from the account itself.
+   * The default cap is 0, so token transfers and approvals are refused until a cap is set. Lowering is immediate and drops
+   * a pending raise of the same token; raising schedules the new cap after the security delay.
+   */
+  async setTokenDailyLimit(accountId: string, token: string, newLimit: bigint | string | number): Promise<SendResult> {
+    this.session();
+    const t = this.policyTarget(token, "token");
+    let limit: bigint;
+    try { limit = BigInt(newLimit); } catch { return fail("INVALID_INPUT", "token daily limit must be an integer"); }
+    if (limit < 0n || limit >= 1n << 256n) fail("INVALID_INPUT", "token daily limit out of uint256 range");
+    const a = await this.deployedAccount(accountId);
+    const callData = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "setTokenDailyLimit", args: [t, limit] });
+    return this.sendCall(a, callData, "normal");
+  }
+
+  /** Cancels a pending per-token daily-limit increase. */
+  async cancelTokenDailyLimitIncrease(accountId: string, token: string): Promise<SendResult> {
+    this.session();
+    const t = this.policyTarget(token, "token");
+    const a = await this.deployedAccount(accountId);
+    const callData = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelTokenDailyLimitIncrease", args: [t] });
+    return this.sendCall(a, callData, "normal");
+  }
+
+  /**
+   * Adds or removes an allowlist entry. Allowlisted recipients and spenders bypass the daily caps. Adding takes effect
+   * after the security delay; removing an entry (or a pending add) is immediate.
+   */
+  async setAllowlisted(accountId: string, target: string, allowed: boolean): Promise<SendResult> {
+    this.session();
+    const t = this.policyTarget(target, "target");
+    if (typeof allowed !== "boolean") fail("INVALID_INPUT", "allowed must be true or false");
+    const a = await this.deployedAccount(accountId);
+    const callData = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "setAllowlisted", args: [t, allowed] });
+    return this.sendCall(a, callData, "normal");
+  }
+
   /**
    * Everything up to (not including) leaf reservation: key reconciliation, leaf sync, daily-limit pre-check,
    * gas estimation and caps. V2.2 leaf classes: normal = execute(...) on leaves < 1008; propose = whole callData

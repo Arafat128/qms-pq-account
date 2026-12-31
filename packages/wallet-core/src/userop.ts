@@ -22,6 +22,9 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "pendingDailyLimit", stateMutability: "view", inputs: [], outputs: [{ name: "value", type: "uint128" }, { name: "executeAfter", type: "uint48" }] },
   { type: "function", name: "setDailyLimit", stateMutability: "nonpayable", inputs: [{ name: "newLimit", type: "uint128" }], outputs: [] },
   { type: "function", name: "cancelDailyLimitIncrease", stateMutability: "nonpayable", inputs: [], outputs: [] },
+  { type: "function", name: "setTokenDailyLimit", stateMutability: "nonpayable", inputs: [{ name: "token", type: "address" }, { name: "newLimit", type: "uint256" }], outputs: [] },
+  { type: "function", name: "cancelTokenDailyLimitIncrease", stateMutability: "nonpayable", inputs: [{ name: "token", type: "address" }], outputs: [] },
+  { type: "function", name: "setAllowlisted", stateMutability: "nonpayable", inputs: [{ name: "target", type: "address" }, { name: "allowed", type: "bool" }], outputs: [] },
   { type: "function", name: "isAllowlisted", stateMutability: "view", inputs: [{ name: "target", type: "address" }], outputs: [{ type: "bool" }] },
   // V2.2: a proposal is recorded in validation (KeyRotationRecorded) and its delay starts in execution (KeyRotationProposed).
   { type: "event", name: "KeyRotationRecorded", inputs: [{ name: "newEpoch", type: "uint64", indexed: true }, { name: "I", type: "bytes16", indexed: false }, { name: "root", type: "bytes32", indexed: false }] },

@@ -519,6 +519,65 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
 }
 
 
+// ---- spending policy: per-token daily caps (PQAccountV2.4) and the allowlist ----------------------------
+const POLICY_SELECTORS = {
+  version: "0xffa1ad74", tokenDailyLimit: "0xa8a839ed", pendingTokenDailyLimit: "0xf7de838f",
+  tokenRemainingToday: "0x45bc2138", allowlistStatus: "0xb183c1e0",
+} as const;
+
+async function policyCall(to: string, data: string): Promise<string | null> {
+  try {
+    const r = await fetch(settings.rpcUrl, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to, data }, "latest"] }),
+      credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) return null;
+    const body = (await r.json()) as { result?: unknown };
+    return typeof body.result === "string" && /^0x[0-9a-fA-F]*$/.test(body.result) ? body.result : null;
+  } catch { return null; }
+}
+const policyWord = (hex: string, i: number): bigint | null => (hex.length >= 2 + 64 * (i + 1) ? BigInt("0x" + hex.slice(2 + 64 * i, 2 + 64 * (i + 1))) : null);
+const policyAddressArg = (selector: string, address: string) => selector + address.slice(2).toLowerCase().padStart(64, "0");
+
+function decodeVersionString(hex: string | null): string | null {
+  if (!hex || hex.length < 2 + 128) return null;
+  const len = Number(policyWord(hex, 1) ?? 0n);
+  if (len <= 0 || len > 32 || hex.length < 2 + 128 + len * 2) return null;
+  const bytes = Uint8Array.from({ length: len }, (_, i) => parseInt(hex.slice(2 + 128 + i * 2, 4 + 128 + i * 2), 16));
+  return new TextDecoder().decode(bytes);
+}
+
+async function chainSeconds(): Promise<number | null> {
+  try {
+    const r = await fetch(settings.rpcUrl, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: ["latest", false] }),
+      credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await r.json()) as { result?: { timestamp?: string } };
+    return body.result?.timestamp ? Number(BigInt(body.result.timestamp)) : null;
+  } catch { return null; }
+}
+
+async function tokenDecimals(token: string): Promise<number> {
+  const known = (await tokenList()).find((t) => t.address.toLowerCase() === token.toLowerCase());
+  if (known) return known.decimals;
+  try { return (await fetchTokenMeta(settings.rpcUrl, token)).decimals; }
+  catch { throw new UserError("BAD_TOKEN", "Couldn't read this token's decimals from the network"); }
+}
+
+async function requireTokenCaps(account: string): Promise<void> {
+  const version = decodeVersionString(await policyCall(account, POLICY_SELECTORS.version));
+  const caps = await policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenDailyLimit, DEFAULT_TOKENS[0]!.address));
+  if (!caps || caps === "0x" || (version !== null && Number.parseFloat(version) < 2.4)) {
+    throw new UserError("UNSUPPORTED", "This account's contract has no per-token daily caps, so there is nothing to change");
+  }
+}
+
+const sentView = (res: { txHash?: string | null; userOpHash: string; leaf: number; deployedAccount: boolean; status: "included" | "reverted" | "pending"; warning?: string | null }) =>
+  ({ txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning });
+
 const handlers: Handlers = {
   getState: () => stateView(),
 
@@ -609,6 +668,72 @@ const handlers: Handlers = {
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
 
+
+  async getTokenPolicy({ token }) {
+    const id = await activeAccountId();
+    const account = core.getAddress(id);
+    const deployed = (await core.getAccountStatus(id)).deployed;
+    if (!deployed) return { supported: false, deployed: false, version: null, limit: null, remainingToday: null, pending: null, chainTime: null };
+    const [versionHex, limitHex, pendingHex, remainingHex, chainTime] = await Promise.all([
+      policyCall(account, POLICY_SELECTORS.version),
+      policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenDailyLimit, token)),
+      policyCall(account, policyAddressArg(POLICY_SELECTORS.pendingTokenDailyLimit, token)),
+      policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenRemainingToday, token)),
+      chainSeconds(),
+    ]);
+    const version = decodeVersionString(versionHex);
+    const limit = limitHex && limitHex !== "0x" ? policyWord(limitHex, 0) : null;
+    const supported = limit !== null && !(version !== null && Number.parseFloat(version) < 2.4);
+    if (!supported) return { supported: false, deployed: true, version, limit: null, remainingToday: null, pending: null, chainTime };
+    const pv = pendingHex ? policyWord(pendingHex, 0) : null;
+    const pa = pendingHex ? policyWord(pendingHex, 1) : null;
+    const remaining = remainingHex ? policyWord(remainingHex, 0) : null;
+    return {
+      supported: true, deployed: true, version,
+      limit: limit!.toString(), remainingToday: remaining === null ? null : remaining.toString(),
+      pending: pv !== null && pa !== null && pa > 0n ? { value: pv.toString(), executeAfter: Number(pa) } : null,
+      chainTime,
+    };
+  },
+
+  async setTokenDailyLimit({ token, limit }) {
+    const id = await activeAccountId();
+    const meta = await getMeta();
+    if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing token limits");
+    await requireTokenCaps(core.getAddress(id));
+    const raw = parseAmount(limit, await tokenDecimals(token));
+    if (raw === null) throw new UserError("BAD_LIMIT", "Enter a token limit of 0 or more, with no more decimals than the token uses");
+    const res = await exclusive(() => core.setTokenDailyLimit(id, token, raw));
+    await recordActivity(id, { kind: "daily-limit", method: "Update token limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    return sentView(res);
+  },
+
+  async cancelTokenDailyLimitIncrease({ token }) {
+    const id = await activeAccountId();
+    await requireTokenCaps(core.getAddress(id));
+    const res = await exclusive(() => core.cancelTokenDailyLimitIncrease(id, token));
+    await recordActivity(id, { kind: "daily-limit", method: "Cancel token limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    return sentView(res);
+  },
+
+  async getAllowlistStatus({ target }) {
+    const id = await activeAccountId();
+    const account = core.getAddress(id);
+    const [hex, chainTime] = await Promise.all([policyCall(account, policyAddressArg(POLICY_SELECTORS.allowlistStatus, target)), chainSeconds()]);
+    const allowed = hex ? policyWord(hex, 0) : null;
+    const pending = hex ? policyWord(hex, 1) : null;
+    if (allowed === null || pending === null) throw new UserError("UNAVAILABLE", "Couldn't read the allowlist from the network");
+    return { allowed: allowed !== 0n, pendingAfter: pending > 0n ? Number(pending) : null, chainTime };
+  },
+
+  async setAllowlisted({ target, allowed }) {
+    const id = await activeAccountId();
+    const meta = await getMeta();
+    if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the allowlist");
+    const res = await exclusive(() => core.setAllowlisted(id, target, allowed));
+    await recordActivity(id, { kind: "daily-limit", method: allowed ? "Add to allowlist" : "Remove from allowlist", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: target, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
+    return sentView(res);
+  },
 
   async listTokenBalances() {
     const id = await activeAccountId();

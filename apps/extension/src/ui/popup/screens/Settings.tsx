@@ -130,6 +130,10 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
             <span><Icon name="key" size={15} /> Key rotation</span>
             <Icon name="chevronRight" size={15} />
           </button>
+          <button type="button" className="settings-nav-row" onClick={() => nav({ name: "tokenPolicy" })} data-testid="open-token-policy">
+            <span><Icon name="sliders" size={15} /> Token limits & allowlist</span>
+            <Icon name="chevronRight" size={15} />
+          </button>
         </div>
       </section>
 

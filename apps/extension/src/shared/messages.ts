@@ -13,6 +13,11 @@ export type Request =
   | { type: "renameAccount"; id: string; label: string }
   | { type: "setDailyLimit"; dailyLimit: string }
   | { type: "cancelDailyLimitIncrease" }
+  | { type: "getTokenPolicy"; token: string }
+  | { type: "setTokenDailyLimit"; token: string; limit: string }
+  | { type: "cancelTokenDailyLimitIncrease"; token: string }
+  | { type: "getAllowlistStatus"; target: string }
+  | { type: "setAllowlisted"; target: string; allowed: boolean }
   | { type: "listTokenBalances" }
   | { type: "addToken"; address: string }
   | { type: "removeToken"; address: string }
@@ -73,6 +78,15 @@ export interface AccountSummary { id: string; label: string; address: string; ac
 export const urgencyOf = (l: { warn: boolean; urgent: boolean }): "none" | "soon" | "now" => (l.urgent ? "now" : l.warn ? "soon" : "none");
 export interface LeafView { used: number; total: number; warn: boolean; urgent: boolean; remaining: number; mustRotate: boolean }
 export type RotationPhase = "not-proposed" | "proposed" | "ready" | "foreign-pending" | "half-pending" | "foreign-half-pending";
+/** PQAccountV2.4 per-token daily cap. supported is false on older accounts (V2.2), which have no token caps. Amounts are raw token units. */
+export interface TokenPolicyView {
+  supported: boolean; deployed: boolean; version: string | null;
+  limit: string | null; remainingToday: string | null;
+  pending: { value: string; executeAfter: number } | null;
+  chainTime: number | null;
+}
+export interface AllowlistStatusView { allowed: boolean; pendingAfter: number | null; chainTime: number | null }
+
 export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean }
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
@@ -202,6 +216,8 @@ export interface ResponseMap {
   getState: StateView; createVault: StateView; unlock: StateView; lock: StateView; activity: null;
   listAccounts: AccountSummary[]; createAccount: AccountSummary; renameAccount: null; switchAccount: null;
   setDailyLimit: SentView; cancelDailyLimitIncrease: SentView;
+  getTokenPolicy: TokenPolicyView; setTokenDailyLimit: SentView; cancelTokenDailyLimitIncrease: SentView;
+  getAllowlistStatus: AllowlistStatusView; setAllowlisted: SentView;
   listTokenBalances: TokenBalanceView[]; addToken: TokenBalanceView; removeToken: TokenBalanceView[];
   getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; newRecoveryPhrase: RecoveryPhraseView; revealRecoveryPhrase: RecoveryPhraseView; confirmBackup: StateView; importBackup: StateView;
@@ -267,6 +283,11 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   renameAccount: { id: { check: id }, label: { check: label } },
   setDailyLimit: { dailyLimit: { check: amount } },
   cancelDailyLimitIncrease: {},
+  getTokenPolicy: { token: { check: address } },
+  setTokenDailyLimit: { token: { check: address }, limit: { check: amount } },
+  cancelTokenDailyLimitIncrease: { token: { check: address } },
+  getAllowlistStatus: { target: { check: address } },
+  setAllowlisted: { target: { check: address }, allowed: { check: bool } },
   listTokenBalances: {},
   addToken: { address: { check: address } },
   removeToken: { address: { check: address } },

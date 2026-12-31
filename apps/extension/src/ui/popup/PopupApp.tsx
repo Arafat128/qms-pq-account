@@ -15,6 +15,7 @@ import { Rotation } from "./screens/Rotation";
 import { ForeignSigner } from "./screens/ForeignSigner";
 import { Review, SendForm, Sent } from "./screens/Send";
 import { Settings } from "./screens/Settings";
+import { TokenPolicy } from "./screens/TokenPolicy";
 import { Unlock } from "./screens/Unlock";
 import { ConnectedSites } from "./screens/ConnectedSites";
 import { DappApproval } from "./screens/DappApproval";
@@ -24,7 +25,7 @@ import { collectNotifications, NotificationCenter } from "../components/Notifica
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "connect" } | { name: "notifications" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "tokenPolicy" } | { name: "connect" } | { name: "notifications" };
 export type Nav = (r: Route) => void;
 
 type TabDef = { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string };
@@ -169,6 +170,7 @@ export function PopupApp() {
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
         {route.name === "foreign" && <ForeignSigner nav={nav} />}
         {route.name === "sites" && <ConnectedSites nav={nav} />}
+        {route.name === "tokenPolicy" && <TokenPolicy nav={nav} />}
         {route.name === "connect" && <ConnectedSites nav={nav} mode="walletconnect" />}
         {route.name === "notifications" && (
           <NotificationCenter items={notifications} readIds={readIds} onMarkAllRead={markAllRead} onMarkRead={markRead} nav={nav} />
