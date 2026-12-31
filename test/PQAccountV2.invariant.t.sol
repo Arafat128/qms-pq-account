@@ -321,6 +321,9 @@ contract V2Handler is Test {
             if (vd != 0) violate("valid op from the active key rejected");
             spendLeaf(0);
             acceptedSignatures++;
+        } else if (epochOff == 1 && mPending == k + 1 && mPendingAfter != 0 && sigOk && fin && LEAF[li] >= NORMAL_CAP) {
+            // PQC-01: finalization must not consume a reserved proposal or cancellation leaf.
+            if (vd != 1) violate("finalize validated on a reserved leaf");
         } else if (epochOff == 1 && mPending == k + 1 && mPendingAfter != 0 && sigOk && fin && mFinalizeTried) {
             // R5: only the first finalize of a proposal validates; a later one must be rejected.
             if (vd != 1) violate("second finalize of the same proposal validated");

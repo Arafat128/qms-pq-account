@@ -25,8 +25,12 @@ contract PQAccount is BaseAccount {
     error NotEntryPoint();
     error NotSelf();
     error LengthMismatch();
+    error InvalidKey();
+    error InvalidEntryPoint();
 
     constructor(IEntryPoint entryPoint_, bytes16 I, bytes32 root) {
+        if (address(entryPoint_) == address(0)) revert InvalidEntryPoint();
+        if (I == bytes16(0) || root == bytes32(0)) revert InvalidKey();
         _entryPoint = entryPoint_;
         lmsI = I;
         lmsRoot = root;
@@ -59,6 +63,7 @@ contract PQAccount is BaseAccount {
     ///         i.e. through a userOp signed with the current key.
     function rotateKey(bytes16 I, bytes32 root) external {
         if (msg.sender != address(this)) revert NotSelf();
+        if (I == bytes16(0) || root == bytes32(0)) revert InvalidKey();
         uint64 epoch = keyEpoch + 1;
         keyEpoch = epoch;
         lmsI = I;

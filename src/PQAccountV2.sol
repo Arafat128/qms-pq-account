@@ -153,6 +153,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     error InvalidDelay(uint32 delay);
     error InvalidGasCostCap(uint48 capGwei);
     error NothingPending();
+    error InvalidLeaf(uint256 q);
 
     modifier onlyEntryPoint() {
         if (msg.sender != address(_entryPoint)) revert NotEntryPoint();
@@ -189,6 +190,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     }
 
     function nonceFor(uint64 epoch, uint256 q) public pure returns (uint256) {
+        if (q > type(uint32).max) revert InvalidLeaf(q);
         return ((uint256(epoch) << 32) | q) << 64;
     }
 
@@ -429,7 +431,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
 
     function allowlistStatus(address target) external view returns (bool allowed, uint48 pendingAfter) {
         AllowEntry memory e = _allow[target];
-        return (_isAllowlisted(e), e.allowed ? 0 : e.pendingAfter);
+        allowed = _isAllowlisted(e);
+        pendingAfter = allowed ? 0 : e.pendingAfter;
     }
 
     function spentToday() public view returns (uint256) {
@@ -532,6 +535,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
 
     /// @dev The only thing a pending key can sign is its own activation, valid from executeAfter on.
     function _validatePendingKey(PackedUserOperation calldata userOp, bytes32 userOpHash) internal returns (uint256) {
+        if (uint32(bytes4(userOp.signature[0:4])) >= NORMAL_LEAVES) return SIG_VALIDATION_FAILED;
         uint48 executeAfter = _pendingKeyAfter;
         if (executeAfter == 0) return SIG_VALIDATION_FAILED;
         // One included finalize per proposal: the pending key has 1024 leaves, so without this a bundle of many
