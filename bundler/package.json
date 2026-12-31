@@ -7,5 +7,10 @@
     "start:public": "node public/start.mjs",
     "test": "node --test public/*.test.mjs"
   },
-  "dependencies": { "@pimlico/alto": "0.0.21" }
+  "dependencies": {
+    "@pimlico/alto": "0.0.21"
+  },
+  "overrides": {
+    "ws@8": "8.23.4"
+  }
 }
