@@ -92,7 +92,7 @@ export interface TokenPolicyView {
 }
 export interface AllowlistStatusView { allowed: boolean; pendingAfter: number | null; chainTime: number | null }
 
-export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean; detected?: boolean }
+export interface TokenBalanceView { accountId?: string; address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean; detected?: boolean }
 /** Token transfer only: what leaves the account, and the account's balance of it before the send. */
 export interface ReviewTokenView { address: string; symbol: string; decimals: number; amountRaw: string; balanceRaw: string | null }
 export interface SwapQuoteView {
@@ -174,6 +174,7 @@ export interface SentView {
   warning?: string | null;
 }
 export interface ActivityItem {
+  swapOut?: { amountRaw: string; symbol: string; decimals: number };
   kind: ActivityKind; txHash: string | null; userOpHash: string | null; to: string | null;
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
   method?: string;

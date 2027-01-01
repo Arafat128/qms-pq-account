@@ -161,7 +161,11 @@ export function formatSwapRate(
   const num = amountOut * 10n ** BigInt(decimalsIn) * scale;
   const den = amountIn * 10n ** BigInt(decimalsOut);
   const scaled = num / den;
-  const formatted = scaled === 0n ? "<0.000001" : formatCompactUnits(scaled, 6, 8);
+  let formatted = formatCompactUnits(scaled, 6, 8);
+  if (scaled === 0n || formatted.startsWith("<")) {
+    const fine = (num * 10n ** 10n) / den; // 18 decimals
+    formatted = fine === 0n ? "less than 0.000000000000000001" : formatUnits(fine, 18, 18);
+  }
   return `1 ${symbolIn} ≈ ${formatted} ${symbolOut}`;
 }
 
@@ -174,8 +178,8 @@ export function formatSwapActivityLabel(
   decimalsOut: number,
   symbolOut: string,
 ): string {
-  const inText = formatCompactUnits(amountIn, Math.min(6, decimalsIn), decimalsIn);
-  const outText = formatCompactUnits(amountOut, Math.min(6, decimalsOut), decimalsOut);
+  const inText = formatUnits(amountIn, decimalsIn, decimalsIn);
+  const outText = formatUnits(amountOut, decimalsOut, decimalsOut);
   return `Swap ${inText} ${symbolIn} → ${outText} ${symbolOut}`;
 }
 

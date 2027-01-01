@@ -1,3 +1,4 @@
+import { mapUnexpectedError, safeErrorLog } from "../shared/unexpectedErrors";
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchAccountBalances, fetchChainId, fetchSwapQuote, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
@@ -342,7 +343,7 @@ async function listTokensWithBalances(accountId: string): Promise<TokenBalanceVi
   const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
   const bals = snap.tokens;
   return all
-    .map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
+    .map((t) => ({ ...t, accountId, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
     .filter((t) => !t.detected || t.balanceRaw === null || BigInt(t.balanceRaw) > 0n);
 }
 
@@ -1003,7 +1004,8 @@ const handlers: Handlers = {
     let q;
     try {
       q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
-    } catch {
+    } catch (e) {
+      console.error("[PQ Wallet] Swap quote failed: " + safeErrorLog(e));
       throw new UserError("RPC_UNAVAILABLE", "The network is busy right now. Please try again in a moment.");
     }
     const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
@@ -1060,7 +1062,8 @@ const handlers: Handlers = {
     let q;
     try {
       q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
-    } catch {
+    } catch (e) {
+      console.error("[PQ Wallet] Swap quote failed: " + safeErrorLog(e));
       throw new UserError("RPC_UNAVAILABLE", "The network is busy right now. Please try again in a moment.");
     }
     if (q.amountOut === null) {
@@ -1190,6 +1193,7 @@ const handlers: Handlers = {
         symbol: sr.tokenIn.symbol,
         decimals: sr.tokenIn.decimals,
         tokenAmount: sr.amountIn.toString(),
+        swapOut: { amountRaw: sr.amountOut.toString(), symbol: sr.tokenOut.symbol, decimals: sr.tokenOut.decimals },
       };
       if (idx >= 0) {
         list[idx] = { ...list[idx], ...swapItem };
@@ -1241,7 +1245,8 @@ const handlers: Handlers = {
         approveLeaf: approveSent.leaf,
       };
     } catch (e) {
-      const detail = e instanceof Error ? e.message : "The swap step failed.";
+      const mapped = toError(e);
+      const detail = !mapped.ok ? mapped.error.replace(/\s*Nothing was signed\.?/gi, "").trim() : "The swap step failed.";
       throw new UserError("SWAP_INCOMPLETE", "The approval was confirmed, but the swap did not finish. QWAP Router may still be allowed to spend this exact " + sr.tokenIn.symbol + " amount. " + detail);
     }
   },
@@ -2048,11 +2053,14 @@ async function handle(req: Request): Promise<unknown> {
 /** Errors after which the background put the consumed review back, so the UI may keep showing Sign & send. */
 const reviewRetryable = new WeakSet<object>();
 
-function toError(e: unknown): Response {
+function toError(e: unknown, requestType?: Request["type"]): Response {
   const again = e !== null && typeof e === "object" && reviewRetryable.has(e) ? { reviewKept: true as const } : {};
   if (e instanceof UserError || e instanceof DappUserError) return { ok: false, code: e.code, error: e.message, ...again };
   if (e instanceof CoreError) { const d = describeCoreError(e.code, e.message); return { ok: false, code: d.code, error: d.message, ...again }; }
-  return { ok: false, code: "INTERNAL", error: "Something went wrong. Please try again.", ...again };
+  console.error("[PQ Wallet] Unexpected error" + (requestType ? " in " + requestType : "") + ": " + safeErrorLog(e));
+  const mapped = mapUnexpectedError(e, requestType);
+  if (mapped) return { ok: false, ...mapped, ...again };
+  return { ok: false, code: "INTERNAL", error: "The wallet ran into an unexpected error. Please try again.", ...again };
 }
 
 
@@ -2067,7 +2075,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
   handle(req).then(
     (data) => sendResponse({ ok: true, data } satisfies Response),
-    (e) => sendResponse(toError(e)),
+    (e) => sendResponse(toError(e, req.type)),
   );
   return true;
 });

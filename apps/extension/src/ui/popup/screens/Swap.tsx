@@ -45,7 +45,9 @@ export function SwapForm({
   const [tokenOut, setTokenOut] = useState(initialTokenOut ?? SWAP_TOKENS[1]!.address);
   const [amount, setAmount] = useState(initialAmount ?? "");
   const [slippageBps, setSlippageBps] = useState<SlippageBps>(initialSlippageBps ?? DEFAULT_SLIPPAGE_BPS);
-  const [balances, setBalances] = useState<Record<string, string | null>>({});
+  const accountKey = state.activeAccountId ?? view?.id ?? "";
+  const [balanceState, setBalanceState] = useState<{ account: string; values: Record<string, string | null>; loading: boolean; error: string | null }>({ account: accountKey, values: {}, loading: true, error: null });
+  const [balanceReload, setBalanceReload] = useState(0);
   const [quote, setQuote] = useState<SwapQuoteView | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [quoteErr, setQuoteErr] = useState<string | null>(null);
@@ -58,14 +60,26 @@ export function SwapForm({
 
   useEffect(() => {
     let alive = true;
+    setBalanceState({ account: accountKey, values: {}, loading: true, error: null });
+    const fail = (message: string) => { if (alive) setBalanceState({ account: accountKey, values: {}, loading: false, error: message }); };
     api({ type: "listTokenBalances" }).then((list: TokenBalanceView[]) => {
       if (!alive) return;
       const map: Record<string, string | null> = {};
-      for (const t of list) map[t.address.toLowerCase()] = t.balanceRaw;
-      setBalances(map);
-    }, () => undefined);
+      for (const t of list) {
+        if (t.accountId !== undefined && accountKey && t.accountId !== accountKey) {
+          fail("The active account changed. Reload the balances.");
+          return;
+        }
+        map[t.address.toLowerCase()] = t.balanceRaw;
+      }
+      const missing = SWAP_TOKENS.some((t) => (map[t.address.toLowerCase()] ?? null) === null);
+      setBalanceState({ account: accountKey, values: map, loading: false, error: missing ? "Couldn't load all token balances from the network." : null });
+    }, (err) => fail(errorText(err)));
     return () => { alive = false; };
-  }, [view?.id, state.activeAccountId]);
+  }, [accountKey, balanceReload]);
+  const balances: Record<string, string | null> = balanceState.account === accountKey ? balanceState.values : {};
+  const balanceError = balanceState.account === accountKey ? balanceState.error : null;
+  const balancesLoading = balanceState.account !== accountKey || balanceState.loading;
 
   const inBalRaw = balances[inInfo.address.toLowerCase()] ?? null;
   const outBalRaw = balances[outInfo.address.toLowerCase()] ?? null;
@@ -76,6 +90,7 @@ export function SwapForm({
   // Debounced live quote from QWAP router getAmountsOut
   useEffect(() => {
     const reqId = ++quoteReqRef.current;
+    setQuote(null);
     setQuoteErr(null);
     if (sameToken || !amount.trim() || parsedAmount === null || parsedAmount <= 0n) {
       setQuote(null);
@@ -100,7 +115,7 @@ export function SwapForm({
       });
     }, 350);
     return () => clearTimeout(timer);
-  }, [inInfo.address, outInfo.address, amount, parsedAmount, slippageBps, sameToken]);
+  }, [inInfo.address, outInfo.address, amount, parsedAmount, slippageBps, sameToken, accountKey]);
 
   const pickIn = (addr: string) => {
     if (addr.toLowerCase() === outInfo.address.toLowerCase()) {
@@ -184,6 +199,14 @@ export function SwapForm({
         </Notice>
       )}
 
+      {balancesLoading && <p className="micro" data-testid="swap-balances-loading">Loading token balances…</p>}
+      {balanceError && (
+        <div className="inline-retry" role="alert" data-testid="swap-balances-error">
+          <span className="micro">{balanceError}</span>
+          <button type="button" className="link accent-link" onClick={() => setBalanceReload((n) => n + 1)} data-testid="swap-balances-retry">Retry</button>
+        </div>
+      )}
+
       <div className="card tight stack-sm swap-box">
         <div className="row">
           <span className="eyebrow">You pay</span>
@@ -257,7 +280,7 @@ export function SwapForm({
             </select>
           </div>
           <div className="mono swap-out-val" data-testid="swap-quote-out">
-            {quoting ? "Quoting…" : quote?.tokenOut.amountOutRaw ? formatCompactUnits(BigInt(quote.tokenOut.amountOutRaw), Math.min(6, outInfo.decimals), outInfo.decimals) : "—"}
+            {quoting ? "Quoting…" : quote?.tokenOut.amountOutRaw ? formatUnits(BigInt(quote.tokenOut.amountOutRaw), outInfo.decimals, outInfo.decimals) : "—"}
           </div>
         </div>
       </div>
@@ -281,7 +304,7 @@ export function SwapForm({
         </div>
         {quote && !quote.noLiquidity && quote.tokenOut.minOutRaw && (
           <>
-            <Row k="Minimum received" v={formatCompactUnits(BigInt(quote.tokenOut.minOutRaw), Math.min(6, outInfo.decimals), outInfo.decimals) + " " + outInfo.symbol} mono />
+            <Row k="Minimum received" v={formatUnits(BigInt(quote.tokenOut.minOutRaw), outInfo.decimals, outInfo.decimals) + " " + outInfo.symbol} mono />
             <Row k="Rate" v={quote.rate} mono />
             <Row k="Route" v={<span data-testid="swap-route">{quote.routeSymbols.join(" → ")} ({quote.routeKind === "direct" ? "Direct" : "via WQMS"})</span>} />
             {quote.needsApproval && (
@@ -362,7 +385,7 @@ export function SwapReview({
       </div>
 
       <div className="card tight">
-        <Row k="Estimated receive" v={formatCompactUnits(BigInt(review.tokenOut.amountOutRaw), Math.min(6, review.tokenOut.decimals), review.tokenOut.decimals) + " " + review.tokenOut.symbol} mono />
+        <Row k="Estimated receive" v={formatUnits(BigInt(review.tokenOut.amountOutRaw), review.tokenOut.decimals, review.tokenOut.decimals) + " " + review.tokenOut.symbol} mono />
         <Row k={"Minimum received (" + slippageLabel(review.slippageBps) + ")"} v={<strong data-testid="swap-review-minout">{formatUnits(BigInt(review.tokenOut.minOutRaw), review.tokenOut.decimals, review.tokenOut.decimals)} {review.tokenOut.symbol}</strong>} mono />
         <Row k="Rate" v={review.rate} mono />
         <Row k="Route" v={review.routeSymbols.join(" → ") + (review.routeKind === "direct" ? " (Direct)" : " (via WQMS)")} />
@@ -410,10 +433,10 @@ export function SwapReview({
 }
 
 export function SwapSent({ sent, review, nav }: { sent: SwapSentView; review: SwapReviewView; nav: Nav }) {
-  const inText = formatCompactUnits(BigInt(review.tokenIn.amountRaw), Math.min(6, review.tokenIn.decimals), review.tokenIn.decimals) + " " + review.tokenIn.symbol;
-  const outText = formatCompactUnits(BigInt(review.tokenOut.amountOutRaw), Math.min(6, review.tokenOut.decimals), review.tokenOut.decimals) + " " + review.tokenOut.symbol;
+  const inText = formatUnits(BigInt(review.tokenIn.amountRaw), review.tokenIn.decimals, review.tokenIn.decimals) + " " + review.tokenIn.symbol;
+  const outText = formatUnits(BigInt(review.tokenOut.amountOutRaw), review.tokenOut.decimals, review.tokenOut.decimals) + " " + review.tokenOut.symbol;
   const title = sent.step1Failed
-    ? "Approval did not complete"
+    ? sent.status === "pending" ? "Approval waiting for inclusion" : "Approval did not complete"
     : sent.status === "included"
       ? "Swap confirmed on chain"
       : sent.status === "reverted"
@@ -424,12 +447,12 @@ export function SwapSent({ sent, review, nav }: { sent: SwapSentView; review: Sw
     <div className="screen stack sent" data-testid="swap-sent-screen">
       <div className="success-badge"><Icon name={sent.status === "included" && !sent.step1Failed ? "check" : "alert"} size={34} /></div>
       <h2 className="center-text" data-testid="swap-sent-title">{title}</h2>
-      <p className="lead center-text">
+      <p className="lead center-text" style={{ overflowWrap: "anywhere" }}>
         {sent.step1Failed
           ? sent.status === "pending"
             ? "The approval was submitted and may still land, so the swap was not submitted. If it lands, QWAP Router can spend this exact " + review.tokenIn.symbol + " amount until it is used or revoked."
             : "Token approval did not confirm, so the swap was not submitted."
-          : `${inText} → ~${outText} signed with LMS key #${sent.leaf}.`}
+          : `${inText} → ≈ ${outText} signed with LMS key #${sent.leaf}.`}
       </p>
       {sent.status === "reverted" && !sent.step1Failed && (
         <Notice tone="danger" title="No tokens swapped">

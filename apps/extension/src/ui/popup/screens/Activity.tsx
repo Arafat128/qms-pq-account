@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ActivityItem } from "../../../shared/messages";
+import { DEFAULT_TOKENS } from "../../../shared/tokens";
 import { EXPLORER_URL, txUrl } from "../../../shared/constants";
 import { ACTIVITY_LABELS, type ActivityKind } from "../../../shared/txClassify";
 import { formatUnits, shortAddress } from "../../../shared/validate";
@@ -38,9 +39,22 @@ const SUBTITLES: Partial<Record<ActivityKind, string>> = {
   "rotation-cancelled": "Pending key change removed",
 };
 
+function swapTitle(it: ActivityItem): string | null {
+  if (it.kind !== "swap" || !it.method || !it.method.startsWith("Swap ")) return null;
+  if (it.swapOut) {
+    const out = it.swapOut;
+    const dec = it.decimals ?? DEFAULT_TOKENS.find((t) => t.symbol === it.symbol)?.decimals;
+    if (it.tokenAmount && dec !== undefined && dec !== null && it.symbol) {
+      return "Swap " + formatUnits(BigInt(it.tokenAmount), dec, dec) + " " + it.symbol + " → " + formatUnits(BigInt(out.amountRaw), out.decimals, out.decimals) + " " + out.symbol;
+    }
+  }
+  return it.method;
+}
+
 function title(it: ActivityItem): string {
   if (it.kind === "receive" && it.via === "swap") return "Swap Received";
-  if (it.kind === "swap" && it.method && it.method.startsWith("Swap ")) return it.method;
+  const swap = swapTitle(it);
+  if (swap) return swap;
   return ACTIVITY_LABELS[it.kind] ?? "Transaction";
 }
 
@@ -77,6 +91,7 @@ function subtitle(it: ActivityItem): string {
   if (it.kind === "receive") return it.from ? `From ${shortAddress(it.from)}` : "Incoming";
   if (it.kind === "approval") return it.spender ? `Spender ${shortAddress(it.spender)}` : it.to ? shortAddress(it.to) : "Token approval";
   if (it.kind === "transfer") return it.spender ? `To ${shortAddress(it.spender)}` : it.to ? `To ${shortAddress(it.to)}` : "Token transfer";
+  if (swapTitle(it)) return "QWAP DEX";
   if (it.kind === "swap" || it.kind === "liquidity-add" || it.kind === "liquidity-remove") {
     return it.method ? it.method : it.to ? shortAddress(it.to) : "DEX";
   }
@@ -135,7 +150,7 @@ export function Activity() {
                 )}
                 <span className="act-main">
                   <span className="act-title-row">
-                    <strong>{title(it)}</strong>
+                    <strong style={it.kind === "swap" ? { overflowWrap: "anywhere" } : undefined}>{title(it)}</strong>
                     {statusLabel && <span className={"status-pill " + (it.status === "reverted" ? "fail" : "pend")}>{statusLabel}</span>}
                   </span>
                   <span className="muted act-sub">{subtitle(it)} · {ago(it.at)}</span>
