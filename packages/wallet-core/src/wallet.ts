@@ -51,6 +51,23 @@ import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
 import { BACKUP_FORMAT, decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
 
+const UPDATE_WALLET = "Update PQ Wallet to v1.2.1";
+
+/** Bundler refusals that mean this signed rotation op cannot land until the wallet is updated. */
+function rotationUpdateReject(message: string): boolean {
+  return /PQ Wallet v1\.2\.1/i.test(message)
+    || (/preVerificationGas/i.test(message) && /(not enough|below the minimum|underpriced|too low)/i.test(message));
+}
+
+function isRotationCall(callData: string): boolean {
+  const d = callData.toLowerCase();
+  return d.startsWith("0x15aaf972") || d.startsWith("0x44100591");
+}
+
+function updateRotationError(why: string): never {
+  throw new CoreError("BUNDLER", UPDATE_WALLET + ". The bundler rejected this key-rotation step (" + why + "). No new one-time key was used.");
+}
+
 export interface WalletCoreOptions {
   storage: StorageAdapter;
   rpcUrl?: string;
@@ -1712,6 +1729,7 @@ export class WalletCore {
         // A simulation revert (a propose with the dummy signature) falls back to the measured default.
         // A bundler that is down or refuses the estimate still fails before anything is signed.
         const msg = e instanceof Error ? e.message : String(e);
+        if ((mode === "propose" || mode === "cancel") && rotationUpdateReject(msg)) updateRotationError(msg);
         if (!/0x4bd042b4|RotationNotRecorded/i.test(msg)) throw e;
         est = null;
       }
@@ -1757,7 +1775,14 @@ export class WalletCore {
       draft.verificationGasLimit = chosen.verificationGasLimit;
       // K7-01: a successful but tiny estimate is not a safe limit. Raise each field to the measured need for this
       // operation kind. The shared minimums alone sit below those measurements.
-      if (gasKind !== "sendDeploy") {
+      if (gasKind === "sendDeploy") {
+        // K7-03: deployment keeps the fixed 4.5M verification floor. Call and preVerification stay at least the
+        // shared minimums, including after margins are shrunk toward a low estimate.
+        if (draft.verificationGasLimit < VERIFICATION_GAS_WITH_DEPLOY) draft.verificationGasLimit = VERIFICATION_GAS_WITH_DEPLOY;
+        const min = USEROP_GAS.minimums;
+        if (draft.callGasLimit < BigInt(min.callGas)) draft.callGasLimit = BigInt(min.callGas);
+        if (draft.preVerificationGas < BigInt(min.preVerificationGas)) draft.preVerificationGas = BigInt(min.preVerificationGas);
+      } else {
         const floor = measuredFloor(gasKind);
         if (draft.verificationGasLimit < floor.verificationGasLimit) draft.verificationGasLimit = floor.verificationGasLimit;
         if (draft.callGasLimit < floor.callGasLimit) draft.callGasLimit = floor.callGasLimit;
@@ -2264,6 +2289,12 @@ export class WalletCore {
       // could pay twice. A definite rejection is rethrown. A resent op the bundler already holds is fine. A rejected
       // resend keeps a ledger entry it did not create: an earlier submission of the same op may still be held.
       if (!(rebroadcast && alreadyKnown(e))) {
+        // An update or underpriced preVerificationGas refusal will not land through this bundler. Stop here so a
+        // later retry cannot sign the rotation again on a fresh leaf.
+        if (isRotationCall(signed.op.callData) && e instanceof Error && rotationUpdateReject(e.message)) {
+          if (added) await settled();
+          updateRotationError(e.message);
+        }
         // R5 review (HIGH-2): a bundler's word that it refused the op is not proof it can never land (it may still hold
         // and include it). The charge and stored op are dropped only when the chain refuses the op too.
         if (submitRejected(e) && (rebroadcast || await this.chainRefuses(a, key, signed))) {
@@ -2448,6 +2479,8 @@ export class WalletCore {
         return withNote({ result: await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, false, undefined, charge, true) });
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
+        // A stored op from an older wallet is resent unchanged and can be rejected. Do not retry it into a new leaf.
+        if (rotationUpdateReject(why) || why.includes(UPDATE_WALLET)) updateRotationError(why);
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
         if (!retry) {
