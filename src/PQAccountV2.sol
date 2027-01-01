@@ -44,6 +44,9 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      Native QMS outflow is charged against dailyLimit. ERC-20 transfer, transferFrom, approve and increaseAllowance
 ///      calldata is decoded and charged against a per-token daily cap (default 0, so token outflow is refused until
 ///      the owner raises that token's cap). Allowlisted recipients and spenders bypass the matching cap.
+///      ERC-721 transferFrom and approve share those selectors; if the target reports the ERC-721 interface, the
+///      third word is a token id, not an amount, and the ERC-20 cap is not applied (C-13). ERC-1155 methods use
+///      different selectors and were never charged.
 contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver {
     uint256 public constant LEAVES = 1024;
     uint256 public constant NORMAL_LEAVES = 1008;
@@ -116,6 +119,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     bytes4 private constant ERC20_TRANSFER_FROM = 0x23b872dd;
     bytes4 private constant ERC20_APPROVE = 0x095ea7b3;
     bytes4 private constant ERC20_INCREASE_ALLOWANCE = 0x39509351;
+    /// @dev ERC-165 interface id of ERC-721. Used so NFT transferFrom/approve are not charged as ERC-20 amounts.
+    bytes4 private constant ERC721_INTERFACE_ID = 0x80ac58cd;
 
     event AccountInitialized(IEntryPoint indexed entryPoint, bytes16 I, bytes32 root, uint128 dailyLimit);
     event KeyRotationRecorded(uint64 indexed newEpoch, bytes16 I, bytes32 root);
@@ -254,6 +259,12 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
 
     function pendingKeyRotation() external view returns (bytes16 I, bytes32 root, uint48 executeAfter) {
         return (_pendingI, _pendingRoot, _pendingKeyAfter);
+    }
+
+    /// @notice True after the pending proposal's first included finalize, even if that finalize reverted (C-09).
+    ///         Retries of the same proposal are refused until the owner cancels and proposes again.
+    function finalizeTried() external view returns (bool) {
+        return _finalizeTried;
     }
 
     // ---------------------------------------------------------------- policy
@@ -630,6 +641,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
             return;
         }
         if (amount == 0 || dest == address(this) || _isAllowlisted(_allow[dest])) return;
+        // C-13: ERC-721 transferFrom / approve reuse the ERC-20 selectors. A token id is not an ERC-20 amount.
+        if (_reportsErc721(token)) return;
         uint256 period = block.timestamp / SPEND_PERIOD;
         TokenLimit storage t = _tokenLimit[token];
         uint256 spent = (t.period == period ? t.spent : 0) + amount;
@@ -637,6 +650,16 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         if (spent > limit) revert TokenDailyLimitExceeded(token, limit, spent);
         t.spent = spent;
         t.period = uint48(period);
+    }
+
+    /// @dev True when `token` answers ERC-165 supportsInterface(ERC-721). A failed or short reply is treated as
+    ///      "not an NFT", so a plain ERC-20 stays under the token cap. An ERC-20 that falsely claims ERC-721
+    ///      would skip the cap; that is accepted and documented.
+    function _reportsErc721(address token) internal view returns (bool) {
+        (bool ok, bytes memory ret) = token.staticcall{gas: 30_000}(
+            abi.encodeWithSelector(IERC165.supportsInterface.selector, ERC721_INTERFACE_ID)
+        );
+        return ok && ret.length >= 32 && abi.decode(ret, (bool));
     }
 
     function _abiAddress(bytes calldata word) internal pure returns (address) {
