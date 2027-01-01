@@ -18,7 +18,7 @@ async function setup(used?: number) {
   const net = new FakeNet(), storage = new MemoryStorage();
   const w = newWallet(storage, net);
   await w.createVault(PASS);
-  const a = await w.createAccount("Main", { dailyLimitWei: 10n ** 17n });
+  const a = await w.createAccount("Main", { factoryVersion: "2.2", dailyLimitWei: 10n ** 17n });
   await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
   await w.planRotation(a.id);
   await w.exportBackup(PASS2);

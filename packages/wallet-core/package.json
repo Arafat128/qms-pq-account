@@ -1,6 +1,6 @@
 {
   "name": "@qms-pq/wallet-core",
-  "version": "0.1.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Browser-safe core for the QMS post-quantum (LMS) ERC-4337 wallet: encrypted vault, write-ahead leaf state, rotation, backup, UserOp signing",
   "type": "module",

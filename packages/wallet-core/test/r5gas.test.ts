@@ -89,7 +89,16 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
   });
 
   it("V2.2 account (no on-chain rotation cap): rotation ops stay held to the account's cap and the error says why", async () => {
-    const { net, w, a, acct } = await setup(6);
+    const net = new FakeNet(), storage = new MemoryStorage();
+    const w = newWallet(storage, net);
+    await w.createVault(PASS);
+    const a = await w.createAccount("Main", { factoryVersion: "2.2", dailyLimitWei: 10n ** 17n });
+    await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
+    await w.planRotation(a.id);
+    await w.exportBackup(PASS2);
+    const root = rootOf(w, a.id);
+    await (w as any).s.leaves.fastForward(root, 0, 6);
+    const acct = net.accounts.get(getAddress(a.address) as Address)!;
     acct.gasCapWei = FLOOR_CAP;
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     net.maxFee = 2n * GWEI;

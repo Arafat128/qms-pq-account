@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { BundlerUncertain, FailoverBundler, PQ_ACCOUNT_FACTORY, predictAccountAddress } from "@qms-pq/wallet-core";
+import { BundlerUncertain, FailoverBundler, PQ_ACCOUNT_V24_FACTORY, predictAccountAddress } from "@qms-pq/wallet-core";
 import { CORE_KIND, SettingsChainReader, SettingsFailoverBundler, WalletCore, coreStorage, createWalletCore, urlList } from "./index";
 import type { StorageAdapter } from "./types";
 
@@ -30,10 +30,11 @@ describe("QMS-03: the extension runs the real wallet core", () => {
     await core.createVault(pass());
     const a = await core.createAccount("Main", { dailyLimitWei: 123_000_000_000_000_000n });
     const call = core.deploymentCall(a.id);
-    expect(call.to.toLowerCase()).toBe(PQ_ACCOUNT_FACTORY.toLowerCase());
+    expect(PQ_ACCOUNT_V24_FACTORY).toBeTruthy();
+    expect(call.to.toLowerCase()).toBe(PQ_ACCOUNT_V24_FACTORY!.toLowerCase());
     const { I, root, limit, salt } = decodeCreate(call.data);
     expect(limit).toBe(123_000_000_000_000_000n);
-    expect(core.getAddress(a.id)).toBe(predictAccountAddress(I, root, limit, salt));
+    expect(core.getAddress(a.id)).toBe(predictAccountAddress(I, root, limit, salt, PQ_ACCOUNT_V24_FACTORY!));
     expect(core.getAddress(a.id)).toBe(call.address);
     core.lock();
   }, 60_000);

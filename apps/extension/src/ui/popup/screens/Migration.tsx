@@ -51,7 +51,7 @@ export function Migration({ nav }: { nav: Nav }) {
             {view.toAddress && <span className="micro">New v2.4 account {shortAddress(view.toAddress)}</span>}
           </div>
           {!view.factoryReady && (
-            <p className="micro" data-testid="migration-unavailable">The v2.4 factory is not deployed yet. Your v2.2 account keeps working. This move opens after the reviewed testnet deploy.</p>
+            <p className="micro" data-testid="migration-unavailable">The guided move opens when the v2.4 factory is available. Your v2.2 account keeps working.</p>
           )}
           {view.lastError && <p className="err" role="alert" data-testid="migration-error">{view.lastError}. Resume the remaining steps when you are ready.</p>}
           {view.status !== "idle" && view.remaining.length > 0 && (

@@ -23,7 +23,8 @@ describe("C-02 factory registry", () => {
     expect(keccak256(PQ_ACCOUNT_V24_CREATION_CODE)).toBe(PQ_ACCOUNT_V24_CREATION_CODE_HASH);
     expect(PQ_ACCOUNT_V24_CREATION_CODE_HASH).not.toBe(PQ_ACCOUNT_CREATION_CODE_HASH);
     expect(factoryByAddress(PQ_ACCOUNT_FACTORY)?.version).toBe("2.2");
-    expect(newestDeployedFactory().version).toBe("2.2");
+    expect(newestDeployedFactory().version).toBe("2.4");
+    expect(newestDeployedFactory().address).toBe(getAddress("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a"));
   });
 
   it("opens a v2.2 vault and backup after a newer factory is registered", async () => {
@@ -31,7 +32,7 @@ describe("C-02 factory registry", () => {
     const storage = new MemoryStorage();
     const w = newWallet(storage, net);
     await w.createVault(PASS);
-    const a = await w.createAccount("Main");
+    const a = await w.createAccount("Main", { factoryVersion: "2.2" });
     expect(a.address).toBeTruthy();
     const blob = await w.exportBackup(PASS2);
     w.lock();

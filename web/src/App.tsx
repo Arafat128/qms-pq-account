@@ -121,7 +121,7 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
             <span className="chip"><i />QMS Testnet 2 · {stats.live === false ? "Last update" : "Live"}{stats.blockNumber ? ` · Block #${formatCount(stats.blockNumber)}` : ""}</span>
             <span className="chip">ERC-4337 v0.7</span>
             <span className="chip">LMS Post-Quantum</span>
-            <span className="chip">v1.2.1</span>
+            <span className="chip">v1.3.0</span>
           </div>
           <h1>
             <DecryptedText text="ZERO" /><br />
@@ -212,7 +212,7 @@ function WalletFeatures({ go }: { go: (href: string) => void }) {
   return (
     <section className="wallet-features" id="wallet-features">
       <div className="sechead">
-        <div className="idx">PQ Wallet v1.2.1</div>
+        <div className="idx">PQ Wallet v1.3.0</div>
         <h2>Swap and manage<br />your tokens</h2>
         <div className="side">QMS Testnet 2</div>
       </div>
@@ -402,7 +402,7 @@ function Docs() {
         <div className="doc-steps">
           <article><span>01</span><h3>Install Extension v1.2.1</h3><p>Download <a href={RELEASE_ZIP} target="_blank" rel="noopener"><code>pq-wallet-extension-v1.2.1.zip</code></a> from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a> and extract it. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable Developer Mode, click Load unpacked, and select the extracted folder containing <code>manifest.json</code>.</p></article>
           <article><span>02</span><h3>Initialize LMS Vault</h3><p>Create a wallet or restore an existing one. Your post-quantum LMS keys are secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and encrypted backup. PQ Wallet uses QMS Testnet 2 (Chain ID 19480).</p></article>
-          <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.2 via the factory and verifies your LMS signature on-chain.</p></article>
+          <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.4 via the live factory and verifies your LMS signature on-chain. Existing v2.2 accounts keep working, and the guided move to v2.4 is available in the wallet.</p></article>
         </div>
       )}
       {tab === "quickstart" && (
@@ -457,7 +457,7 @@ function Docs() {
       )}
       {tab === "contracts" && (
         <>
-        <p className="page-lead">PQAccount v2.2 is live. v2.4 ships next with a new factory and a guided move. Existing accounts keep their addresses and history.</p>
+        <p className="page-lead">PQAccount v2.2 and v2.4 are live. New accounts use the v2.4 factory, and the guided move from v2.2 to v2.4 is available. Existing v2.2 accounts keep their addresses and history, and they keep working.</p>
         <ul className="contract-list">
           {CONTRACTS.map((c) => (
             <li key={c.name}>
@@ -476,7 +476,7 @@ function Docs() {
           <article><h3>Testnet software</h3><p>Testnet software, not externally audited. Use it only on QMS Testnet 2.</p></article>
           <article><h3>Hash-Based Stateful LMS</h3><p>Built on RFC 8554 and NIST SP 800-208 using SHA-256 (LMS_SHA256_M32_H10). Security relies strictly on cryptographic hash pre-image resistance rather than elliptic curves vulnerable to Shor's algorithm.</p></article>
           <article><h3>One-Time Leaf Protection</h3><p>Every signature consumes a unique one-time leaf index (0–1,023). The extension reserves the leaf atomically before signing and cross-checks on-chain state to prevent accidental leaf reuse.</p></article>
-          <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated by PQAccountV2.2, which checks the LMS signature with its LMSVerifier library. No centralized co-signer is used.</p></article>
+          <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated by PQAccountV2.2 or PQAccountV2.4, which check the LMS signature with the LMSVerifier library. No centralized co-signer is used.</p></article>
           <article><h3>Swaps and Cached Balances</h3><p>Swap approvals are limited to the exact amount of the swap. The wallet refuses swaps whose minimum received is zero. If an approval succeeds and the swap fails, the wallet warns that the approval may remain. Cached balances are kept only for the browser session and cleared when the wallet locks.</p></article>
           <article><h3>Non-Custodial Local Signing</h3><p>Private seeds and Merkle state never leave your device. Vault material is encrypted at rest using Argon2id and AES-256-GCM, reinforced by delayed key rotation and on-chain daily spending limits.</p></article>
         </div>

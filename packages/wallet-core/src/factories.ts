@@ -21,11 +21,8 @@ const V22: KnownFactory = {
   creationCodeHash: PQ_ACCOUNT_CREATION_CODE_HASH,
 };
 
-/**
- * PIN THE V2.4 FACTORY HERE after the reviewed testnet deploy.
- * Leave this null until that deploy is reviewed. Do not pin it in this change.
- */
-export const PQ_ACCOUNT_V24_FACTORY: Address | null = null;
+/** Live PQAccount v2.4 factory on QMS Testnet 2. */
+export const PQ_ACCOUNT_V24_FACTORY: Address | null = "0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a";
 
 const V24: KnownFactory = {
   id: "v2_4",
@@ -64,7 +61,7 @@ export function factoryByVersion(version: AccountVersion): KnownFactory {
   return f;
 }
 
-/** Newest factory that has a pinned address. Until v2.4 is deployed this is v2.2, so live new accounts keep working. */
+/** Newest factory that has a pinned address. New accounts use this factory. Existing v2.2 accounts keep their stored factory. */
 export function newestDeployedFactory(): KnownFactory {
   const deployed = allFactories().filter((f) => f.address);
   if (!deployed.length) throw new Error("no deployed PQAccount factory is registered");
