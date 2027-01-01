@@ -109,6 +109,8 @@ export interface ReviewView {
   token?: ReviewTokenView;
   /** Token transfer only: why the token itself can't be sent (not enough of it, or the account's per-token daily cap). */
   tokenProblem?: string | null;
+  /** The cap could not be read; sending is still allowed because the account contract enforces it. */
+  tokenCapWarning?: string;
   /** lookalike: not a known address, but its first and last characters match one this wallet sent to or owns (address poisoning). */
   warnings: { newRecipient: boolean; contract: boolean; self: boolean; lookalike: boolean };
 }
@@ -300,7 +302,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   removeToken: { address: { check: address } },
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
-  reviewTokenSend: { token: { check: address }, to: { check: address }, amount: { check: amount } },
+  reviewTokenSend: { token: { check: address }, to: { check: address }, amount: { check: str(1, 74, /^[0-9]+(\.[0-9]+)?$/) } },
   send: { reviewId: { check: reviewId } },
   exportBackup: {},
   newRecoveryPhrase: {},

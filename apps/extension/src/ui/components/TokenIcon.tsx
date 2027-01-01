@@ -27,12 +27,14 @@ export function TokenIcon({
   symbol,
   size = 36,
   className,
+  unverified = false,
 }: {
   symbol: string;
   size?: number;
   className?: string;
+  unverified?: boolean;
 }) {
-  const known = resolveKnownToken(symbol);
+  const known = unverified ? null : resolveKnownToken(symbol);
   const label = `${symbol} icon`;
 
   if (known === "USDC") {

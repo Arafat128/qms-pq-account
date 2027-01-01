@@ -19,6 +19,14 @@ export const DEFAULT_TOKENS: readonly TokenInfo[] = [
 
 export const MAX_CUSTOM_TOKENS = 30;
 
+/** Only tokens pinned in the wallet by contract address are verified. */
+export const isUnverifiedToken = (address: string): boolean =>
+  !DEFAULT_TOKENS.some((t) => t.address.toLowerCase() === address.toLowerCase());
+
+/** Remove invisible formatting characters that can disguise a token's symbol or name. */
+export const cleanTokenText = (s: string): string =>
+  s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u3164\uffa0]/gu, "").trim();
+
 export function findKnownToken(address: string, extra: readonly TokenInfo[] = []): TokenInfo | null {
   const low = address.toLowerCase();
   return extra.find((t) => t.address.toLowerCase() === low) ?? DEFAULT_TOKENS.find((t) => t.address.toLowerCase() === low) ?? null;

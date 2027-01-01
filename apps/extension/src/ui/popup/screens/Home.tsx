@@ -3,6 +3,7 @@ import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } fr
 import { api, errorText } from "../../api";
 import { foreignSlotsText, leafHomeSummary, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
+import { isUnverifiedToken } from "../../../shared/tokens";
 import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
@@ -150,10 +151,10 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
           {(tokens ? [...tokens].sort((a, b) => (BigInt(b.balanceRaw ?? "0") > 0n ? 1 : 0) - (BigInt(a.balanceRaw ?? "0") > 0n ? 1 : 0)) : []).map((t) => (
             <div className="token-row token-row-send" key={t.address} data-testid="token-row" role="button" tabIndex={0} title={"Send " + t.symbol} onClick={() => nav({ name: "send", token: t.address })} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); nav({ name: "send", token: t.address }); } }}>
               <span className="token-left">
-                <TokenIcon symbol={t.symbol} size={34} />
+                <TokenIcon symbol={t.symbol} size={34} unverified={isUnverifiedToken(t.address)} />
                 <span className="token-meta">
                   <strong className="token-sym">{t.symbol}</strong>
-                  <span className="micro">{t.name}</span>
+                  <span className="micro">{isUnverifiedToken(t.address) ? "Unverified · " + shortAddress(t.address) + " · " + t.name : t.name}</span>
                 </span>
               </span>
               <span className="token-right">

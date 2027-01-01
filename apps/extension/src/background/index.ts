@@ -1,7 +1,7 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
-import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
+import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, cleanTokenText, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
 import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, EXPLORER_URL, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
@@ -41,7 +41,7 @@ class UserError extends Error {
 interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; restoredAt: number | null }
 interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
-interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null; recipient?: string; tokenProblem?: string | null }
+interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null; recipient?: string; tokenProblem?: string | null; tokenCheck?: { address: string; amount: bigint; symbol: string } }
 
 const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true, rpcFallbackUrls: [], bundlerUrls: [] };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
@@ -285,7 +285,7 @@ async function walletTokens(accountId: string): Promise<(TokenInfo & { custom?: 
   return [
     ...listed.map((t) => (custom.has(t.address.toLowerCase()) ? { ...t, custom: true } : t)),
     ...detected.map((t) => ({ ...t, detected: true })),
-  ];
+  ].map((t) => ({ ...t, symbol: cleanTokenText(t.symbol) || "Token", name: cleanTokenText(t.name) || cleanTokenText(t.symbol) || "Token" }));
 }
 
 async function listTokensWithBalances(accountId: string): Promise<TokenBalanceView[]> {
@@ -293,25 +293,35 @@ async function listTokensWithBalances(accountId: string): Promise<TokenBalanceVi
   const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(accountId), all.map((t) => t.address));
   return all
     .map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
-    .filter((t) => !t.detected || (t.balanceRaw !== null && BigInt(t.balanceRaw) > 0n));
+    .filter((t) => !t.detected || t.balanceRaw === null || BigInt(t.balanceRaw) > 0n);
 }
 
 /**
  * PQAccountV2.4 charges ERC-20 transfers against a per-token daily cap (default 0). Older accounts (V2.2) have no
  * such cap. Returns a user-facing reason when the cap would refuse this transfer, else null.
  */
-async function tokenCapProblem(account: string, token: string, recipient: string, amount: bigint, symbol: string, decimals: number): Promise<string | null> {
+async function tokenCapProblem(account: string, token: string, recipient: string, amount: bigint, symbol: string, decimals: number, onWarning: (warning: string) => void): Promise<string | null> {
+  let limitReverted = false;
   const [versionHex, limitHex, remainingHex, allowHex] = await Promise.all([
     policyCall(account, POLICY_SELECTORS.version),
-    policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenDailyLimit, token)),
+    policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenDailyLimit, token), () => { limitReverted = true; }),
     policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenRemainingToday, token)),
     policyCall(account, policyAddressArg(POLICY_SELECTORS.allowlistStatus, recipient)),
   ]);
   const version = decodeVersionString(versionHex);
-  if (!limitHex || limitHex === "0x" || (version !== null && Number.parseFloat(version) < 2.4)) return null;
+  const warn = () => onWarning("Couldn't read this account's daily limit for " + symbol + ". If the transfer exceeds that limit, the account contract will reject it and you will still pay the network fee.");
+  if (version !== null && Number.parseFloat(version) < 2.4) return null;
+  const capped = version !== null && Number.parseFloat(version) >= 2.4;
+  if (limitHex === "0x" && !capped) return null; // undeployed account
+  if (limitHex === null && !capped && limitReverted) return null; // V2.2 has no tokenDailyLimit()
   if (allowHex && policyWord(allowHex, 0) === 1n) return null;
-  const limit = policyWord(limitHex, 0) ?? 0n;
-  const remaining = remainingHex && remainingHex !== "0x" ? policyWord(remainingHex, 0) ?? limit : limit;
+  const limit = limitHex ? policyWord(limitHex, 0) : null;
+  const remaining = remainingHex ? policyWord(remainingHex, 0) : null;
+  if (limit === null || remaining === null) {
+    if (limit === 0n) return "This account's daily limit for " + symbol + " is 0, so token sends are blocked. Set a token limit in Settings, under Token limits & allowlist.";
+    warn();
+    return null;
+  }
   if (amount <= remaining) return null;
   if (limit === 0n) return "This account's daily limit for " + symbol + " is 0, so token sends are blocked. Set a token limit in Settings, under Token limits & allowlist.";
   return "This send is over the account's daily limit for " + symbol + " (" + formatUnits(remaining, Math.min(6, decimals), decimals) + " " + symbol + " left today).";
@@ -629,7 +639,7 @@ const POLICY_SELECTORS = {
   tokenRemainingToday: "0x45bc2138", allowlistStatus: "0xb183c1e0",
 } as const;
 
-async function policyCall(to: string, data: string): Promise<string | null> {
+async function policyCall(to: string, data: string, onRevert?: () => void): Promise<string | null> {
   try {
     const r = await fetch(settings.rpcUrl, {
       method: "POST", headers: { "content-type": "application/json" },
@@ -637,7 +647,8 @@ async function policyCall(to: string, data: string): Promise<string | null> {
       credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000),
     });
     if (!r.ok) return null;
-    const body = (await r.json()) as { result?: unknown };
+    const body = (await r.json()) as { result?: unknown; error?: { code?: number; message?: string } };
+    if (onRevert && body.error && (body.error.code === 3 || /execution reverted|revert/i.test(String(body.error.message ?? "")))) onRevert();
     return typeof body.result === "string" && /^0x[0-9a-fA-F]*$/.test(body.result) ? body.result : null;
   } catch { return null; }
 }
@@ -892,8 +903,10 @@ const handlers: Handlers = {
     if (balStr === null) balStr = (await fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]))[tokenCheck.address.toLowerCase()] ?? null;
     if (balStr === null) tokenProblem = "Couldn't read this account's " + info.symbol + " balance from the network, so nothing was signed. Try again.";
     else if (BigInt(balStr) < raw) tokenProblem = "Not enough " + info.symbol + " in this account for this amount.";
-    if (!tokenProblem) tokenProblem = await tokenCapProblem(from, tokenCheck.address, recipient.address, raw, info.symbol, info.decimals);
+    let tokenCapWarning: string | null = null;
+    if (!tokenProblem) tokenProblem = await tokenCapProblem(from, tokenCheck.address, recipient.address, raw, info.symbol, info.decimals, (w) => { tokenCapWarning = w; });
     const stored = reviews.get(review.reviewId);
+    if (stored) stored.tokenCheck = { address: tokenCheck.address, amount: raw, symbol: info.symbol };
     if (stored && tokenProblem) { stored.insufficient = true; stored.tokenProblem = tokenProblem; }
     return {
       ...review,
@@ -901,6 +914,7 @@ const handlers: Handlers = {
       insufficient: review.insufficient || tokenProblem !== null,
       token: { address: tokenCheck.address, symbol: info.symbol, decimals: info.decimals, amountRaw: raw.toString(), balanceRaw: balStr },
       tokenProblem,
+      ...(tokenCapWarning ? { tokenCapWarning } : {}),
     };
   },
 
@@ -945,6 +959,13 @@ const handlers: Handlers = {
     let deferredKey: JsonWebKey | null = null;
     let res;
     try { touch(); res = await exclusive(async () => {
+      if (review.tokenCheck) {
+        const tc = review.tokenCheck;
+        const account = core.getAddress(review.params.accountId);
+        const balance = (await fetchTokenBalances(settings.rpcUrl, account, [tc.address]))[tc.address.toLowerCase()] ?? null;
+        if (balance === null) throw new UserError("TOKEN_BLOCKED", "Couldn't read this account's " + tc.symbol + " balance from the network, so nothing was signed. Try again.");
+        if (BigInt(balance) < tc.amount) throw new UserError("TOKEN_BLOCKED", "Not enough " + tc.symbol + " in this account for this amount. Nothing was signed. Review the transaction again.");
+      }
       deferredKey = await deferredPublicKey().catch(() => null);
       return core.buildAndSend(review.params);
     }); }

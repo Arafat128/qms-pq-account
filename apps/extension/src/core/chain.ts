@@ -1,4 +1,5 @@
 import type { ChainReader, CoreNetwork, Hex } from "./types";
+import { cleanTokenText } from "../shared/tokens";
 
 async function rpc<T>(url: string, method: string, params: unknown[]): Promise<T> {
   const res = await fetch(url, {
@@ -95,12 +96,12 @@ export async function fetchTokenMeta(rpcUrl: string, address: string): Promise<{
     { method: "eth_call", params: [{ to: address, data: "0x06fdde03" }, "latest"] },
   ]);
   if (typeof code !== "string" || code === "0x" || code === "0x0") throw new Error("No contract found at this address on QMS Testnet 2");
-  const symbol = decodeAbiString(symHex).slice(0, 16);
+  const symbol = cleanTokenText(decodeAbiString(symHex)).slice(0, 16).trim();
   if (!symbol) throw new Error("Contract didn't return an ERC-20 symbol()");
   if (typeof decHex !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(decHex)) throw new Error("Contract didn't return ERC-20 decimals()");
   const decimals = Number(BigInt(decHex));
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) throw new Error("Unsupported token decimals");
-  const name = decodeAbiString(nameHex).slice(0, 40) || symbol;
+  const name = cleanTokenText(decodeAbiString(nameHex)).slice(0, 40).trim() || symbol;
   return { symbol, name, decimals };
 }
 

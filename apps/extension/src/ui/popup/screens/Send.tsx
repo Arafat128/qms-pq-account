@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { AccountView, ReviewView, SentView, StateView, TokenBalanceView } from "../../../shared/messages";
 import { txUrl } from "../../../shared/constants";
-import { formatUnits, parseAmount, shortHash, validateAddress } from "../../../shared/validate";
-import { parseTokenAmount } from "../../../shared/tokens";
+import { formatUnits, parseAmount, shortAddress, shortHash, validateAddress } from "../../../shared/validate";
+import { isUnverifiedToken, parseTokenAmount } from "../../../shared/tokens";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
@@ -130,7 +130,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "",
       <div className="field">
         <span className="field-label">Asset</span>
         <button type="button" className="from-card asset-btn" onClick={() => setPicking((x) => !x)} aria-expanded={picking} data-testid="asset-picker">
-          <TokenIcon symbol={symbol} size={36} />
+          <TokenIcon symbol={symbol} size={36} unverified={!!selected && isUnverifiedToken(selected.address)} />
           <span className="from-meta">
             <strong>{symbol}</strong>
             <span className="muted mono">
@@ -149,7 +149,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "",
             </button>
             {held.map((t) => (
               <button type="button" className="token-row asset-row" key={t.address} onClick={() => pick(t.address)} data-testid={"asset-" + t.symbol}>
-                <span className="token-left"><TokenIcon symbol={t.symbol} size={30} /><span className="token-meta"><strong className="token-sym">{t.symbol}</strong><span className="micro">{t.name}</span></span></span>
+                <span className="token-left"><TokenIcon symbol={t.symbol} size={30} unverified={isUnverifiedToken(t.address)} /><span className="token-meta"><strong className="token-sym">{t.symbol}</strong><span className="micro">{isUnverifiedToken(t.address) ? "Unverified · " + shortAddress(t.address) + " · " + t.name : t.name}</span></span></span>
                 <span className="mono token-bal">{t.balanceRaw === null ? "—" : tokenText(t.balanceRaw, t.decimals)}</span>
               </button>
             ))}
@@ -185,7 +185,7 @@ export function SendForm({ view, state, nav, initialTo = "", initialAmount = "",
         )}
         <span className="input-wrap amount-box">
           <input className="amount" value={amount} onChange={(e) => setAmount(e.target.value.replace(",", "."))} placeholder="0.00" inputMode="decimal" autoComplete="off" data-testid="send-amount" />
-          <span className="suffix token-pill"><TokenIcon symbol={symbol} size={18} />{symbol}</span>
+          <span className="suffix token-pill"><TokenIcon symbol={symbol} size={18} unverified={!!selected && isUnverifiedToken(selected.address)} />{symbol}</span>
         </span>
         {amountError && <span className="field-err">{amountError}</span>}
         {overBalance && !amountError && <span className="field-err" data-testid="over-balance">More than your {symbol} balance</span>}
@@ -237,7 +237,7 @@ export function Review({ review, nav, to, amount, token }: { review: ReviewView;
     <div className="screen stack">
       <ScreenHead title="Review transaction" onBack={back} />
       <div className="review-amount">
-        <div className="review-token-head"><TokenIcon symbol={sym} size={26} /><span className="eyebrow">You send</span></div>
+        <div className="review-token-head"><TokenIcon symbol={sym} size={26} unverified={!!tk && isUnverifiedToken(tk.address)} /><span className="eyebrow">You send</span></div>
         <div className="big-amt" data-testid="review-amount">{tk ? formatUnits(BigInt(tk.amountRaw), tk.decimals, tk.decimals) : formatUnits(BigInt(review.valueWei), 18)}<span className="unit">{sym}</span></div>
       </div>
       <div className="card tight">
@@ -246,8 +246,13 @@ export function Review({ review, nav, to, amount, token }: { review: ReviewView;
           <span className="row-k">To</span>
           <AddressBlock address={review.to} />
         </div>
-        {tk && <Row k="Token contract" v={<span className="mono">{shortHash(tk.address)}</span>} />}
+        {tk && <Row k="Token contract" v={<span className="mono" style={{ overflowWrap: "anywhere" }}>{isUnverifiedToken(tk.address) ? tk.address : shortHash(tk.address)}</span>} />}
       </div>
+      {tk && isUnverifiedToken(tk.address) && (
+        <Notice tone="warn" title="Unverified token" icon="alert">
+          <span data-testid="unverified-token">This token isn't in the wallet's built-in list. Anyone can create a token with the same name or symbol as another asset. Check the full token contract address before sending.</span>
+        </Notice>
+      )}
       {review.warnings.lookalike && (
         <Notice tone="danger" title="Look-alike address" icon="alert">
           <span data-testid="lookalike">{LOOKALIKE_WARNING}</span>
@@ -280,6 +285,7 @@ export function Review({ review, nav, to, amount, token }: { review: ReviewView;
       )}
       {!tk && review.remainingTodayWei !== null && <p className="micro" data-testid="review-limit">Daily limit left today (native QMS only): {formatUnits(BigInt(review.remainingTodayWei), 6)} QMS</p>}
       {funds && !review.tokenProblem && <Notice tone="danger" title={funds.title}><span data-testid="funds-problem">{funds.body}</span></Notice>}
+      {review.tokenCapWarning && <Notice tone="warn" title="Token limit unavailable" icon="alert"><span data-testid="token-cap-warning">{review.tokenCapWarning}</span></Notice>}
       {review.tokenProblem && <Notice tone="danger" title="Can't send this token"><span data-testid="token-problem">{review.tokenProblem}</span></Notice>}
       {error && <p className="err" role="alert" data-testid="confirm-error">{error}{["FOREIGN_SIGNER", "LEAF_UNVERIFIED"].includes(errorCode) && <> <button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="foreign-review">Open security review →</button></>}{errorCode === "LEAF_STATE" && <> <button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="recover-review">Open key rotation →</button></>}{errorCode === "PENDING_RECORD_DAMAGED" && <> <button type="button" className="link strong" disabled={recovering} onClick={() => void recoverPending()} data-testid="recover-pending">Recover from chain</button></>}</p>}
       <div className="btn-row">
