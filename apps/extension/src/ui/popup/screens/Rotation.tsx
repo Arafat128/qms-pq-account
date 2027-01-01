@@ -125,6 +125,11 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
           <span data-testid="rotation-restored">{RESTORE_ROTATION_TEXT}</span>
         </Notice>
       ) : null}
+      {error?.code === "WALLET_UPDATE_REQUIRED" && (
+        <Notice tone="warn" title="Update PQ Wallet to v1.2.1" icon="alert">
+          <span data-testid="rotation-update-required">This key-rotation step was rejected. Update PQ Wallet to v1.2.1. No new one-time key was used.</span>
+        </Notice>
+      )}
       {feeKind && (
         <Notice tone="warn" title="Sign a new key-rotation step?" icon="alert">
           <span data-testid="rotation-fee-changed">{FEE_CHANGED_EXPLAINER}</span>

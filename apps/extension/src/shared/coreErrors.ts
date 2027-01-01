@@ -49,6 +49,9 @@ const RATE_LIMIT_REPLY = /rate limit|too many requests|HTTP 429/i;
 
 /** Maps a core error (code + internal message) to a stable code and safe text for the UI. */
 export function describeCoreError(code: string, detail: string): { code: string; message: string } {
+  if (code === "BUNDLER" && (/PQ Wallet v1\.2\.1/i.test(detail) || (/preVerificationGas/i.test(detail) && /not enough|below the minimum|underpriced|too low/i.test(detail)))) {
+    return { code: "WALLET_UPDATE_REQUIRED", message: "Update PQ Wallet to v1.2.1. This key-rotation step was rejected, and no new one-time key was used." };
+  }
   if (code === "BUNDLER" && UNFUNDED.test(detail)) {
     return { code: "INSUFFICIENT_FUNDS", message: "This account doesn't hold enough QMS to pay the network fee. Send QMS to its address first." };
   }

@@ -92,7 +92,11 @@ export function SecurityAlerts({ locked, includeInfo = false, onCancelled }: { l
           </Notice>
         );
       })}
-      {error && <p className="err" role="alert">{error}</p>}
+      {error && /Update PQ Wallet to v1\.2\.1/.test(error) ? (
+        <Notice tone="warn" title="Update PQ Wallet to v1.2.1" icon="alert">
+          <span data-testid="alert-update-required">{error}</span>
+        </Notice>
+      ) : error ? <p className="err" role="alert">{error}</p> : null}
     </div>
   );
 }
