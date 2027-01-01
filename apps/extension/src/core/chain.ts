@@ -324,28 +324,32 @@ export async function fetchSwapQuote(
   const allowance = parseWord(prep[1]);
   const directPair = eitherWqms ? true : decodeAddressWord(prep[2]) !== null;
 
-  const tryQuote = async (path: string[]): Promise<bigint | null> => {
-    const res = await rpcBatchWithRetry(
-      urls,
-      [{ method: "eth_call", params: [{ to: QWAP_ROUTER_ADDRESS, data: encodeGetAmountsOut(amountIn, path) }, "latest"] }],
-      retryOpts,
-    );
-    const amounts = decodeGetAmountsOut(res[0]);
-    if (!amounts || amounts.length !== path.length) return null;
-    const out = amounts[amounts.length - 1]!;
-    return out > 0n ? out : null;
-  };
+  const candidates: string[][] = eitherWqms
+    ? [buildSwapPath(tokenIn, tokenOut, true)]
+    : directPair
+      ? [buildSwapPath(tokenIn, tokenOut, true), buildSwapPath(tokenIn, tokenOut, false)]
+      : [buildSwapPath(tokenIn, tokenOut, false)];
 
-  let path = buildSwapPath(tokenIn, tokenOut, directPair);
-  let amountOut = await tryQuote(path);
-  if (amountOut === null && !eitherWqms && directPair) {
-    const fallbackPath = buildSwapPath(tokenIn, tokenOut, false);
-    const fallbackOut = await tryQuote(fallbackPath);
-    if (fallbackOut !== null) {
-      path = fallbackPath;
-      amountOut = fallbackOut;
+  const quoteRes = await rpcBatchWithRetry(
+    urls,
+    candidates.map((p) => ({
+      method: "eth_call",
+      params: [{ to: QWAP_ROUTER_ADDRESS, data: encodeGetAmountsOut(amountIn, p) }, "latest"],
+    })),
+    retryOpts,
+  );
+
+  let path = candidates[0]!;
+  let amountOut: bigint | null = null;
+  candidates.forEach((p, idx) => {
+    const amounts = decodeGetAmountsOut(quoteRes[idx]);
+    if (!amounts || amounts.length !== p.length) return;
+    const out = amounts[amounts.length - 1]!;
+    if (out > 0n && (amountOut === null || out > amountOut)) {
+      path = p;
+      amountOut = out;
     }
-  }
+  });
 
   return {
     path,

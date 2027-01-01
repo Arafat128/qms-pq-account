@@ -356,7 +356,7 @@ export function SwapReview({
           <span className="eyebrow">You pay</span>
         </div>
         <div className="big-amt" data-testid="swap-review-in">
-          {formatUnits(BigInt(review.tokenIn.amountRaw), review.tokenIn.decimals, review.tokenIn.decimals)}
+          {formatUnits(BigInt(review.tokenIn.amountRaw), review.tokenIn.decimals, review.tokenIn.decimals)}{" "}
           <span className="unit">{review.tokenIn.symbol}</span>
         </div>
       </div>
