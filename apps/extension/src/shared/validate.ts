@@ -53,7 +53,8 @@ export function formatUnits(wei: bigint, maxFraction = 6, decimals = 18): string
   const whole = abs / base;
   const fullFrac = (abs % base).toString().padStart(decimals, "0");
   let frac = fullFrac.slice(0, maxFraction).replace(/0+$/, "");
-  if (whole === 0n && abs > 0n && !frac) frac = fullFrac.replace(/0+$/, "");
+  // Never hide non-zero digits past maxFraction (e.g. 1.00000001 WBTC must not show as "1").
+  if (abs > 0n && /[1-9]/.test(fullFrac.slice(maxFraction))) frac = fullFrac.replace(/0+$/, "");
   const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return (neg ? "-" : "") + wholeStr + (frac ? "." + frac : "");
 }

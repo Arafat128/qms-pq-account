@@ -611,6 +611,11 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipi
   const party = recipient ? validateAddress(recipient) : check;
   const partyAddr = party.ok ? party.address : check.address;
   const params: SendParams = { accountId: id, to: check.address, valueWei, data };
+  // A native amount above the balance makes the bundler estimate fail, which would hide the real reason.
+  if (data === "0x") {
+    const have = await chain.getBalance(from).catch(() => null);
+    if (have !== null && valueWei > have) throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS in this account for this amount. Nothing was signed.");
+  }
   const [balance, quote, contract] = await Promise.all([
     chain.getBalance(from).catch(() => null),
     exclusive(() => core.estimate(params)),
