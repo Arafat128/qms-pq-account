@@ -30,6 +30,11 @@ export function validateAddress(input: string): AddressCheck {
   return { ok: true, address: checksummed };
 }
 
+/** Wallet-owned token contracts are normalized; user-typed recipients still use validateAddress directly. */
+export function validateTokenAddress(input: string): AddressCheck {
+  return validateAddress(input.toLowerCase());
+}
+
 const AMOUNT = /^(0|[1-9][0-9]{0,17})(\.[0-9]{1,18})?$/;
 
 export function parseAmount(input: string, decimals = 18): bigint | null {

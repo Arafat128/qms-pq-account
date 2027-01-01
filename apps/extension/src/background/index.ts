@@ -10,7 +10,7 @@ import {
   MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView, type TokenBalanceView,
 } from "../shared/messages";
 import { isAcceptablePassword } from "../shared/passphrase";
-import { formatUnits, isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { formatUnits, isLookalike, parseAmount, validateAddress, validateServiceUrl, validateTokenAddress } from "../shared/validate";
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
@@ -211,10 +211,25 @@ const incomingKey = (accountId: string) => "incoming:" + accountId;
 const INCOMING_SCAN_MS = 25_000;
 const incomingRuns = new Map<string, Promise<void>>();
 
+function normalizeToken(t: TokenInfo): TokenInfo {
+  const check = validateTokenAddress(t.address);
+  return check.ok ? { ...t, address: check.address } : t;
+}
+
+/** Normalize token-limit requests for tokens already in the wallet; newly typed addresses keep strict validation. */
+async function policyToken(token: string): Promise<string> {
+  const strict = validateAddress(token);
+  if (strict.ok) return strict.address;
+  const check = validateTokenAddress(token);
+  if (!check.ok) return token;
+  const known = (await walletTokens(await activeAccountId())).some((t) => t.address.toLowerCase() === check.address.toLowerCase());
+  return known ? check.address : token;
+}
+
 async function tokenList(): Promise<TokenInfo[]> {
   const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
   const custom = (await readSealed<TokenInfo[]>("tokens", [])).filter((t) => !seen.has(t.address.toLowerCase()));
-  return [...DEFAULT_TOKENS, ...custom];
+  return [...DEFAULT_TOKENS, ...custom].map(normalizeToken);
 }
 
 const detectedMeta = new Map<string, TokenInfo>();
@@ -269,7 +284,7 @@ async function detectedTokens(accountId: string, listed: readonly TokenInfo[]): 
     const cached = detectedMeta.get(low);
     if (cached) return cached;
     try {
-      const meta = { address: low, ...(await fetchTokenMeta(settings.rpcUrl, low)) };
+      const meta = normalizeToken({ address: low, ...(await fetchTokenMeta(settings.rpcUrl, low)) });
       detectedMeta.set(low, meta);
       return meta;
     } catch { return null; }
@@ -811,7 +826,8 @@ const handlers: Handlers = {
     };
   },
 
-  async setTokenDailyLimit({ token, limit }) {
+  async setTokenDailyLimit({ token: requestedToken, limit }) {
+    const token = await policyToken(requestedToken);
     const id = await activeAccountId();
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing token limits");
@@ -823,7 +839,8 @@ const handlers: Handlers = {
     return sentView(res);
   },
 
-  async cancelTokenDailyLimitIncrease({ token }) {
+  async cancelTokenDailyLimitIncrease({ token: requestedToken }) {
+    const token = await policyToken(requestedToken);
     const id = await activeAccountId();
     await requireTokenCaps(core.getAddress(id));
     const res = await exclusive(() => core.cancelTokenDailyLimitIncrease(id, token));
@@ -883,7 +900,7 @@ const handlers: Handlers = {
   /** ERC-20 transfer from the Send screen: execute(token, 0, transfer(recipient, amount)) through the same review and send path. */
   async reviewTokenSend({ token, to, amount }) {
     const id = await activeAccountId();
-    const tokenCheck = validateAddress(token);
+    const tokenCheck = validateTokenAddress(token);
     if (!tokenCheck.ok) throw new UserError("BAD_TOKEN", tokenCheck.error);
     const info = (await walletTokens(id)).find((t) => t.address.toLowerCase() === tokenCheck.address.toLowerCase());
     if (!info) throw new UserError("UNKNOWN_TOKEN", "This token isn't in your wallet's token list. Add it by address first.");

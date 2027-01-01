@@ -12,9 +12,9 @@ export interface TokenInfo {
 export const DEFAULT_TOKENS: readonly TokenInfo[] = [
   { address: "0x9AA510295aC664A3d5A3182a3eFe959DE2B12c34", symbol: "WQMS", name: "Wrapped QMS", decimals: 18 },
   { address: "0xDd4D61DF875cc613E1372c78827a5F4C2741bf11", symbol: "USDC", name: "USD Coin", decimals: 6 },
-  { address: "0x5D1386fc130143F92511bC2d18124D3e414ed429", symbol: "USDT", name: "Tether USD", decimals: 6 },
+  { address: "0x5D1386fC130143F92511bC2D18124D3E414ed429", symbol: "USDT", name: "Tether USD", decimals: 6 },
   { address: "0x43D7c8434A5290a32C8725224870ad6f85132a31", symbol: "WETH", name: "Wrapped Ether", decimals: 18 },
-  { address: "0x5eBfE302200a5b22e182a5C0d10444Fe44b2A678", symbol: "WBTC", name: "Wrapped Bitcoin", decimals: 8 },
+  { address: "0x5eBfE302200a5b22E182a5C0D10444Fe44b2A678", symbol: "WBTC", name: "Wrapped Bitcoin", decimals: 8 },
 ];
 
 export const MAX_CUSTOM_TOKENS = 30;

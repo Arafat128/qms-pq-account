@@ -32,8 +32,8 @@ describe("BH-9 W1: enrichment must classify only this account's own UserOp logs"
     await core.putAppData("activity:" + id, JSON.stringify([{ kind: "send", status: "included", txHash: H(1), userOpHash: H(0xa1), to: "0x00000000000000000000000000000000000000AA", valueWei: "1000000000000000", leaf: 1, at: 1000 }]));
     stubFetch({ [H(1)]: { status: "0x1", logs: [
       uoe(H(0xa1), acct, true),
-      { address: "0xDd4D61DF875cc613E1372c78827a5F4C2741bf11", topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", pad(other), pad("0x59Ca000000000000000000000000000000001cb1")], data: "0x" + "64".padStart(64, "0") },
-      { address: "0x59Ca000000000000000000000000000000001cb1", topics: [SWAP_V2, pad("0x1234"), pad("0x5678")], data: "0x" + "0".repeat(256) },
+      { address: "0xDd4D61DF875cc613E1372c78827a5F4C2741bf11", topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", pad(other), pad("0x59cA000000000000000000000000000000001CB1")], data: "0x" + "64".padStart(64, "0") },
+      { address: "0x59cA000000000000000000000000000000001CB1", topics: [SWAP_V2, pad("0x1234"), pad("0x5678")], data: "0x" + "0".repeat(256) },
       uoe(H(0xb2), other, true),
     ] } });
     await h.ok({ type: "getActivity" }); await wait(1500);
@@ -46,9 +46,9 @@ describe("BH-9 W1: enrichment must classify only this account's own UserOp logs"
     const h = await boot(); await h.setup();
     const id = h.account().id, acct = h.addr();
     const core: any = h.core();
-    await core.putAppData("activity:" + id, JSON.stringify([{ kind: "send", status: "included", txHash: H(1), userOpHash: H(0xa1), to: "0x59Ca000000000000000000000000000000001cb1", valueWei: "1000000000000000", leaf: 1, at: 1000 }]));
+    await core.putAppData("activity:" + id, JSON.stringify([{ kind: "send", status: "included", txHash: H(1), userOpHash: H(0xa1), to: "0x59cA000000000000000000000000000000001CB1", valueWei: "1000000000000000", leaf: 1, at: 1000 }]));
     stubFetch({ [H(1)]: { status: "0x1", logs: [
-      { address: "0x59Ca000000000000000000000000000000001cb1", topics: [SWAP_V2, pad("0x1234"), pad(acct)], data: "0x" + "0".repeat(256) },
+      { address: "0x59cA000000000000000000000000000000001CB1", topics: [SWAP_V2, pad("0x1234"), pad(acct)], data: "0x" + "0".repeat(256) },
       uoe(H(0xa1), acct, true),
     ] } });
     await h.ok({ type: "getActivity" }); await wait(1500);
