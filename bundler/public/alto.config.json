@@ -13,5 +13,8 @@
   "enable-debug-endpoints": false,
   "enable-cors": false,
   "log-level": "info",
-  "public-client-log-level": "warn"
+  "public-client-log-level": "warn",
+  "api-version": "v2",
+  "default-api-version": "v2",
+  "rpc-log-level": "warn"
 }
