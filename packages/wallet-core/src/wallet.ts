@@ -11,7 +11,7 @@ import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJ
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, markNothingSigned, type CoreErrorCode } from "./errors.ts";
@@ -414,10 +414,15 @@ function setStatuses(keys: KeyRecord[], active: KeyRecord): void {
     else if (k === following[0]) k.status = "pending";
     else {
       k.status = "retired";
-      if (!following.includes(k)) { zeroize(k.seed); k.seed = null; }
+      // C-03: a key older than the active one keeps its seed until the new key is confirmed (eraseConfirmedRetirements).
+      // Every other key that cannot sign again is wiped now, as before.
+      if (!following.includes(k) && k.epoch >= active.epoch) { zeroize(k.seed); k.seed = null; }
     }
   }
 }
+
+/** C-03: what the wallet saw when it retired a key, kept in the encrypted vault until the seed is erased. */
+interface RetirementHold { epoch: number; root: Hex; block: string | null; at: number }
 
 export class WalletCore {
   private readonly storage: StorageAdapter;
@@ -887,6 +892,38 @@ export class WalletCore {
     return r.used;
   }
 
+  /**
+   * E-03: true only when every listed leaf is shown used by an EntryPoint UserOperationEvent of this account and key.
+   * A reader that cannot give that evidence, or a failed read, proves nothing.
+   */
+  private async usageProven(address: Address, epoch: number, leaves: number[]): Promise<boolean> {
+    if (!leaves.length) return true;
+    if (!this.chain.leafUseEvidence) return false;
+    try {
+      const ev = await this.chain.leafUseEvidence(address, BigInt(epoch), leaves);
+      return ev.length === leaves.length && ev.every((h) => typeof h === "string" && /^0x[0-9a-f]{64}$/.test(h));
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      return false;
+    }
+  }
+
+  /**
+   * E-03: before an ordinary send, a chain report that leaves at or above the counter were used must be backed by
+   * events when acting on it would skip more than UNPROVEN_JUMP_LIMIT leaves. Otherwise nothing is signed and the
+   * counter stays where it is. The pre-sign guard still refuses to sign any leaf the chain reports used.
+   */
+  private async assertUsageProven(a: AccountRecord, key: KeyRecord, next: number): Promise<void> {
+    const usage = await this.scanUsage(a.address, key.epoch);
+    const maxUsed = normalMaxUsed(usage);
+    if (maxUsed < next) return;
+    // Only the reported use itself counts: the safety margin and recovery gap added on top are not part of the claim.
+    if (maxUsed - next + 1 <= UNPROVEN_JUMP_LIMIT) return;
+    const claimed = usage.flatMap((u, q) => (u && q >= next && q < NORMAL_LEAVES ? [q] : []));
+    if (await this.usageProven(a.address, key.epoch, claimed)) return;
+    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings. If another device really used these keys, use Recover from chain on the Key rotation screen.");
+  }
+
   private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
     const all = Array.from({ length: TOTAL_LEAVES }, (_, q) => q);
     const used = await this.scanUsageOf(address, epoch, all);
@@ -934,12 +971,23 @@ export class WalletCore {
     let target: number | null = null;
     // Unmined-signature gap: a rollback means local records were lost or replaced, so ops signed but not mined may be
     // invisible; skip RECOVERY_LEAF_GAP past the highest ordinary leaf seen.
-    if (maxUsed >= l.state!.next) target = Math.max(maxUsed + 1 + this.margin, this.highestOrdinarySeen(usage, l.state!.next, await this.storedBindings(root, k.epoch, a.address)) + 1 + RECOVERY_LEAF_GAP);
+    if (maxUsed >= l.state!.next) {
+      target = Math.max(maxUsed + 1 + this.margin, this.highestOrdinarySeen(usage, l.state!.next, await this.storedBindings(root, k.epoch, a.address)) + 1 + RECOVERY_LEAF_GAP);
+      // E-03: a large jump needs proof that those leaves were really used. Without it the state is left as it is, and
+      // the next ordinary send refuses (assertUsageProven) instead of skipping most of the key on one RPC's word.
+      const claimed = usage.flatMap((u, q) => (u && q >= l.state!.next && q < NORMAL_LEAVES ? [q] : []));
+      if (maxUsed - l.state!.next + 1 > UNPROVEN_JUMP_LIMIT && !(await this.usageProven(a.address, k.epoch, claimed))) target = null;
+    }
     if (target !== null) target = this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage);
     // R5 review: every stored signed or write-ahead op binds its leaf, even if the journal lost that binding.
     const extra = this.unboundStored(await this.storedBindings(root, k.epoch, a.address), l.state!.signed);
     const st = target === null && !Object.keys(extra).length ? l.state! : await s.leaves.fastForward(root, k.epoch, target ?? 0, extra);
-    await this.flagForeign(a.address, k.epoch, usage, st.signed);
+    // E-03: leaves whose reported use no event backs up are not flagged here; the next ordinary send refuses
+    // (assertUsageProven) until the report is proven or withdrawn.
+    const claimedNow = usage.flatMap((u, q) => (u && q >= l.state!.next && q < NORMAL_LEAVES ? [q] : []));
+    const unproven = target === null && claimedNow.length > 0 && !(await this.usageProven(a.address, k.epoch, claimedNow));
+    if (!unproven) await this.flagForeign(a.address, k.epoch, usage, st.signed);
+    if (unproven) return st;
     s.synced.add(root);
     return st;
   }
@@ -1295,15 +1343,86 @@ export class WalletCore {
       if (active.epoch !== 0) fail("KEY_MISMATCH", "account is not deployed but the wallet's active key is not its initial key");
       return { key: active, cs };
     }
-    if (eqHex(cs.root, active.root) && eqHex(cs.I, active.I) && cs.epoch === BigInt(active.epoch)) return { key: active, cs };
+    if (eqHex(cs.root, active.root) && eqHex(cs.I, active.I) && cs.epoch === BigInt(active.epoch)) {
+      await this.eraseConfirmedRetirements(a, cs);
+      return { key: active, cs };
+    }
     const next = a.keys.find((k) => k.seed && eqHex(cs.root, k.root) && eqHex(cs.I, k.I) && cs.epoch === BigInt(k.epoch));
     if (next && next.epoch > active.epoch) {
+      // C-03: act on the new key (the chain accepts nothing else), but keep the old key's seed until the change is
+      // confirmed, so one false or reorganised answer cannot erase the key the chain still trusts.
+      const held = a.keys.filter((k) => k.seed && k.epoch < next.epoch);
       setStatuses(a.keys, next);
       for (const k of a.keys) if (!k.seed) { const t = this.session().trees.get(rootKey(k)); if (t) { zeroize(t.nodes); this.session().trees.delete(rootKey(k)); } }
+      const block = this.chain.blockNumber ? await this.chain.blockNumber().then((b) => b.toString(), () => null) : null;
+      const seenAt = await this.chain.latestTimestamp().catch(() => Math.floor(Date.now() / 1000));
+      const addr = a.address.toLowerCase();
+      const list = (this.session().data.retirements ??= {});
+      const keep = (list[addr] ?? []).filter((h) => !held.some((k) => k.epoch === h.epoch && eqHex(k.root, h.root)));
+      list[addr] = [...keep, ...held.map((k) => ({ epoch: k.epoch, root: k.root, block, at: seenAt }))];
+      await this.persistVault();
+      return { key: next, cs };
+    }
+    if (next && next.status === "retired" && next.epoch < active.epoch) {
+      // C-03: the chain trusts an older key again (a reorganised or false earlier answer). Its seed was kept, so go back.
+      setStatuses(a.keys, next);
+      const list = this.session().data.retirements?.[a.address.toLowerCase()];
+      if (list) this.session().data.retirements![a.address.toLowerCase()] = list.filter((h) => h.epoch >= next.epoch);
       await this.persistVault();
       return { key: next, cs };
     }
     return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; refusing to sign");
+  }
+
+  /**
+   * C-03: erase the seeds of retired keys once the active key has been the chain's key for RETIRE_CONFIRM_BLOCKS blocks
+   * (RETIRE_CONFIRM_BLOCKS_SINGLE_RPC without a fallback RPC) and, with fallback RPCs, every one of them shows the same
+   * key. Until then the seeds stay, sealed in the vault, so a reorg or a false answer can be undone. Never throws for a
+   * failed read: an unconfirmed retirement simply waits.
+   */
+  private async eraseConfirmedRetirements(a: AccountRecord, cs: AccountChainState): Promise<void> {
+    const s = this.session();
+    const addr = a.address.toLowerCase();
+    const held = a.keys.filter((k) => k.status === "retired" && k.seed && k.epoch < (a.keys.find((x) => x.status === "active")?.epoch ?? 0));
+    if (!held.length) { if (s.data.retirements?.[addr]) { delete s.data.retirements[addr]; await this.persistVault(); } return; }
+    const list = (s.data.retirements ??= {});
+    let holds = list[addr] ?? [];
+    const head = this.chain.blockNumber ? await this.chain.blockNumber().catch(() => null) : null;
+    const chainTime = await this.chain.latestTimestamp().catch(() => null);
+    // A vault from before this record existed, or a hold lost some other way: start the wait now.
+    const missing = held.filter((k) => !holds.some((h) => h.epoch === k.epoch && eqHex(h.root, k.root)));
+    if (missing.length) {
+      holds = [...holds, ...missing.map((k) => ({ epoch: k.epoch, root: k.root, block: head === null ? null : head.toString(), at: chainTime ?? Math.floor(Date.now() / 1000) }))];
+      list[addr] = holds;
+      await this.persistVault();
+      return;
+    }
+    const crossChecked = !!this.chain.crossCheckedAccountState;
+    const need = BigInt(crossChecked ? RETIRE_CONFIRM_BLOCKS : RETIRE_CONFIRM_BLOCKS_SINGLE_RPC);
+    // Depth in blocks when the reader reports the head; otherwise the chain clock must have moved as far (QMS Testnet 2
+    // blocks take about 1-2 s, so one second per block is the shorter, conservative reading of the same wait).
+    const ripe = held.filter((k) => {
+      const h = holds.find((x) => x.epoch === k.epoch && eqHex(x.root, k.root))!;
+      if (head !== null && h.block !== null) return head - BigInt(h.block) >= need;
+      return chainTime !== null && BigInt(chainTime - h.at) >= need;
+    });
+    if (!ripe.length) return;
+    if (crossChecked) {
+      const x = await this.chain.crossCheckedAccountState!(a.address).catch(() => null);
+      if (!x || x.checked < 2 || x.disagreements.length) return;
+      if (!x.states.every((st) => st.deployed && st.epoch === cs.epoch && eqHex(st.root, cs.root) && eqHex(st.I, cs.I))) return;
+    } else {
+      // One RPC: read again and require the same answer before erasing anything.
+      const again = await this.chain.accountState(a.address).catch(() => null);
+      if (!again || !again.deployed || again.epoch !== cs.epoch || !eqHex(again.root, cs.root)) return;
+    }
+    for (const k of ripe) {
+      zeroize(k.seed); k.seed = null;
+      const t = s.trees.get(rootKey(k)); if (t) { zeroize(t.nodes); s.trees.delete(rootKey(k)); }
+    }
+    const left = holds.filter((h) => !ripe.some((k) => k.epoch === h.epoch && eqHex(k.root, h.root)));
+    if (left.length) list[addr] = left; else delete list[addr];
+    await this.persistVault();
   }
 
   private tree(k: KeyRecord): LmsTree {
@@ -1930,6 +2049,7 @@ export class WalletCore {
         }
       }
       const { key, cs, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
+      if (mode === "normal") await this.assertUsageProven(a, key, st.next);
       if (mode === "normal") await this.assertNoForeign(a, key.epoch);
       const funds = await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n, cs.epoch);
       const charge = { prefund: funds.prefund, value: funds.value };
@@ -1963,6 +2083,11 @@ export class WalletCore {
           const maxUsed = normalMaxUsed(usage);
           const seen = this.highestOrdinarySeen(usage, st.next, await this.storedBindings(root, key.epoch, a.address));
           const target = Math.max(maxUsed + 1 + this.margin, seen + 1 + RECOVERY_LEAF_GAP);
+          // E-03: never skip a large part of the key on a usage report that no transaction on chain backs up.
+          const claimed = usage.flatMap((u, i) => (u && i >= q && i < NORMAL_LEAVES ? [i] : []));
+          if (maxUsed - q + 1 > UNPROVEN_JUMP_LIMIT && !(await this.usageProven(a.address, key.epoch, claimed))) {
+            fail("CHAIN_UNCONFIRMED", "the network reports key slots of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings.");
+          }
           const ff = await s.leaves.fastForward(root, key.epoch, this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage));
           // R5-1: a used leaf at or above our own counter was not signed here: another signer is active right now.
           const flagged = await this.flagForeign(a.address, key.epoch, usage, ff.signed);
@@ -2528,7 +2653,7 @@ export class WalletCore {
     const pendops: Record<string, unknown[]> = {};
     const pending: Record<string, unknown[]> = {};
     for (const a of s.data.accounts) for (const k of a.keys) {
-      if (k.status === "retired") continue;
+      if (k.status === "retired" && !k.seed) continue;
       const l = await s.leaves.load(rootKey(k));
       // R5 review (MED-5): a backup of damaged records would restore without bindings; refuse instead.
       if (l.status !== "ok") fail("LEAF_STATE", "the one-time-key records of a key are " + l.status + " (" + l.detail + "); run recoverLeafState before exporting a backup");
@@ -2553,7 +2678,7 @@ export class WalletCore {
       v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves, bv: BACKUP_FORMAT, ...(Object.keys(rotops).length ? { rotops } : {}),
       ...(Object.keys(pendops).length ? { pendops } : {}), ...(Object.keys(pending).length ? { pending } : {}),
       peers: [await this.installId(), ...(s.data.peers ?? [])].slice(0, 16),
-      accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0).map((k) => ({ ...k })) })),
+      accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0 || !!k.seed).map((k) => ({ ...k })) })),
     };
     const pt = encodeVault(data);
     try {

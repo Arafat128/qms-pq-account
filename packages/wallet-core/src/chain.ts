@@ -52,6 +52,17 @@ export interface ChainReader {
   /** Outside review: leaf usage read on the main RPC and every fallback; a leaf is used if any endpoint says so. */
   crossCheckedLeafUsage?(account: Address, epoch: bigint, leaves: number[]): Promise<{ used: boolean[]; disagreements: string[]; checked: number }>;
   /**
+   * E-03: for each leaf, the userOpHash (lower-case) of the UserOperationEvent that used it on the EntryPoint, or null
+   * when no such event was found. A reader that cannot answer returns nothing, and the wallet then does not act on
+   * the usage claim. Optional.
+   */
+  leafUseEvidence?(account: Address, epoch: bigint, leaves: number[]): Promise<(Hex | null)[]>;
+  /**
+   * C-03: accountState read on the main RPC and on every fallback. states lists the answers that could be read (the
+   * main RPC first); disagreements names every fallback that could not be read or answered differently. Optional.
+   */
+  crossCheckedAccountState?(account: Address): Promise<{ states: AccountChainState[]; disagreements: string[]; checked: number }>;
+  /**
    * R5: the latest block number. Optional: without it the core times censorship checks by receiptPollMs rounds.
    */
   blockNumber?(): Promise<bigint>;
@@ -665,6 +676,45 @@ export class RpcChainReader implements ChainReader {
     return { used, disagreements, checked };
   }
 
+  /**
+   * E-03: evidence that a leaf was used: the EntryPoint nonce says so AND a UserOperationEvent of this account in the
+   * same key carries that leaf. Both are read on the main RPC; a leaf without an event gets null.
+   */
+  async leafUseEvidence(account: Address, epoch: bigint, leaves: number[]): Promise<(Hex | null)[]> {
+    const used = await this.leafUsage(account, epoch, leaves);
+    const want = new Set(leaves.filter((_, i) => used[i]));
+    if (!want.size) return leaves.map(() => null);
+    const logs = await this.landedUserOps(account);
+    const byLeaf = new Map<number, Hex>();
+    for (const l of logs) {
+      if (l.nonce >> 96n !== epoch || (l.nonce & ((1n << 64n) - 1n)) !== 0n) continue;
+      const q = Number((l.nonce >> 64n) & 0xffffffffn);
+      if (want.has(q) && !byLeaf.has(q)) byLeaf.set(q, l.userOpHash.toLowerCase() as Hex);
+    }
+    return leaves.map((q, i) => (used[i] ? byLeaf.get(q) ?? null : null));
+  }
+
+  /** C-03: accountState on the main RPC and every usable fallback; any difference is a disagreement. */
+  async crossCheckedAccountState(account: Address): Promise<{ states: AccountChainState[]; disagreements: string[]; checked: number }> {
+    const main = await this.accountState(account);
+    const states = [main];
+    const disagreements: string[] = [];
+    const fbs = await this.usableFallbacks();
+    if (this.fallbacks.length && !fbs.length) disagreements.push("no fallback RPC could be reached to cross-check the account's key");
+    const same = (a: AccountChainState, b: AccountChainState) =>
+      a.deployed === b.deployed && (!a.deployed || (a.epoch === b.epoch && String(a.root).toLowerCase() === String(b.root).toLowerCase() && String(a.I).toLowerCase() === String(b.I).toLowerCase()));
+    for (const f of fbs) {
+      try {
+        const other = await this.accountStateOn(f.rpc, account);
+        states.push(other);
+        if (!same(main, other)) disagreements.push("RPC " + f.url + " shows a different key for this account");
+      } catch (e) {
+        disagreements.push("fallback RPC " + f.url + " could not be read (" + errText(e) + ")");
+      }
+    }
+    return { states, disagreements, checked: states.length };
+  }
+
   async userOpsLandedSince(fromBlock: bigint): Promise<number> {
     const logs = await this.callAny<RawLog[]>("eth_getLogs", [{ address: this.entryPoint, fromBlock: "0x" + fromBlock.toString(16), toBlock: "latest", topics: [USER_OPERATION_EVENT_TOPIC] }]);
     if (!Array.isArray(logs)) throw new WalletError("CHAIN", "eth_getLogs returned no list");
@@ -690,18 +740,20 @@ export class RpcChainReader implements ChainReader {
 
   private ethCall(to: Address, data: Hex) { return { method: "eth_call", params: [{ to, data }, "latest"] }; }
 
-  async accountState(account: Address): Promise<AccountChainState> {
-    const code = await this.rpc.call<Hex>("eth_getCode", [account, "latest"]);
+  async accountState(account: Address): Promise<AccountChainState> { return this.accountStateOn(this.rpc, account); }
+
+  private async accountStateOn(rpc: JsonRpc, account: Address): Promise<AccountChainState> {
+    const code = await rpc.call<Hex>("eth_getCode", [account, "latest"]);
     if (!code || code === "0x") return { deployed: false, epoch: 0n, root: null, I: null, leavesUsed: 0, pending: null, gasCostCapWei: null };
     const fns = ["keyEpoch", "lmsRoot", "lmsI", "leavesUsed", "pendingKeyRotation", "gasCostCapGwei"] as const;
-    const [e, r, i, u, p, g] = await this.rpc.batch<Hex>(fns.map((fn) => this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: fn }))));
+    const [e, r, i, u, p, g] = await rpc.batch<Hex>(fns.map((fn) => this.ethCall(account, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: fn }))));
     const dec = (fn: (typeof fns)[number], data: Hex) => decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: fn, data }) as any;
     const [pI, pRoot, pAfter] = dec("pendingKeyRotation", p) as [Hex, Hex, number];
     // V2.2 has no rotationGasCostCapGwei (the call reverts). Any failure reads as null, which is the conservative
     // answer: the wallet then holds rotation ops to the normal on-chain cap.
     let rotationGasCostCapWei: bigint | null = null;
     try {
-      const rc = await this.rpc.call<Hex>("eth_call", [{ to: account, data: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotationGasCostCapGwei" }) }, "latest"]);
+      const rc = await rpc.call<Hex>("eth_call", [{ to: account, data: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "rotationGasCostCapGwei" }) }, "latest"]);
       if (typeof rc === "string" && rc.length === 66) rotationGasCostCapWei = BigInt(decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "rotationGasCostCapGwei", data: rc }) as number | bigint) * 1_000_000_000n;
     } catch { rotationGasCostCapWei = null; }
     return {

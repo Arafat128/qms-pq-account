@@ -38,6 +38,21 @@ export const RESTORE_SKIP_SPAN = 128;
 export const RECOVERY_LEAF_GAP = 32;
 /** Random extra skip in [0, RESYNC_JITTER_SPAN) whenever the chain shows leaves this device did not sign. */
 export const RESYNC_JITTER_SPAN = 32;
+/**
+ * E-03: a chain report that ordinary leaves were used is acted on (counter moved, leaves flagged) only when an
+ * EntryPoint UserOperationEvent shows each such leaf used. When the report is not backed that way and would skip more
+ * than UNPROVEN_JUMP_LIMIT ordinary leaves past the counter, the wallet refuses to sign and moves nothing: one false
+ * RPC answer must not be able to use up a key. A smaller unproven jump is still made (and flagged), so a device that
+ * cannot read logs keeps working.
+ */
+export const UNPROVEN_JUMP_LIMIT = 8;
+/**
+ * C-03: a key the chain no longer trusts is retired at once, but its seed is erased only after the new key has been
+ * seen for this many blocks and a second read (every fallback RPC, when configured) agrees. With one RPC the wait is
+ * longer, because a reorg or a false answer can only be outlasted, not cross-checked.
+ */
+export const RETIRE_CONFIRM_BLOCKS = 20;
+export const RETIRE_CONFIRM_BLOCKS_SINGLE_RPC = 300;
 /** Leaves at and above the reserved one that must be unused on chain before a signature is produced. */
 export const GUARD_WINDOW = 32;
 export const SIGN_GRIND = 256;

@@ -56,7 +56,13 @@ export interface VaultData {
   peers?: string[];
   /** R5-1: random id of this install (vault only, never copied into a backup, so every restore gets a fresh one). */
   installId?: string;
+  /**
+   * C-03: retired keys whose seed is still held until the rotation is confirmed, by account address (lower-case).
+   * Vault only, never part of a backup.
+   */
+  retirements?: Record<string, { epoch: number; root: Hex; block: string | null; at: number }[]>;
 }
+// (C-03) `at` is the chain time in seconds when the retirement was first seen; `block` the head then, if known.
 
 /** R5-2: the backup format this build writes; it reads every version up to it. */
 export const BACKUP_FORMAT = 2;
@@ -79,6 +85,7 @@ export function encodeVault(d: VaultData): Uint8Array {
   const json = {
     // v2 (R5): pre-R5 builds refuse this payload instead of unlocking and rebuilding one-time-key state they cannot read.
     v: 2, keysChangedAt: d.keysChangedAt, peers: d.peers, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
+    ...(d.retirements && Object.keys(d.retirements).length ? { retirements: d.retirements } : {}),
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -173,7 +180,20 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
   const pending = section("pending send", j.pending, (k) => isAddress(k, { strict: false }));
   if (j.peers !== undefined && (!Array.isArray(j.peers) || j.peers.length > 64 || !j.peers.every((p: unknown) => typeof p === "string" && /^[0-9a-f]{32}$/.test(p)))) fail("CORRUPTED", "bad peer list");
   if (j.installId !== undefined && (opts.allowLeaves || typeof j.installId !== "string" || !/^[0-9a-f]{32}$/.test(j.installId))) fail("CORRUPTED", "bad install id");
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}) };
+  let retirements: VaultData["retirements"];
+  if (j.retirements !== undefined) {
+    // C-03: absent in vaults written before this field existed; those open unchanged.
+    if (opts.allowLeaves || typeof j.retirements !== "object" || j.retirements === null || Array.isArray(j.retirements)) fail("CORRUPTED", "bad retirement record");
+    retirements = {};
+    for (const [addr, list] of Object.entries<any>(j.retirements)) {
+      if (!isAddress(addr, { strict: false }) || !Array.isArray(list) || list.length > 64) fail("CORRUPTED", "bad retirement record");
+      retirements[addr.toLowerCase()] = list.map((r: any) => {
+        if (!r || !Number.isInteger(r.epoch) || r.epoch < 0 || typeof r.root !== "string" || !ROOT_RE.test(r.root) || !(r.block === null || (typeof r.block === "string" && /^[0-9]{1,30}$/.test(r.block))) || !Number.isFinite(r.at)) fail("CORRUPTED", "bad retirement record");
+        return { epoch: r.epoch, root: r.root, block: r.block, at: r.at };
+      });
+    }
+  }
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}), ...(retirements && Object.keys(retirements).length ? { retirements } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {
