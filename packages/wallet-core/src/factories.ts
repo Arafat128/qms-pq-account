@@ -21,10 +21,16 @@ const V22: KnownFactory = {
   creationCodeHash: PQ_ACCOUNT_CREATION_CODE_HASH,
 };
 
+/**
+ * PIN THE V2.4 FACTORY HERE after the reviewed testnet deploy.
+ * Leave this null until that deploy is reviewed. Do not pin it in this change.
+ */
+export const PQ_ACCOUNT_V24_FACTORY: Address | null = null;
+
 const V24: KnownFactory = {
   id: "v2_4",
   version: "2.4",
-  address: null,
+  address: PQ_ACCOUNT_V24_FACTORY,
   creationCode: PQ_ACCOUNT_V24_CREATION_CODE,
   creationCodeHash: PQ_ACCOUNT_V24_CREATION_CODE_HASH,
 };

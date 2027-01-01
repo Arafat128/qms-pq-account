@@ -19,7 +19,7 @@ export { ACCOUNT_ABI, userOpHash, packUserOp, toRpcUserOp, nonceForLeaf, predict
 export type { UserOperationV07, PackedUserOperation } from "./userop.ts";
 export * from "./constants.ts";
 export { PQ_ACCOUNT_DEPLOYMENT, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
-export { KNOWN_FACTORIES, factoryByAddress, factoryByVersion, newestDeployedFactory, accountVersionOf, pinFactoryAddress, registerFactoryForTests, resetFactoryRegistryForTests } from "./factories.ts";
+export { KNOWN_FACTORIES, PQ_ACCOUNT_V24_FACTORY, factoryByAddress, factoryByVersion, newestDeployedFactory, accountVersionOf, pinFactoryAddress, registerFactoryForTests, resetFactoryRegistryForTests } from "./factories.ts";
 export type { AccountVersion, KnownFactory } from "./factories.ts";
 export { PQ_ACCOUNT_V24_CREATION_CODE_HASH } from "./generated/pqaccount-v24-creation-code.ts";
 export { KDF_DEFAULT, KDF_LIMITS } from "./envelope.ts";
