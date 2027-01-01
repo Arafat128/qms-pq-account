@@ -46,13 +46,20 @@ contract SpoofNftErc20 is IERC165 {
         balanceOf[to] += amount;
     }
 
+    mapping(address => mapping(address => uint256)) public allowance;
+
     function supportsInterface(bytes4 id) external pure returns (bool) {
-        return id == 0x80ac58cd;
+        return id == 0x01ffc9a7 || id == 0x80ac58cd;
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
         balanceOf[msg.sender] -= amount;
         balanceOf[to] += amount;
+        return true;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
         return true;
     }
 }
@@ -101,10 +108,16 @@ contract PQAccountV2NftTest is V2TestBase {
     }
 
     function test_erc20ThatClaimsErc721SkipsTheTokenCap() public {
-        // Accepted C-13 trade-off: a token that reports ERC-721 is not charged as an ERC-20 amount.
+        // Accepted C-13 trade-off applies only to colliding selectors (approve / transferFrom); transfer stays capped.
         asEP();
-        account.execute(address(spoof), 0, abi.encodeWithSelector(SpoofNftErc20.transfer.selector, recipient, 1 ether));
-        assertEq(spoof.balanceOf(recipient), 1 ether);
+        account.execute(address(spoof), 0, abi.encodeWithSelector(SpoofNftErc20.approve.selector, recipient, 1 ether));
+        assertEq(spoof.allowance(address(account), recipient), 1 ether);
         assertEq(account.tokenSpentToday(address(spoof)), 0);
+
+        asEP();
+        vm.expectRevert(
+            abi.encodeWithSelector(PQAccountV2.TokenDailyLimitExceeded.selector, address(spoof), 0, 1 ether)
+        );
+        account.execute(address(spoof), 0, abi.encodeWithSelector(SpoofNftErc20.transfer.selector, recipient, 1 ether));
     }
 }

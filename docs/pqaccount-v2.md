@@ -244,11 +244,13 @@ new). One was fixed (event emitted before the EntryPoint call in `withdrawDeposi
 
 * Not audited. Testnet only until an external audit.
 * Source account v2.4 charges ERC-20 `transfer` / `transferFrom` / `approve` / `increaseAllowance` against a
-  per-token daily cap (default 0). If the target reports ERC-165 ERC-721 (`0x80ac58cd`), `transferFrom` and
-  `approve` are treated as NFT calls: the third word is a token id, and the ERC-20 cap is not applied.
-  `safeTransferFrom` and `setApprovalForAll` stay unlimited. An ERC-20 that falsely claims ERC-721 skips the
-  cap; that spoof is accepted. Currently deployed v2_2 accounts on QMS Testnet 2 still enforce the native QMS
-  limit only, until a new factory is deployed and users migrate.
+  per-token daily cap (default 0). The cap is skipped only for `transferFrom` and `approve`, and only when the
+  target passes the full EIP-165 check: `supportsInterface(0x01ffc9a7)` is true, `supportsInterface(0xffffffff)`
+  is false, and `supportsInterface(0x80ac58cd)` is true. Those two calls are then treated as NFT calls: the third
+  word is a token id. `transfer` and `increaseAllowance` stay capped. `safeTransferFrom` and `setApprovalForAll`
+  stay unlimited. The remaining accepted case is a full EIP-165 spoof on `approve` or `transferFrom` only; that
+  is acceptable under the PQ-key threat model. Currently deployed v2_2 accounts on QMS Testnet 2 still enforce
+  the native QMS limit only, until a new factory is deployed and users migrate.
 * On v2.4, one included finalize is allowed per proposal. If that finalize fails, retries are refused until
   the owner cancels and proposes again. The wallet reads `finalizeTried()` and says so. Finalize also needs a
   leaf below 1008; if none is left, cancel and prepare a fresh key.

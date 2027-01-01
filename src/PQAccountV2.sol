@@ -44,8 +44,10 @@ import {LMSVerifier} from "./LMSVerifier.sol";
 ///      Native QMS outflow is charged against dailyLimit. ERC-20 transfer, transferFrom, approve and increaseAllowance
 ///      calldata is decoded and charged against a per-token daily cap (default 0, so token outflow is refused until
 ///      the owner raises that token's cap). Allowlisted recipients and spenders bypass the matching cap.
-///      ERC-721 transferFrom and approve share those selectors; if the target reports the ERC-721 interface, the
-///      third word is a token id, not an amount, and the ERC-20 cap is not applied (C-13). ERC-1155 methods use
+///      ERC-721 transferFrom and approve share those selectors. The cap is skipped only for those two selectors, and
+///      only when the target passes the full EIP-165 check (0x01ffc9a7 true, 0xffffffff false, 0x80ac58cd true).
+///      transfer and increaseAllowance stay capped. The remaining accepted case is a full EIP-165 spoof on
+///      approve or transferFrom only; that is acceptable under the PQ-key threat model (C-13). ERC-1155 methods use
 ///      different selectors and were never charged.
 contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver {
     uint256 public constant LEAVES = 1024;
@@ -60,6 +62,10 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     uint48 public constant MIN_GAS_COST_CAP_GWEI = 1_000_000; // 0.001 QMS per UserOp
     /// @notice Floor of the cap for propose, cancel and finalize, whatever the normal cap: 0.05 QMS per UserOp.
     uint48 public constant ROTATION_GAS_COST_CAP_GWEI = 50_000_000;
+    /// @notice Floor of the cap for a UserOp that deploys this account (initCode present): 0.05 QMS.
+    ///         A v2.4 deploy is about 6.2M gas, so the 0.01 QMS default would refuse it above about 1.6 gwei.
+    ///         0.05 QMS covers that deploy up to about 8 gwei. Current QMS Testnet 2 fees are well below 1 gwei.
+    uint48 public constant DEPLOY_GAS_COST_CAP_GWEI = 50_000_000;
     string public constant VERSION = "2.4";
     /// @notice Per-field gas ceilings for propose, cancel and finalize UserOps. The wallet sends fixed limits
     ///         (cancel 320k/60k/60k, propose 400k/100k/70k; verification, call, preVerification), so these leave margin.
@@ -119,7 +125,9 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     bytes4 private constant ERC20_TRANSFER_FROM = 0x23b872dd;
     bytes4 private constant ERC20_APPROVE = 0x095ea7b3;
     bytes4 private constant ERC20_INCREASE_ALLOWANCE = 0x39509351;
-    /// @dev ERC-165 interface id of ERC-721. Used so NFT transferFrom/approve are not charged as ERC-20 amounts.
+    /// @dev ERC-165 interface ids used to detect ERC-721 targets on colliding selectors (transferFrom / approve).
+    bytes4 private constant ERC165_INTERFACE_ID = 0x01ffc9a7;
+    bytes4 private constant ERC165_INVALID_ID = 0xffffffff;
     bytes4 private constant ERC721_INTERFACE_ID = 0x80ac58cd;
 
     event AccountInitialized(IEntryPoint indexed entryPoint, bytes16 I, bytes32 root, uint128 dailyLimit);
@@ -573,7 +581,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
     ///      prices above zero. Without a paymaster the cost is also bounded, so a stolen key plus a hostile bundler
     ///      cannot drain the account through fees. A cost above the stored cap but within a pending raise is valid
     ///      only from that raise's executeAfter on (returned as validAfter, enforced by the EntryPoint). A rotation-safety
-    ///      op (propose, cancel, finalize) is also valid at once up to ROTATION_GAS_COST_CAP_GWEI.
+    ///      op (propose, cancel, finalize) is also valid at once up to ROTATION_GAS_COST_CAP_GWEI. A UserOp that
+    ///      deploys the account is also valid at once up to DEPLOY_GAS_COST_CAP_GWEI.
     function _checkGasCost(PackedUserOperation calldata userOp, bool rotationOp) internal view returns (bool ok, uint48 validAfter) {
         uint256 maxFee = uint128(uint256(userOp.gasFees));
         if (maxFee == 0) return (false, 0);
@@ -592,6 +601,7 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         uint256 gasLimit = (limits >> 128) + uint128(limits) + pvg;
         if (gasLimit <= (uint256(_gasCostCapGwei) * 1 gwei) / maxFee) return (true, 0);
         if (rotationOp && gasLimit <= (uint256(ROTATION_GAS_COST_CAP_GWEI) * 1 gwei) / maxFee) return (true, 0);
+        if (userOp.initCode.length != 0 && gasLimit <= (uint256(DEPLOY_GAS_COST_CAP_GWEI) * 1 gwei) / maxFee) return (true, 0);
         uint48 pendingAfter = _pendingGasCapAfter;
         if (pendingAfter != 0 && gasLimit <= (uint256(_pendingGasCapGwei) * 1 gwei) / maxFee) return (true, pendingAfter);
         return (false, 0);
@@ -641,8 +651,8 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
             return;
         }
         if (amount == 0 || dest == address(this) || _isAllowlisted(_allow[dest])) return;
-        // C-13: ERC-721 transferFrom / approve reuse the ERC-20 selectors. A token id is not an ERC-20 amount.
-        if (_reportsErc721(token)) return;
+        // C-13: only transferFrom and approve collide with ERC-721. transfer and increaseAllowance stay capped.
+        if ((sel == ERC20_TRANSFER_FROM || sel == ERC20_APPROVE) && _reportsErc721(token)) return;
         uint256 period = block.timestamp / SPEND_PERIOD;
         TokenLimit storage t = _tokenLimit[token];
         uint256 spent = (t.period == period ? t.spent : 0) + amount;
@@ -652,14 +662,24 @@ contract PQAccountV2 is BaseAccount, IERC165, IERC721Receiver, IERC1155Receiver 
         t.period = uint48(period);
     }
 
-    /// @dev True when `token` answers ERC-165 supportsInterface(ERC-721). A failed or short reply is treated as
-    ///      "not an NFT", so a plain ERC-20 stays under the token cap. An ERC-20 that falsely claims ERC-721
-    ///      would skip the cap; that is accepted and documented.
+    /// @dev Full EIP-165 check for ERC-721: supportsInterface(0x01ffc9a7) == true, supportsInterface(0xffffffff) == false,
+    ///      and supportsInterface(0x80ac58cd) == true. Copies at most 32 bytes and never reverts on non-boolean return data.
     function _reportsErc721(address token) internal view returns (bool) {
-        (bool ok, bytes memory ret) = token.staticcall{gas: 30_000}(
-            abi.encodeWithSelector(IERC165.supportsInterface.selector, ERC721_INTERFACE_ID)
-        );
-        return ok && ret.length >= 32 && abi.decode(ret, (bool));
+        return _supportsInterfaceSafe(token, ERC165_INTERFACE_ID)
+            && !_supportsInterfaceSafe(token, ERC165_INVALID_ID)
+            && _supportsInterfaceSafe(token, ERC721_INTERFACE_ID);
+    }
+
+    function _supportsInterfaceSafe(address target, bytes4 interfaceId) internal view returns (bool supported) {
+        bytes4 sel = IERC165.supportsInterface.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, sel)
+            mstore(add(ptr, 4), interfaceId)
+            mstore(0x00, 0)
+            let ok := staticcall(30000, target, ptr, 36, 0x00, 32)
+            supported := and(and(ok, gt(returndatasize(), 31)), eq(mload(0x00), 1))
+        }
     }
 
     function _abiAddress(bytes calldata word) internal pure returns (address) {
