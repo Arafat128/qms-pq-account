@@ -155,6 +155,8 @@ export interface MigrationPlan {
   remaining: MigrationAsset[];
   lastError: string | null;
   steps: string[];
+  /** Set when start would reuse a free v2.4 account whose label is not the usual "<label> v2.4". */
+  reuseCandidate: { id: string; label: string; address: Address } | null;
 }
 
 export interface LeafStatus {
@@ -2861,12 +2863,14 @@ export class WalletCore {
     const to = rec ? this.session().data.accounts.find((a) => a.id === rec.toId) ?? null : null;
     const assets = await this.migrationAssets(from, to, rec);
     const remaining = assets.filter((x) => !x.done);
+    const reuse = rec ? undefined : this.migrationReuseCandidate(from);
     return {
       fromId, fromAddress: from.address, fromVersion: accountVersionOf(from.factory),
       toId: to?.id ?? null, toAddress: to?.address ?? null,
       factoryReady: !!v24.address,
       status: rec?.status ?? "idle",
       assets, remaining, lastError: rec?.lastError ?? null,
+      reuseCandidate: reuse && reuse.label !== from.label + " v2.4" ? { id: reuse.id, label: reuse.label, address: reuse.address } : null,
       steps: [
         "Review the v2.2 account and the assets it holds.",
         "Create a new v2.4 account. No funds move in this step.",
@@ -2879,7 +2883,7 @@ export class WalletCore {
   }
 
   /** Creates the v2.4 account record. Does not deploy it and does not move funds. */
-  async startMigration(fromId: string, opts: { confirm?: boolean } = {}): Promise<MigrationPlan> {
+  async startMigration(fromId: string, opts: { confirm?: boolean; confirmReuse?: boolean } = {}): Promise<MigrationPlan> {
     if (opts.confirm !== true) fail("INVALID_INPUT", "creating the v2.4 account needs your confirmation; nothing was created");
     fromId = this.migrationFromId(fromId);
     const from = this.acct(fromId);
@@ -2888,9 +2892,10 @@ export class WalletCore {
     if (!v24.address) fail("INVALID_INPUT", "the v2.4 factory is not deployed yet; existing v2.2 accounts keep working");
     const existing = this.session().data.migrations?.[fromId];
     if (existing) return this.planMigration(fromId);
-    const linked = new Set(Object.values(this.session().data.migrations ?? {}).map((m) => m.toId));
-    const free = this.session().data.accounts.filter((a) => accountVersionOf(a.factory) === "2.4" && !linked.has(a.id));
-    const reuse = free.find((a) => a.label === from.label + " v2.4") ?? (free.length === 1 ? free[0] : undefined);
+    const reuse = this.migrationReuseCandidate(from);
+    if (reuse && reuse.label !== from.label + " v2.4" && opts.confirmReuse !== true) {
+      fail("INVALID_INPUT", "an existing v2.4 account named " + reuse.label + " can be reused for this move. Confirm that reuse before linking it; nothing was created");
+    }
     if (reuse) {
       const s = this.session();
       (s.data.migrations ??= {})[fromId] = { fromId, toId: reuse.id, status: "created", completed: [], lastError: null, startedAt: new Date().toISOString() };
@@ -2983,6 +2988,13 @@ export class WalletCore {
     rec.status = next.remaining.length ? "partial" : "done";
     await this.persistVault();
     return this.planMigration(fromId);
+  }
+
+  /** Free v2.4 account this move can reuse when no migration record exists. */
+  private migrationReuseCandidate(from: AccountRecord): AccountRecord | undefined {
+    const linked = new Set(Object.values(this.session().data.migrations ?? {}).map((m) => m.toId));
+    const free = this.session().data.accounts.filter((a) => accountVersionOf(a.factory) === "2.4" && !linked.has(a.id));
+    return free.find((a) => a.label === from.label + " v2.4") ?? (free.length === 1 ? free[0] : undefined);
   }
 
   /** Calldata the given migration step signs, so a pending retry can recognise the stored operation. */
@@ -3144,6 +3156,18 @@ export class WalletCore {
       const list = decodeLedger(JSON.stringify({ v: 1, items }));
       if (!list) { for (const a of backup.accounts) for (const k of a.keys) zeroize(k.seed); fail("BAD_BACKUP", "backup rejected: its pending-send section is invalid"); }
       backupLedgers.set(getAddress(addr), list!);
+    }
+    if (backup.migrations) {
+      for (const m of Object.values(backup.migrations)) {
+        const from = backup.accounts.find((a) => a.id === m.fromId);
+        const to = backup.accounts.find((a) => a.id === m.toId);
+        const first = to?.keys.find((k) => k.epoch === 0);
+        const derived = !!to && !!first && predictAccountAddress(first.I, first.root, BigInt(to.dailyLimit), BigInt(to.salt), getAddress(to.factory)) === getAddress(to.address);
+        if (!from || !to || accountVersionOf(from.factory) !== "2.2" || accountVersionOf(to.factory) !== "2.4" || !derived) {
+          for (const a of backup.accounts) for (const k of a.keys) zeroize(k.seed);
+          fail("BAD_BACKUP", "backup rejected: the migration target is not a v2.4 account derived from this wallet");
+        }
+      }
     }
 
     await this.checkChain();

@@ -2,6 +2,8 @@
 import { afterEach, expect, it } from "vitest";
 import { MemoryStorage } from "../src/storage.ts";
 import { pinFactoryAddress, resetFactoryRegistryForTests } from "../src/factories.ts";
+import { openWithPass, sealNew, serializeEnvelope } from "../src/envelope.ts";
+import { decodeVault, encodeVault } from "../src/vaultdata.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, PASS2, newWallet } from "./helpers/util.ts";
 
@@ -74,6 +76,42 @@ it("startMigration reuses an existing v2.4 account when the migration record is 
   expect(started.toId).toBe(created.id);
   expect(started.toAddress).toBe(created.address);
   expect(w.listAccounts()).toHaveLength(2);
+});
+
+it("asks before reusing a free v2.4 account whose label differs", async () => {
+  pinFactoryAddress("2.4", V24_FACTORY);
+  const net = new FakeNet();
+  const w = newWallet(new MemoryStorage(), net);
+  await w.createVault(PASS);
+  const a = await w.createAccount("Main", { factoryVersion: "2.2", dailyLimitWei: 10n ** 19n });
+  const created = await w.createAccount("Spare", { factoryVersion: "2.4", dailyLimitWei: 10n ** 19n });
+  const plan = await w.planMigration(a.id);
+  expect(plan.reuseCandidate).toMatchObject({ id: created.id, label: "Spare", address: created.address });
+  await expect(w.startMigration(a.id, { confirm: true })).rejects.toMatchObject({ code: "INVALID_INPUT", message: expect.stringMatching(/Confirm that reuse/) });
+  expect(w.listAccounts()).toHaveLength(2);
+  const started = await w.startMigration(a.id, { confirm: true, confirmReuse: true });
+  expect(started.toId).toBe(created.id);
+  expect(started.toAddress).toBe(created.address);
+  expect(w.listAccounts()).toHaveLength(2);
+});
+
+it("rejects a resealed backup whose migration target is the v2.2 account", async () => {
+  pinFactoryAddress("2.4", V24_FACTORY);
+  const net = new FakeNet();
+  const w = newWallet(new MemoryStorage(), net);
+  await w.createVault(PASS);
+  const a = await w.createAccount("Main", { factoryVersion: "2.2", dailyLimitWei: 10n ** 19n });
+  await w.buildAndSend({ accountId: a.id, to: "0x00000000000000000000000000000000000000aa", valueWei: 1n });
+  const started = await w.startMigration(a.id, { confirm: true });
+  const blob = await w.exportBackup(PASS2);
+  const { plaintext } = await openWithPass(blob, "qms-pq-backup", PASS2);
+  const data = decodeVault(plaintext, { allowLeaves: true });
+  const fromId = data.migrations![a.id] ? a.id : Object.keys(data.migrations!)[0]!;
+  data.migrations![fromId] = { ...data.migrations![fromId]!, toId: a.id };
+  const { envelope } = await sealNew("qms-pq-backup", PASS2, encodeVault(data), { app: "qms-pq-wallet", chainId: 19480, writeCounter: 1, updatedAt: new Date().toISOString() }, (w as unknown as { kdf: unknown }).kdf as never);
+  const restored = newWallet(new MemoryStorage(), net);
+  await expect(restored.importBackup(serializeEnvelope(envelope), PASS2)).rejects.toMatchObject({ code: "BAD_BACKUP", message: expect.stringMatching(/v2\.4 account derived from this wallet/) });
+  expect(started.toAddress).toBeTruthy();
 });
 
 it("refuses to move tokens when the v2.4 destination has no code", async () => {

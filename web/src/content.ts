@@ -17,9 +17,15 @@ export const CONTRACTS = [
   },
   {
     name: "PQAccountV2.2 Factory",
-    sub: "Counterfactual smart account factory",
+    sub: "Live factory for existing v2.2 accounts",
     value: "0xc0e3F6e65979466694C74e10A09019a3279ded21",
     href: `${EXPLORER}/address/0xc0e3F6e65979466694C74e10A09019a3279ded21`,
+  },
+  {
+    name: "PQAccountV2.4 Factory",
+    sub: "Live factory for new v2.4 accounts and the guided move",
+    value: "0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a",
+    href: `${EXPLORER}/address/0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a`,
   },
   {
     name: "LMSVerifierHarness",

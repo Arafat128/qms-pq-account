@@ -155,7 +155,7 @@ describe("PQAccountV2 policy pre-checks", () => {
     expect(await code(w.createAccount("C", { dailyLimitWei: -1n }))).toBe("INVALID_INPUT");
     const dep = w.deploymentCall(a.id);
     expect(dep.address).toBe(a.address);
-    expect(dep.to).toBe("0xc0e3F6e65979466694C74e10A09019a3279ded21");
+    expect(dep.to).toBe("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a");
     await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(net.accounts.get(a.address)!.dailyLimit).toBe(12345n);
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 12345n }))).toBe("DAILY_LIMIT");

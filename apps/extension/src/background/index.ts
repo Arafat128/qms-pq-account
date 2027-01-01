@@ -877,11 +877,12 @@ const handlers: Handlers = {
     return core.planMigration(id);
   },
 
-  async startMigration() {
+  async startMigration(req) {
     requireUnlocked();
     const id = await activeAccountId();
-    if (core.listAccounts().length >= MAX_ACCOUNTS) throw new UserError("TOO_MANY_ACCOUNTS", `You can have up to ${MAX_ACCOUNTS} accounts`);
-    return exclusive(() => core.startMigration(id, { confirm: true }));
+    const plan = await core.planMigration(id);
+    if (!plan.toId && !plan.reuseCandidate && core.listAccounts().length >= MAX_ACCOUNTS) throw new UserError("TOO_MANY_ACCOUNTS", `You can have up to ${MAX_ACCOUNTS} accounts`);
+    return exclusive(() => core.startMigration(id, { confirm: true, confirmReuse: req.confirmReuse === true }));
   },
 
   async migrateStep({ assetId }) {

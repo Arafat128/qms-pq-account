@@ -1,6 +1,6 @@
-# Using PQ Wallet v1.2.1
+# Using PQ Wallet v1.3.0
 
-PQ Wallet v1.2.1 is for Chrome and Microsoft Edge on **QMS Testnet 2** (chain ID 19480). You can check the installed version at the bottom of **Settings**.
+PQ Wallet v1.3.0 is for Chrome and Microsoft Edge on **QMS Testnet 2** (chain ID 19480). You can check the installed version at the bottom of **Settings**. New accounts use the live v2.4 factory. Existing v2.2 accounts keep working, and the guided move to v2.4 is available from Accounts.
 
 **Update to v1.2.1 before rotating keys.**
 

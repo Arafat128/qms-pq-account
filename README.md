@@ -2,7 +2,7 @@
 
 **Post-Quantum ERC-4337 Browser Wallet & Smart Account for QMS Testnet 2**
 
-Current extension release: **[v1.2.1](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1)**. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
+Current extension version: **v1.3.0**. The published download is still **[v1.2.1](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1)** until the v1.3.0 release is published. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
 
 **Update to v1.2.1 before rotating keys.**
 
@@ -12,9 +12,9 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 ## Key Features
 
-- **Post-Quantum Smart Accounts (ERC-4337 v0.7):** Counterfactual deployment through `PQAccountV2.2` (`PQAccountFactory`) with canonical EntryPoint v0.7 and on-chain LMS-SHA256 signature verification well below the 500k ERC-7562 verification gas cap.
+- **Post-Quantum Smart Accounts (ERC-4337 v0.7):** Counterfactual deployment through the live `PQAccountV2.4` factory, with existing `PQAccountV2.2` accounts still working, canonical EntryPoint v0.7, and on-chain LMS-SHA256 signature verification well below the 500k ERC-7562 verification gas cap.
 - **One-Time-Key Safety & Automated Key Rotation:** Crash-safe leaf reservation prevents one-time signature reuse; foreign-signer detection pauses ordinary sends if another device or install uses a key slot; delayed key rotation protects against key compromise.
-- **On-Chain Daily Spending Limit:** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases). Account source v2.4 also enforces configurable per-token ERC-20 daily caps on `transfer`, `transferFrom`, `approve` and `increaseAllowance` (default 0 until the owner sets a cap). The live QMS Testnet 2 factory is still PQAccountV2.2, whose deployed accounts cap native QMS only; sends to allowlisted targets and NFT transfers are not capped.
+- **On-Chain Daily Spending Limit:** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases). Account source v2.4 also enforces configurable per-token ERC-20 daily caps on `transfer`, `transferFrom`, `approve` and `increaseAllowance` (default 0 until the owner sets a cap). New accounts use the live PQAccountV2.4 factory and its per-token caps. Existing PQAccountV2.2 accounts keep working and cap native QMS only; sends to allowlisted targets and NFT transfers are not capped.
 - **dApp & WalletConnect v2 Support:** Connect to Web3 dApps via injected EIP-1193 provider or WalletConnect v2 pairing with human-readable ERC-20 approve/transfer decoding and full address verification.
 - **Token Swaps on QWAP:** Use **Swap** on Home to exchange WQMS, USDC, USDT, WETH and WBTC. The wallet picks the better of the direct route and the route through WQMS, with 0.5% default slippage (also 0.1% and 1%). When needed, it approves the exact amount before swapping. The review shows the minimum you will receive. Native QMS must be wrapped to WQMS first.
 - **Reliable, Readable Balances:** Cached balances appear immediately while updating. Failed requests are retried, with loading and error states and a **Retry** button. Home shows up to six decimal places, and hovering shows the full value.
@@ -40,7 +40,7 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 ---
 
-## Install PQ Wallet v1.2.1
+## Install PQ Wallet
 
 PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1) as an unpacked extension.
 
@@ -115,14 +115,15 @@ All contracts are verified on [QMS Testnet Explorer](https://testnet.qmsscan.io)
 | --- | --- |
 | EntryPoint v0.7 (canonical) | [`0x0000000071727De22E5E9d8BAf0edAc6f37da032`](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
 | PQAccountV2.2 Factory (live) | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| PQAccountV2.4 Factory (live) | [`0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a`](https://testnet.qmsscan.io/address/0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a) |
 | LMSVerifierHarness | [`0x935f540305094f125078bc0d2dbf5681e67b0eda`](https://testnet.qmsscan.io/address/0x935f540305094f125078bc0d2dbf5681e67b0eda) |
 
 | Account version | Status | Factory |
 | --- | --- | --- |
 | v2.2 | Live | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
-| v2.4 | Next | Ships with the next factory |
+| v2.4 | Live | [`0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a`](https://testnet.qmsscan.io/address/0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a) |
 
-Existing accounts keep their addresses and history. v2.4 ships with the next factory plus a guided move. Funds stay safe because every transfer needs the owner's post-quantum signature. The wallet library pins the live v2.2 factory for every new account today.
+Existing v2.2 accounts keep their addresses and history, and they keep working. New accounts use the live v2.4 factory. The guided move from a v2.2 account to a v2.4 account is available in the wallet. Every transfer needs the owner's post-quantum signature.
 
 ---
 

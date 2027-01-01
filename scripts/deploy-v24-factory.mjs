@@ -4,13 +4,13 @@
  * This file is not run as part of the Phase B pull request. Deploy happens later, after review and merge.
  *
  * Refuses any chain id other than 19480.
- * Signs only as the published testnet deployer.
+ * Signs only as the testnet deployer 0x0Ec6C2c51f6C6379e1766Ce70ab5084b995369e8.
  * Never signs as 0x2e664242BFcA7e86D9eC566d66b5240480e5b22D.
  * Writes deployments/v2_4-factory.json after a successful deploy.
  *
  * Usage (after review): DEPLOYER_PRIVATE_KEY=... node scripts/deploy-v24-factory.mjs
  */
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPublicClient, createWalletClient, defineChain, http, getAddress, getContractAddress, keccak256, parseTransaction, encodeDeployData, recoverTransactionAddress } from "../packages/wallet-core/node_modules/viem/_esm/index.js";
@@ -19,7 +19,7 @@ import { privateKeyToAccount } from "../packages/wallet-core/node_modules/viem/_
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CHAIN_ID = 19480;
 const RPC = process.env.QMS_RPC_URL ?? "https://rpc.testnet.qms.finance";
-const DEPLOYER = getAddress("0xf20070114B7aE0CbCe976a07924e746200d6492f");
+const DEPLOYER = getAddress("0x0Ec6C2c51f6C6379e1766Ce70ab5084b995369e8");
 const FORBIDDEN = getAddress("0x2e664242BFcA7e86D9eC566d66b5240480e5b22D");
 const ENTRYPOINT = getAddress("0x0000000071727De22E5E9d8BAf0edAc6f37da032");
 function loopbackRpc() {
@@ -159,6 +159,8 @@ async function main() {
     factoryRuntimeCodeHash: keccak256(code),
   };
   durableWrite(OUT, record, "wx");
+  // The success record is the no-rerun guard. Drop the pending marker so a later inspect does not look unfinished.
+  if (existsSync(PENDING)) unlinkSync(PENDING);
   console.log("wrote", OUT);
 }
 

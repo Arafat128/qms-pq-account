@@ -1,24 +1,24 @@
 # PQAccountV2
 
 LMS-only ERC-4337 account (EntryPoint v0.7) for QMS Testnet 2 (chain 19480). It is V1 plus delayed key rotation,
-a spending policy and hardening. Source version is 2.4 (per-token ERC-20 daily caps). The live factory on QMS
-Testnet 2 is `v2_2`. There is no ECDSA owner, no guardian, no social recovery, no
+a spending policy and hardening. Source version is 2.4 (per-token ERC-20 daily caps). The live factories on QMS
+Testnet 2 are `v2_2` and `v2_4`. There is no ECDSA owner, no guardian, no social recovery, no
 proxy and no initializer. Recovery is the encrypted off-chain backup of the LMS key.
 
 | Account version | Status | Factory |
 |---|---|---|
 | v2.2 | Live | [0xc0e3F6e65979466694C74e10A09019a3279ded21](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
-| v2.4 | Next | Ships with the next factory |
+| v2.4 | Live | [0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a](https://testnet.qmsscan.io/address/0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a) |
 
 | | Address |
 |---|---|
 | EntryPoint v0.7 | [0x0000000071727De22E5E9d8BAf0edAc6f37da032](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
 | PQAccountV2 (test account, daily limit 0.05 QMS) | [0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E](https://testnet.qmsscan.io/address/0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E) |
 
-Existing accounts keep their addresses and history. v2.4 ships with the next factory plus a guided move. Funds stay safe because every transfer needs the owner's post-quantum signature.
+Existing v2.2 accounts keep their addresses and history, and they keep working. New accounts use the live v2.4 factory. The guided move from v2.2 to v2.4 is available in the wallet. Every transfer needs the owner's post-quantum signature.
 
-The live factory and its test account are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_2`; the account creation
-code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.json`. New accounts today use the live v2.2 factory.
+The live v2.2 factory and its test account are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_2`; the account creation
+code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.json`. The live v2.4 factory record is `deployments/v2_4-factory.json`, and its account creation code is pinned in `deployments/v2_4-pqaccount-creation-code.json`.
 
 ## Design
 
@@ -106,7 +106,7 @@ code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.j
 * The EntryPoint is not a call target, so the deposit can only leave through `withdrawDepositTo`, which counts
   against the limit.
 
-PQ Wallet extension v1.2.1 uses the live PQAccountV2.2 accounts for QWAP swaps. Those accounts cap native QMS only, so the per-token ERC-20 caps above do not apply to their swaps. When approval is needed, a swap sends an exact approval and then a separate swap transaction. See [Using PQ Wallet v1.2.1](using-pq-wallet.md). Update to v1.2.1 before rotating keys.
+PQ Wallet v1.3.0 creates new accounts on the live PQAccountV2.4 factory. Existing PQAccountV2.2 accounts keep working and cap native QMS only, so the per-token ERC-20 caps above do not apply to their swaps. When approval is needed, a swap sends an exact approval and then a separate swap transaction. See [Using PQ Wallet v1.3.0](using-pq-wallet.md). Update to v1.2.1 or later before rotating keys.
 
 ### Validation and ERC-7562
 
@@ -255,7 +255,7 @@ new). One was fixed (event emitted before the EntryPoint call in `withdrawDeposi
   the owner cancels and proposes again. The wallet reads `finalizeTried()` and says so. Finalize also needs a
   leaf below 1008; if none is left, cancel and prepare a fresh key.
 * The wallet keeps a registry of known factories. Existing v2.2 vaults and backups open by stored factory.
-  New accounts use the newest factory that has a pinned address (v2.2 until the v2.4 factory is deployed).
+  New accounts use the newest factory that has a pinned address, which is v2.4. Existing v2.2 accounts keep working.
 * The guided v2.2 to v2.4 move creates the new account first, then asks the owner to sign a small QMS seed
   to that address so the new account can pay for its own deploy. Tokens and remaining QMS move only after
   that, each with the owner's post-quantum signature. A failed step stays resumable from either account.
