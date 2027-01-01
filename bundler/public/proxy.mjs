@@ -1,4 +1,5 @@
 import http from "node:http";
+import { gasMinimumError } from "./gas-limits.mjs";
 
 export const ALLOWED_METHODS = new Set([
   "eth_chainId",
@@ -359,6 +360,18 @@ export function createProxyHandler(options = {}) {
         error: { code: -32601, message: "Method not found" },
       });
       return;
+    }
+
+    if (parsed.method === "eth_sendUserOperation" || parsed.method === "eth_estimateUserOperationGas") {
+      const gasError = gasMinimumError(Array.isArray(parsed.params) ? parsed.params[0] : null);
+      if (gasError) {
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: gasError },
+        });
+        return;
+      }
     }
 
     const clientIp = extractClientIp(req, trustProxy);
