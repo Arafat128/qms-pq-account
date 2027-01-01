@@ -34,11 +34,11 @@ describe("finalize gas is held to the final V2.3 per-field ceilings", () => {
 
   it("margins above a ceiling are clamped to it when the estimate is under it", async () => {
     const { net, w, a } = await readyToFinalize();
-    // Margins: call 50k*1.2+10k = 70k, PVG 140k*1.1 = 154k -> clamped to 150k, verification 550k*1.2 = 660k -> 600k.
+    // Margins: call 50k*1.2 = 60k, verification 550k*1.2 = 660k -> clamped to the 600k ceiling. PVG stays the estimate.
     net.estimate = async () => ({ callGasLimit: 50_000n, verificationGasLimit: 550_000n, preVerificationGas: 140_000n });
     expect((await w.executeRotation(a.id, { allowStaleBackup: true })).phase).toBe("finalized");
     const [f] = finalizeOps(net);
-    expect(f.preVerificationGas).toBe(ROTATION_MAX_PREVERIFICATION_GAS);
+    expect(f.preVerificationGas).toBe(140_000n);
     expect(f.verificationGasLimit).toBeLessThanOrEqual(ROTATION_MAX_VERIFICATION_GAS);
     expect(f.verificationGasLimit).toBeGreaterThanOrEqual(550_000n);
     expect(f.callGasLimit).toBeLessThanOrEqual(ROTATION_MAX_CALL_GAS);

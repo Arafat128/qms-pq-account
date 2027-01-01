@@ -14,7 +14,10 @@ const expectProposeLeaf = (q: number) => { expect(q).toBeGreaterThanOrEqual(NORM
 const GWEI = 1_000_000_000n;
 const FLOOR_CAP = 10n ** 15n; // 0.001 QMS, the lowest gasCostCapGwei PQAccountV2 allows
 const ROT_CAP = 5n * 10n ** 16n; // 0.05 QMS, PQAccountV2.3 ROTATION_GAS_COST_CAP_GWEI
-const CANCEL_GAS = 440_000n, PROPOSE_GAS = 570_000n;
+// FakeNet estimates 400k / 50k / 60k. The wallet adds 20% and clamps preVerificationGas to the 90k minimum.
+const SIGNED_GAS = 630_000n;
+// getGasCaps reports the shared fallback defaults, which is what a rotation op uses when estimation fails.
+const CANCEL_GAS = 100_000n + 21_000n + 90_005n, PROPOSE_GAS = 480_000n + 21_000n + 90_000n;
 const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
 const code = async (p: Promise<unknown>) => { try { await p; return "ok"; } catch (e) { return (e as any).code ?? String(e); } };
 const proposeData = (k = FOREIGN) => encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "proposeKeyRotation", args: [k.I, k.root] });
@@ -59,11 +62,11 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     expect(await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_CAP");
     expect(net.sent.length).toBe(before);
     expect(await nextOf(w, root)).toBe(6);
-    net.maxFee = 80n * GWEI;
+    net.maxFee = 70n * GWEI;
     const p = await w.executeRotation(a.id);
     expect(p.phase).toBe("proposed");
     expectProposeLeaf(p.send!.leaf);
-    net.maxFee = 100n * GWEI;
+    net.maxFee = 70n * GWEI;
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
     expect(acct.pending).toBeNull();
     expect(net.reuse).toEqual([]);
@@ -73,14 +76,14 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     const { net, w, a, acct, root } = await setup(6);
     acct.gasCapWei = FLOOR_CAP;
     acct.rotationFloorWei = ROT_CAP;
-    net.maxFee = 120n * GWEI; // propose 570k x 120 gwei = 0.0684 QMS, cancel 440k x 120 gwei = 0.0528 QMS
+    net.maxFee = 80n * GWEI; // 630k x 80 gwei = 0.0504 QMS, above the 0.05 QMS rotation cap
     const before = net.sent.length;
     expect(await code(w.executeRotation(a.id))).toBe("ROTATION_GAS_CAPPED");
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     expect(await code(w.cancelRotation(a.id))).toBe("CANCEL_GAS_CAPPED");
     expect(net.sent.length).toBe(before);
     expect(await nextOf(w, root)).toBe(6);
-    net.maxFee = 110n * GWEI; // 440k x 110 gwei = 0.0484 QMS fits
+    net.maxFee = 70n * GWEI; // 630k x 70 gwei = 0.0441 QMS fits
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
   });
 
@@ -88,11 +91,11 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     const { net, w, a, acct } = await setup(6);
     acct.gasCapWei = FLOOR_CAP;
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    net.maxFee = 3n * GWEI;
+    net.maxFee = 2n * GWEI;
     const e = await w.cancelRotation(a.id).catch((x) => x);
     expect(e.code).toBe("CANCEL_GAS_CAPPED");
     expect(e.message).toMatch(/V2\.2/);
-    net.maxFee = 2n * GWEI;
+    net.maxFee = 1n * GWEI;
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
   });
 
@@ -100,9 +103,9 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     const { net, w, a, acct } = await setup(6, { maxRotationGasCostWei: 10n ** 16n });
     acct.rotationFloorWei = ROT_CAP;
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    net.maxFee = 30n * GWEI; // 0.0132 QMS > 0.01
+    net.maxFee = 30n * GWEI; // 630k x 30 gwei is above the wallet's 0.01 QMS cap
     expect(await code(w.cancelRotation(a.id))).toBe("CANCEL_GAS_CAPPED");
-    net.maxFee = 20n * GWEI; // 0.0088 QMS
+    net.maxFee = 15n * GWEI; // 630k x 15 gwei fits
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included" });
   });
 
@@ -113,8 +116,8 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     const c = await w.getGasCaps(a.id);
     expect(c).toMatchObject({ normalCapWei: FLOOR_CAP, rotationCapWei: ROT_CAP, onChainRotationCap: true, cancelGas: CANCEL_GAS, proposeGas: PROPOSE_GAS });
     expect(c.cancelMaxFeePerGas).toBe(ROT_CAP / CANCEL_GAS);
-    expect(c.cancelMaxFeePerGas > 113n * GWEI).toBe(true);
-    expect(c.proposeMaxFeePerGas > 87n * GWEI).toBe(true);
+    expect(c.cancelMaxFeePerGas > 70n * GWEI).toBe(true);
+    expect(c.proposeMaxFeePerGas > 70n * GWEI).toBe(true);
     delete acct.rotationFloorWei;
     expect(await w.getGasCaps(a.id)).toMatchObject({ normalCapWei: FLOOR_CAP, rotationCapWei: FLOOR_CAP, onChainRotationCap: false });
     expect(DEFAULT_MAX_ROTATION_GAS_COST_WEI).toBe(ROT_CAP);
@@ -125,8 +128,8 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     acct.gasCapWei = FLOOR_CAP;
     acct.rotationFloorWei = ROT_CAP;
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    net.maxFee = 100n * GWEI;
-    const need = CANCEL_GAS * net.maxFee;
+    net.maxFee = 70n * GWEI;
+    const need = SIGNED_GAS * net.maxFee;
     let funds = { balance: 0n, deposit: need - 1n };
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length;
@@ -164,8 +167,8 @@ describe("R5 EIP-7623 (active on QMS Testnet 2)", () => {
       expect(f.floor7623 <= f.altoLower).toBe(true);
       expect(fitEip7623Floor(op, DEFAULT_BUNDLER_GAS_LIMITS.executorGasMultiplier).verificationGasLimit).toBe(op.verificationGasLimit);
     }
-    expect(canc.verificationGasLimit + canc.callGasLimit + canc.preVerificationGas).toBe(CANCEL_GAS);
-    expect(prop.verificationGasLimit + prop.callGasLimit + prop.preVerificationGas).toBe(PROPOSE_GAS);
+    expect(canc.verificationGasLimit + canc.callGasLimit + canc.preVerificationGas).toBe(SIGNED_GAS);
+    expect(prop.verificationGasLimit + prop.callGasLimit + prop.preVerificationGas).toBe(SIGNED_GAS);
   });
 });
 

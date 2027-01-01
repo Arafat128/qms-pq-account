@@ -10,6 +10,7 @@
     "noUncheckedIndexedAccess": false,
     "exactOptionalPropertyTypes": false,
     "skipLibCheck": true,
+    "resolveJsonModule": true,
     "lib": [
       "ES2023",
       "DOM"
@@ -18,6 +19,7 @@
     "erasableSyntaxOnly": true
   },
   "include": [
-    "src"
+    "src",
+    "../userop-gas/limits.json"
   ]
 }

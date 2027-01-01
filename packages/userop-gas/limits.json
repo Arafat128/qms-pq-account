@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "comment": "Shared UserOp gas limits for the wallet and the bundler. Measured on a local QMS chain (chain id 19480) against Alto 0.0.21 API v2. Defaults are the measured value plus 20 percent, then raised to the minimum. The bundler should reject a UserOp below minimums.",
+  "marginPercent": {
+    "verificationGas": 20,
+    "callGas": 20
+  },
+  "minimums": {
+    "verificationGas": 100000,
+    "callGas": 21000,
+    "preVerificationGas": 90000
+  },
+  "maximums": {
+    "ordinary": {
+      "verificationGas": 7000000,
+      "callGas": 2000000,
+      "preVerificationGas": 200000
+    },
+    "rotation": {
+      "verificationGas": 600000,
+      "callGas": 200000,
+      "preVerificationGas": 150000
+    }
+  },
+  "measured": {
+    "sendDeploy": { "verificationGas": 6138256, "callGas": 38376, "preVerificationGas": 101634 },
+    "send": { "verificationGas": 268777, "callGas": 30971, "preVerificationGas": 90648 },
+    "approve": { "verificationGas": 259256, "callGas": 16323, "preVerificationGas": 91840 },
+    "swap": { "verificationGas": 249735, "callGas": 52943, "preVerificationGas": 93299 },
+    "propose": { "verificationGas": 400000, "callGas": 5697, "preVerificationGas": 82685 },
+    "cancel": { "verificationGas": 59304, "callGas": 16323, "preVerificationGas": 90005 },
+    "finalize": { "verificationGas": 259256, "callGas": 30971, "preVerificationGas": 90648 }
+  },
+  "defaults": {
+    "sendDeploy": { "verificationGas": 6138256, "callGas": 46052, "preVerificationGas": 101634 },
+    "send": { "verificationGas": 322533, "callGas": 37166, "preVerificationGas": 90648 },
+    "approve": { "verificationGas": 311108, "callGas": 21000, "preVerificationGas": 91840 },
+    "swap": { "verificationGas": 299682, "callGas": 63531, "preVerificationGas": 93299 },
+    "propose": { "verificationGas": 480000, "callGas": 21000, "preVerificationGas": 90000 },
+    "cancel": { "verificationGas": 100000, "callGas": 21000, "preVerificationGas": 90005 },
+    "finalize": { "verificationGas": 311107, "callGas": 37166, "preVerificationGas": 90648 }
+  }
+}

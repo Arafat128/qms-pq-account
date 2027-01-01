@@ -257,7 +257,7 @@ describe("D-02 / A-04: the prefund check fails closed and also guards cancels", 
   it("refuses an underfunded cancel (tight limits) before signing, and sends it once funded", async () => {
     const { net, w, a, acct } = await setup();
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    const tight = (320_000n + 60_000n + 60_000n) * net.maxFee;
+    const tight = (480_000n + 60_000n + 90_000n) * net.maxFee;
     let funds = { balance: 0n, deposit: tight - 1n };
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;
@@ -330,8 +330,8 @@ describe("A-01: the margin clamp shrinks the verification margin first", () => {
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(q.verificationGasLimit < (est.verificationGasLimit * 12n) / 10n).toBe(true);
     expect(q.verificationGasLimit >= est.verificationGasLimit).toBe(true);
-    expect(q.callGasLimit).toBe((est.callGasLimit * 12n) / 10n + 10_000n);
-    expect(q.preVerificationGas).toBe((est.preVerificationGas * 11n) / 10n);
+    expect(q.callGasLimit).toBe((est.callGasLimit * 12n) / 10n);
+    expect(q.preVerificationGas).toBe(est.preVerificationGas);
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
     expect(bound(net.sent.at(-1)!) <= MAX_GAS_PER_OP).toBe(true);
   });

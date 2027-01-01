@@ -174,7 +174,7 @@ describe("PQAccountV2 policy pre-checks", () => {
     expect(await code(w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_CAP");
     net.maxFee = 1_000_000_000n;
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
-    expect(q.verificationGasLimit).toBe(320_000n);
+    expect(q.verificationGasLimit).toBe(480_000n);
     expect(await code(w.buildAndSend({ accountId: a.id, to: "0x0000000071727De22E5E9d8BAf0edAc6f37da032", valueWei: 0n }))).toBe("INVALID_INPUT");
   });
 });
