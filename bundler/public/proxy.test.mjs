@@ -166,7 +166,7 @@ describe("bundler/public/proxy.mjs", () => {
     for (const method of ALLOWED_METHODS) {
       const res = await req(proxyPort, {
         headers: { "Content-Type": "application/json", "X-Forwarded-For": `10.1.0.${ipIdx++}` },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 42, method, params: [] }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 42, method, params: method === "eth_sendUserOperation" || method === "eth_estimateUserOperationGas" ? [{ verificationGasLimit: "0x186a0", callGasLimit: "0x5208", preVerificationGas: "0x15f90" }, "0x0000000071727De22E5E9d8BAf0edAc6f37da032"] : [] }),
       });
       assert.equal(res.status, 200, `expected 200 for ${method}`);
       assert.equal(res.json.id, 42);

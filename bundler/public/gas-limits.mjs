@@ -30,16 +30,41 @@ function parseGas(value) {
   return null;
 }
 
-/** Returns an error message when a UserOp is below a shared minimum, otherwise null. */
+/**
+ * Returns an error message when a UserOp is below a shared minimum, or when a gas
+ * field is missing or not a value this proxy can parse. Otherwise null.
+ * Fail closed: an unreadable limit is not treated as "above the minimum".
+ */
 export function gasMinimumError(userOp, minimums = GAS_MINIMUMS) {
-  if (!userOp || typeof userOp !== "object") return null;
+  if (!userOp || typeof userOp !== "object" || Array.isArray(userOp)) {
+    return "UserOperation must be an object";
+  }
   for (const field of ["verificationGasLimit", "callGasLimit", "preVerificationGas"]) {
     const given = parseGas(userOp[field]);
-    if (given === null) continue;
-    const required = minimums[field];
+    if (given === null) {
+      return field + " is missing or not a hex or decimal gas value";
+    }
+    const required = field === "preVerificationGas" ? legacyPreVerificationFloor(userOp, minimums[field]) : minimums[field];
     if (given < BigInt(required)) {
       return field + " is below the minimum: required " + required + ", given " + given.toString();
     }
   }
   return null;
+}
+
+// Released wallets (v1.1.0 to v1.2.0 and main 42940cf) sign rotation ops with fixed limits before sending:
+// propose preVerificationGas 70000, cancel 60000. The shared minimum of 90000 rejects them after the one-time
+// leaf is signed, and a retry signs another leaf. Until those wallets are gone, a direct proposeKeyRotation or
+// cancelKeyRotation call may use the lowest limit those wallets sign (60000). Ordinary sends keep 90000.
+// TODO: remove this legacy floor once wallets older than the shared 90000 minimum are phased out.
+const LEGACY_ROTATION_PRE_VERIFICATION_GAS = 60000;
+const PROPOSE_SELECTOR = "0x15aaf972"; // proposeKeyRotation(bytes16,bytes32)
+const CANCEL_SELECTOR = "0x44100591"; // cancelKeyRotation()
+
+function legacyPreVerificationFloor(userOp, shared) {
+  const data = typeof userOp.callData === "string" ? userOp.callData.toLowerCase() : "";
+  if (data.startsWith(PROPOSE_SELECTOR) || data.startsWith(CANCEL_SELECTOR)) {
+    return Math.min(shared, LEGACY_ROTATION_PRE_VERIFICATION_GAS);
+  }
+  return shared;
 }

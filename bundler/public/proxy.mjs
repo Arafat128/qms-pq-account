@@ -362,18 +362,6 @@ export function createProxyHandler(options = {}) {
       return;
     }
 
-    if (parsed.method === "eth_sendUserOperation" || parsed.method === "eth_estimateUserOperationGas") {
-      const gasError = gasMinimumError(Array.isArray(parsed.params) ? parsed.params[0] : null);
-      if (gasError) {
-        sendJson(res, 200, {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32602, message: gasError },
-        });
-        return;
-      }
-    }
-
     const clientIp = extractClientIp(req, trustProxy);
     const limiter = (parsed.method === "eth_sendUserOperation" || parsed.method === "eth_estimateUserOperationGas") ? sendLimiter : readLimiter;
     const rate = limiter.check(clientIp);
@@ -389,6 +377,20 @@ export function createProxyHandler(options = {}) {
         { "Retry-After": String(rate.retryAfterSec) }
       );
       return;
+    }
+
+    if (parsed.method === "eth_sendUserOperation" || parsed.method === "eth_estimateUserOperationGas") {
+      const gasError = !Array.isArray(parsed.params)
+        ? "params must be an array"
+        : gasMinimumError(parsed.params[0]);
+      if (gasError) {
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: gasError },
+        });
+        return;
+      }
     }
 
     const cleanBody = JSON.stringify({
