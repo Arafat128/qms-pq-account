@@ -17,7 +17,8 @@ function forgeBuild() {
 }
 
 it("embedded v2.4 creation code matches the forge build artifact", () => {
-  if (!existsSync(ARTIFACT)) forgeBuild();
+  // Always rebuild: an existing artifact may predate a change to the contract source.
+  forgeBuild();
   const art = JSON.parse(readFileSync(ARTIFACT, "utf8"));
   const bytecode = String(art.bytecode?.object ?? "").toLowerCase();
   expect(bytecode.startsWith("0x")).toBe(true);

@@ -116,10 +116,12 @@ for (const [kind, mode] of cases) {
         expect(replies.some((r) => r.includes("AA20"))).toBe(false);
       }
       if (kind !== "send" && noSimulation.has(mode)) {
+        // Each manual attempt must actually sign one leaf; signing nothing must not pass.
+        expect(perAction).toEqual([1, 1, 1, 1]);
         for (const n of perAction) expect(n).toBeLessThanOrEqual(1);
         expect(consumed.length).toBe(perAction.reduce((s, n) => s + n, 0));
       } else if (mode === "generic-chain-ok") {
-        expect(consumed.length).toBeLessThanOrEqual(1);
+        expect(consumed.length).toBe(1);
       } else {
         expect(consumed.length).toBeLessThanOrEqual(1);
       }
