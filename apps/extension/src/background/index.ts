@@ -595,7 +595,7 @@ async function checkedExtraUrls(raw: string[], main: string, kind: "rpc" | "bund
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
 /** The review step behind the Send screen and site requests: same checks, quote and warnings. data "0x": a plain transfer. */
-async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipient?: string): Promise<ReviewView> {
+async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipient?: string, onBundlerEstimateError?: (e: unknown) => never): Promise<ReviewView> {
   await adoptLandedRotations();
   const id = await activeAccountId();
   if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
@@ -618,7 +618,10 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipi
   }
   const [balance, quote, contract] = await Promise.all([
     chain.getBalance(from).catch(() => null),
-    exclusive(() => core.estimate(params)),
+    exclusive(() => core.estimate(params)).catch((e: unknown) => {
+      if (onBundlerEstimateError && e instanceof CoreError && e.code === "BUNDLER") return onBundlerEstimateError(e);
+      throw e;
+    }),
     chain.isContract(partyAddr).catch(() => false),
   ]);
   const lower = partyAddr.toLowerCase();
@@ -925,14 +928,17 @@ const handlers: Handlers = {
     else if (BigInt(balStr) < raw) tokenProblem = "Not enough " + info.symbol + " in this account for this amount.";
     let tokenCapWarning: string | null = null;
     if (!tokenProblem) tokenProblem = await tokenCapProblem(from, tokenCheck.address, recipient.address, raw, info.symbol, info.decimals, (w) => { tokenCapWarning = w; });
-    let review: ReviewView;
-    try {
-      review = await reviewCall(tokenCheck.address, 0n, data, recipient.address);
-    } catch (e) {
+    const changed = () => new UserError("ACCOUNT_CHANGED", "The active account changed. Review the transaction again.");
+    if (await activeAccountId() !== id) throw changed();
+    const review = await reviewCall(tokenCheck.address, 0n, data, recipient.address, (e: unknown): never => {
       if (tokenProblem) throw new UserError("TOKEN_BLOCKED", tokenProblem);
       throw e;
-    }
+    });
     const stored = reviews.get(review.reviewId);
+    if (review.from.toLowerCase() !== from.toLowerCase() || await activeAccountId() !== id) {
+      reviews.delete(review.reviewId);
+      throw changed();
+    }
     if (stored) stored.tokenCheck = { address: tokenCheck.address, amount: raw, symbol: info.symbol };
     if (stored && tokenProblem) { stored.insufficient = true; stored.tokenProblem = tokenProblem; }
     return {

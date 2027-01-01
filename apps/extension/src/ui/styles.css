@@ -203,7 +203,7 @@ input::placeholder, textarea::placeholder { color: var(--dim); }
 .bc-head { display: flex; justify-content: space-between; align-items: center; }
 .bc-label { font: 500 11px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
 .bc-net { display: inline-flex; align-items: center; gap: 5px; font: 500 11px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); padding: 3px 8px; }
-.balance-card .balance { font-size: 32px; font-weight: 500; letter-spacing: -0.03em; margin: 10px 0 12px; font-variant-numeric: tabular-nums; }
+.balance-card .balance { font-size: 32px; font-weight: 500; letter-spacing: -0.03em; margin: 10px 0 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .balance-card .unit { font-size: 14px; color: var(--muted); margin-left: 7px; font-family: var(--mono); }
 .bc-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bc-holder { font-size: 13px; font-weight: 500; }
@@ -235,8 +235,8 @@ input::placeholder, textarea::placeholder { color: var(--dim); }
 .token-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .token-meta { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .token-sym { font-size: 13.5px; font-weight: 500; }
-.token-right { display: flex; align-items: center; gap: 8px; flex: none; }
-.token-bal { font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.token-right { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 65%; }
+.token-bal { min-width: 0; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: right; }
 .sm-btn { width: 26px; height: 26px; }
 .leaf-card { display: flex; gap: 14px; align-items: center; }
 .leaf-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -268,7 +268,7 @@ input::placeholder, textarea::placeholder { color: var(--dim); }
 .gate p { margin: 0 0 6px; color: var(--muted); font-size: 12.5px; }
 .gate-icon { width: 58px; height: 58px; display: grid; place-items: center; color: var(--err); border: 1px solid var(--err); }
 .review-amount { text-align: center; padding: 6px 0 2px; }
-.big-amt { font-size: 30px; font-weight: 500; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.big-amt { font-size: 30px; font-weight: 500; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .success-badge { width: 72px; height: 72px; margin: 18px auto 4px; display: grid; place-items: center; background: var(--lime); color: var(--bg); }
 .success-badge.xl { width: 92px; height: 92px; }
 .sent h2 { margin: 0; font-size: 18px; text-transform: uppercase; }
