@@ -15,7 +15,11 @@ Current version: **v1.2.1** (security fixes, see [Security fixes in v1.2.1](#sec
 - **Fees.** A transaction is signed only at or below the maximum fee you reviewed. If the fee rises, nothing is signed and you review again. A swap's second step is held to the total maximum fee shown for the swap.
 - **Swaps.** The quote and review show **Price impact**: how much worse this trade's rate is than a tiny trade on the same route. From 3% the wallet warns; from 10% you must tick a separate confirmation.
 - **One-time keys.** If the network reports one-time keys as used but no transaction on chain shows it, and acting on that would skip more than 8 keys, the wallet signs nothing and skips nothing (`CHAIN_UNCONFIRMED`). One wrong RPC answer can no longer use up a key. Adding a backup RPC in Settings gives a second source.
-- **Key rotation.** After a rotation the old key is retired at once, but its secret stays sealed in the vault until the new key has been the chain's key for a while and every configured RPC agrees (about 20 blocks with a backup RPC, about 300 blocks with one RPC). If the chain shows the old key again in that time, the wallet goes back to it.
+- **Key rotation.** After a rotation the old key is retired at once, but its secret stays sealed in the vault until the new key has been the chain's key for a while and every configured RPC agrees (about 20 blocks with a backup RPC, about 300 blocks with one RPC). If the chain shows the old key again in that time, the wallet goes back to it. Update to v1.2.1 before rotating keys. Wallets through v1.2.0 sign a rotation proposal or cancel below the public bundler's gas minimum, and the bundler rejects those operations.
+
+## Rollout
+
+Move the Render bundler to `main` only after v1.2.1 is released and installed. Testers must update to v1.2.1 before rotating keys.
 - **Storage.** Extension storage is readable only by the wallet's own pages and service worker, not by content scripts.
 
 ## Using v1.2.0

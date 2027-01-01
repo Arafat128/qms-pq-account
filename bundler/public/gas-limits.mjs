@@ -44,27 +44,24 @@ export function gasMinimumError(userOp, minimums = GAS_MINIMUMS) {
     if (given === null) {
       return field + " is missing or not a hex or decimal gas value";
     }
-    const required = field === "preVerificationGas" ? legacyPreVerificationFloor(userOp, minimums[field]) : minimums[field];
+    const required = minimums[field];
     if (given < BigInt(required)) {
-      return field + " is below the minimum: required " + required + ", given " + given.toString();
+      const message = field + " is below the minimum: required " + required + ", given " + given.toString();
+      // Released wallets sign rotation ops below this minimum. Alto API v2 would reject them too, and a retry
+      // signs another one-time leaf. Tell the caller to update instead of forwarding the operation.
+      if (field === "preVerificationGas" && isLegacyRotationCall(userOp)) {
+        return message + ". Update to PQ Wallet v1.2.1 before rotating keys.";
+      }
+      return message;
     }
   }
   return null;
 }
 
-// Released wallets (v1.1.0 to v1.2.0 and main 42940cf) sign rotation ops with fixed limits before sending:
-// propose preVerificationGas 70000, cancel 60000. The shared minimum of 90000 rejects them after the one-time
-// leaf is signed, and a retry signs another leaf. Until those wallets are gone, a direct proposeKeyRotation or
-// cancelKeyRotation call may use the lowest limit those wallets sign (60000). Ordinary sends keep 90000.
-// TODO: remove this legacy floor once wallets older than the shared 90000 minimum are phased out.
-const LEGACY_ROTATION_PRE_VERIFICATION_GAS = 60000;
 const PROPOSE_SELECTOR = "0x15aaf972"; // proposeKeyRotation(bytes16,bytes32)
 const CANCEL_SELECTOR = "0x44100591"; // cancelKeyRotation()
 
-function legacyPreVerificationFloor(userOp, shared) {
+function isLegacyRotationCall(userOp) {
   const data = typeof userOp.callData === "string" ? userOp.callData.toLowerCase() : "";
-  if (data.startsWith(PROPOSE_SELECTOR) || data.startsWith(CANCEL_SELECTOR)) {
-    return Math.min(shared, LEGACY_ROTATION_PRE_VERIFICATION_GAS);
-  }
-  return shared;
+  return data.startsWith(PROPOSE_SELECTOR) || data.startsWith(CANCEL_SELECTOR);
 }
