@@ -13,6 +13,15 @@ import {
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
+import { defaultGas, marginedGas, type GasKind } from "./useropGas.ts";
+
+/** Which shared-config default applies to an ordinary call. Approve and swap are recognised by the inner selector. */
+function callKind(callData: string): GasKind {
+  const d = callData.toLowerCase();
+  if (d.includes("095ea7b3")) return "approve";
+  if (d.includes("38ed1739")) return "swap";
+  return "send";
+}
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, markNothingSigned, type CoreErrorCode } from "./errors.ts";
 import { CONFLICT, LeafStore, UNPROVEN, type LeafState } from "./leafstate.ts";
@@ -852,6 +861,17 @@ export class WalletCore {
     if (l.status !== "ok") att.gaps.push("leaf records: " + l.detail);
     // Integration: complete evidence of foreign use (a used leaf whose event is not ours, wherever it sits) pauses
     // ordinary sends at once. Leaves the owner already acknowledged stay acknowledged.
+    // R-04: a used slot with no EntryPoint event is not proof that someone else signed. Report it as unverified and do
+    // not pause ordinary sends. A foreign flag still requires the event.
+    if (att.foreign.length) {
+      const proven = await this.provenLeafSet(a.address, k.epoch, att.foreign);
+      const unproven = att.foreign.filter((q) => !proven.has(q));
+      if (unproven.length) {
+        att.foreign = att.foreign.filter((q) => proven.has(q));
+        att.unverified = [...new Set([...att.unverified, ...unproven])].sort((x, y) => x - y);
+        att.gaps.push("no transaction on chain shows key slot " + unproven.join(", ") + " used");
+      }
+    }
     if (att.foreign.length) {
       const acked = new Set((await this.readForeign(a.address, k.epoch)).acked);
       const fresh = att.foreign.filter((q) => !acked.has(q));
@@ -917,6 +937,18 @@ export class WalletCore {
    * E-03: true only when every listed leaf is shown used by an EntryPoint UserOperationEvent of this account and key.
    * A reader that cannot give that evidence, or a failed read, proves nothing.
    */
+  /** Leaves whose use an EntryPoint event shows. A missing or failed evidence read proves none of them. */
+  private async provenLeafSet(address: Address, epoch: number, leaves: number[]): Promise<Set<number>> {
+    if (!leaves.length || !this.chain.leafUseEvidence) return new Set();
+    try {
+      const ev = await this.chain.leafUseEvidence(address, BigInt(epoch), leaves);
+      return new Set(leaves.filter((_, i) => typeof ev[i] === "string" && /^0x[0-9a-f]{64}$/.test(ev[i]!)));
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      return new Set();
+    }
+  }
+
   private async usageProven(address: Address, epoch: number, leaves: number[]): Promise<boolean> {
     if (!leaves.length) return true;
     if (!this.chain.leafUseEvidence) return false;
@@ -927,6 +959,19 @@ export class WalletCore {
       if (e instanceof CoreError && e.code === "LOCKED") throw e;
       return false;
     }
+  }
+
+  /**
+   * R-01 / R-02: a restore or a leaf-record recovery may move the counter only when a large usage report is backed by
+   * EntryPoint events. A small unproven report (8 slots or fewer) is still applied, as on the send path.
+   */
+  private async assertChainJumpProven(address: Address, epoch: number, usage: boolean[], next: number): Promise<void> {
+    const maxUsed = normalMaxUsed(usage);
+    if (maxUsed < next) return;
+    if (maxUsed - next + 1 <= UNPROVEN_JUMP_LIMIT) return;
+    const claimed = usage.flatMap((u, q) => (u && q >= next && q < NORMAL_LEAVES ? [q] : []));
+    if (await this.usageProven(address, epoch, claimed)) return;
+    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it. Nothing was changed. Try again later, or add a backup RPC in Settings.");
   }
 
   /**
@@ -942,7 +987,7 @@ export class WalletCore {
     if (maxUsed - next + 1 <= UNPROVEN_JUMP_LIMIT) return;
     const claimed = usage.flatMap((u, q) => (u && q >= next && q < NORMAL_LEAVES ? [q] : []));
     if (await this.usageProven(a.address, key.epoch, claimed)) return;
-    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings. If another device really used these keys, use Recover from chain on the Key rotation screen.");
+    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings. Do not use Recover from chain for this: it cannot prove those slots either.");
   }
 
   private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
@@ -1081,6 +1126,8 @@ export class WalletCore {
         const l = await s.leaves.load(root);
         if (l.status === "ok") continue;
         const usage = await this.scanUsage(a.address, k.epoch);
+        // R-02: recovery must not jump the counter on a usage report that no event backs up.
+        await this.assertChainJumpProven(a.address, k.epoch, usage, l.state?.next ?? 0);
         const stored = await this.storedBindings(root, k.epoch, a.address);
         const merge: Record<string, string> = { ...this.unboundStored(stored, l.state?.signed ?? {}) };
         let blocked: number[] = [];
@@ -1338,8 +1385,9 @@ export class WalletCore {
     await this.checkChain();
     const cs = await this.chain.accountState(a.address);
     const normalCapWei = this.normalCapWei(cs), rotationCapWei = this.rotationCapWei(cs);
-    const cancelGas = CANCEL_VERIFICATION_GAS + CANCEL_CALL_GAS + CANCEL_PREVERIFICATION_GAS;
-    const proposeGas = VERIFICATION_GAS_PROPOSE + PROPOSE_CALL_GAS + PROPOSE_PREVERIFICATION_GAS;
+    const cancelLimits = defaultGas("cancel"), proposeLimits = defaultGas("propose");
+    const cancelGas = cancelLimits.verificationGasLimit + cancelLimits.callGasLimit + cancelLimits.preVerificationGas;
+    const proposeGas = proposeLimits.verificationGasLimit + proposeLimits.callGasLimit + proposeLimits.preVerificationGas;
     return {
       normalCapWei, rotationCapWei, onChainRotationCap: cs.rotationGasCostCapWei !== null && cs.rotationGasCostCapWei !== undefined,
       cancelGas, proposeGas, cancelMaxFeePerGas: rotationCapWei / cancelGas, proposeMaxFeePerGas: rotationCapWei / proposeGas,
@@ -1418,8 +1466,12 @@ export class WalletCore {
       await this.persistVault();
       return;
     }
-    const crossChecked = !!this.chain.crossCheckedAccountState;
-    const need = BigInt(crossChecked ? RETIRE_CONFIRM_BLOCKS : RETIRE_CONFIRM_BLOCKS_SINGLE_RPC);
+    // R-03: the extension's reader always has crossCheckedAccountState. With no fallback RPC it returns one answer
+    // (checked === 1). That is the single-RPC case: the longer wait, then a second agreeing read. The short wait and
+    // the cross-check apply only when a second RPC actually answered.
+    const cross = this.chain.crossCheckedAccountState ? await this.chain.crossCheckedAccountState(a.address).catch(() => null) : null;
+    const multi = !!cross && cross.checked >= 2;
+    const need = BigInt(multi ? RETIRE_CONFIRM_BLOCKS : RETIRE_CONFIRM_BLOCKS_SINGLE_RPC);
     // Depth in blocks when the reader reports the head; otherwise the chain clock must have moved as far (QMS Testnet 2
     // blocks take about 1-2 s, so one second per block is the shorter, conservative reading of the same wait).
     const ripe = held.filter((k) => {
@@ -1428,10 +1480,9 @@ export class WalletCore {
       return chainTime !== null && BigInt(chainTime - h.at) >= need;
     });
     if (!ripe.length) return;
-    if (crossChecked) {
-      const x = await this.chain.crossCheckedAccountState!(a.address).catch(() => null);
-      if (!x || x.checked < 2 || x.disagreements.length) return;
-      if (!x.states.every((st) => st.deployed && st.epoch === cs.epoch && eqHex(st.root, cs.root) && eqHex(st.I, cs.I))) return;
+    if (multi) {
+      if (!cross || cross.disagreements.length) return;
+      if (!cross.states.every((st) => st.deployed && st.epoch === cs.epoch && eqHex(st.root, cs.root) && eqHex(st.I, cs.I))) return;
     } else {
       // One RPC: read again and require the same answer before erasing anything.
       const again = await this.chain.accountState(a.address).catch(() => null);
@@ -1628,41 +1679,29 @@ export class WalletCore {
     const maxPriorityFeePerGas = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
     if (maxFeePerGas <= 0n) fail("ZERO_FEE", "bundler quoted maxFeePerGas " + maxFeePerGas + "; the account rejects zero-fee UserOps, nothing was signed");
     if (maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
+    const gasKind: GasKind = deploy ? "sendDeploy" : mode === "propose" ? "propose" : mode === "cancel" ? "cancel" : mode === "finalize" ? "finalize" : callKind(callData);
     const draft: UserOperationV07 = {
       sender: a.address, nonce: nonceForLeaf(epoch, st.next), callData,
       ...(deploy ? { factory: a.factory, factoryData: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [initial.I, initial.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) } : {}),
       callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : mode === "propose" ? VERIFICATION_GAS_PROPOSE : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
       maxFeePerGas, maxPriorityFeePerGas, signature: dummySignature(st.next),
     };
-    if (mode === "cancel") {
-      // N-02: tight fixed limits, so a cancel still fits when the account's gas cost cap was lowered to its 0.001 QMS floor.
-      draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
-      draft.callGasLimit = CANCEL_CALL_GAS;
-      draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
-    } else if (mode === "propose") {
-      // R4-02: PQAccountV2.2 records a proposal in validation only after the LMS signature verifies, so a gas estimate
-      // with the dummy signature always reverts (RotationNotRecorded, 0x4bd042b4). Use fixed limits, as cancels do.
-      draft.verificationGasLimit = VERIFICATION_GAS_PROPOSE;
-      draft.callGasLimit = PROPOSE_CALL_GAS;
-      draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
-    } else {
-      // A bundler can answer the estimate with HTTP 5xx when its own simulation call to the RPC failed (Alto 0.0.21:
-      // "could not parse simulate validation result"), or with 502/503/504/timeout while a Free-plan host wakes up.
-      // Nothing is signed during estimation, so retry safely before failing.
-      const est = await retryPreSignBundler(() => this.bundler.estimate(draft), true);
-      const base = {
-        callGasLimit: est.callGasLimit,
-        preVerificationGas: est.preVerificationGas,
-        verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
-          // A finalize is signed by the pending key and fails if its verification gas is short, which wastes a leaf
-          // of that key: it takes the bundler's estimate when that is above the fixed floor.
-          : mode === "finalize" && est.verificationGasLimit > draft.verificationGasLimit ? est.verificationGasLimit : draft.verificationGasLimit,
-      };
-      const margined = {
-        callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
-        preVerificationGas: (est.preVerificationGas * 11n) / 10n,
-        verificationGasLimit: deploy || mode === "finalize" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
-      };
+    {
+      // Estimate every UserOp type. A propose estimate reverts with the dummy signature (the proposal is recorded only
+      // after the real signature verifies), so a failed estimate falls back to the measured default in the shared config.
+      // Nothing is signed during estimation, so a bundler error is retried before the fallback.
+      let est: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint } | null = null;
+      try { est = await retryPreSignBundler(() => this.bundler.estimate(draft), true); }
+      catch (e) {
+        // A simulation revert (a propose with the dummy signature) falls back to the measured default.
+        // A bundler that is down or refuses the estimate still fails before anything is signed.
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!/0x4bd042b4|RotationNotRecorded/i.test(msg)) throw e;
+        est = null;
+      }
+      const chosenGas = est ? marginedGas(gasKind, est) : defaultGas(gasKind);
+      const base = est ?? { callGasLimit: chosenGas.callGasLimit, verificationGasLimit: chosenGas.verificationGasLimit, preVerificationGas: chosenGas.preVerificationGas };
+      const margined = chosenGas;
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
       // A-01: shrink the verificationGasLimit margin first and keep the callGasLimit and preVerificationGas margins,
@@ -1696,7 +1735,7 @@ export class WalletCore {
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
-      if (mode === "finalize") {
+      if (mode === "finalize" && est) {
         // V2.3 per-field ceilings. Each field is at least the bundler's estimate, so a field above its ceiling is
         // refused rather than cut below what the estimate says the op needs (a finalize that fails wastes a leaf of
         // the pending key). Margins above a ceiling are clamped to it.
@@ -2784,6 +2823,9 @@ export class WalletCore {
         const u = await this.scanUsage(a.address, k.epoch);
         usages.set(k.root, u);
         scans.set(k.root, u.lastIndexOf(true));
+        // R-01: a restore must not move the counter past a large usage report that no event backs up. Checked before
+        // anything is written, so a refused import leaves the vault as it was.
+        await this.assertChainJumpProven(a.address, k.epoch, u, backup.leaves?.[k.root]?.next ?? 0);
       }
       plans.push({ a, active, cs, maxUsed: scans.get(active.root)!, backupNext: backup.leaves?.[active.root]?.next ?? 0, scans, usages });
     }

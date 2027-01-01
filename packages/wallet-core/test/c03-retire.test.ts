@@ -86,11 +86,25 @@ describe("C-03: old key kept until the rotation is confirmed", () => {
     expect(key0(w).seed).toBeNull();
   });
 
-  it("a vault written before the retirement record existed still opens", async () => {
-    const { storage, w } = await rotated();
+  it("a vault saved after a rotation still opens, and the retired key's secret is still held", async () => {
+    const { storage, net, w } = await rotated();
     w.lock();
-    const w2 = newWallet(storage, new FakeNet(), { reconcileOnUnlock: false });
+    const raw = await storage.get("qms-pq/vault");
+    expect(raw).toBeTruthy();
+    const w2 = newWallet(storage, net, { reconcileOnUnlock: false });
     await w2.unlock(PASS);
     expect(w2.listAccounts().length).toBe(1);
+    expect(key0(w2).seed).not.toBeNull();
+    expect(key0(w2).status).toBe("retired");
+  });
+
+  it("R-03: a reader that always cross-checks, but has only one RPC answer, still erases after the single-RPC wait", async () => {
+    const { net, storage, w, a } = await rotated();
+    // Same shape as the extension reader: crossCheckedAccountState exists, and with no fallback it returns one answer.
+    (net as any).crossCheckedAccountState = async (addr: any) => ({ states: [await net.accountState(addr)], disagreements: [], checked: 1 });
+    net.now += 301;
+    await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
+    expect(key0(w).seed).toBeNull();
+    void storage;
   });
 });
