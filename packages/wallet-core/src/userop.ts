@@ -2,7 +2,7 @@ import {
   concat, encodeAbiParameters, encodeFunctionData, getAddress, getContractAddress, keccak256, pad, toHex, type Abi, type Address, type Hex,
 } from "viem";
 import { BUNDLER_EXECUTOR_GAS_MULTIPLIER, ENTRYPOINT_V07, MAX_GAS_PER_OP, PQ_ACCOUNT_FACTORY } from "./constants.ts";
-import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
+import { creationCodeForFactory } from "./factories.ts";
 import { WALLET_SIG_LEN } from "./lms.ts";
 
 export const ACCOUNT_ABI = [
@@ -15,6 +15,8 @@ export const ACCOUNT_ABI = [
   { type: "function", name: "lmsI", stateMutability: "view", inputs: [], outputs: [{ type: "bytes16" }] },
   { type: "function", name: "leavesUsed", stateMutability: "view", inputs: [], outputs: [{ type: "uint16" }] },
   { type: "function", name: "pendingKeyRotation", stateMutability: "view", inputs: [], outputs: [{ name: "I", type: "bytes16" }, { name: "root", type: "bytes32" }, { name: "executeAfter", type: "uint48" }] },
+  { type: "function", name: "finalizeTried", stateMutability: "view", inputs: [], outputs: [{ type: "bool" }] },
+  { type: "function", name: "VERSION", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
   { type: "function", name: "gasCostCapGwei", stateMutability: "view", inputs: [], outputs: [{ type: "uint48" }] },
   { type: "function", name: "rotationGasCostCapGwei", stateMutability: "view", inputs: [], outputs: [{ type: "uint48" }] },
   { type: "function", name: "remainingToday", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
@@ -206,14 +208,16 @@ export function dummySignature(q: number): Hex {
   return toHex(b);
 }
 
-let creationCodeChecked = false;
+const creationCodeChecked = new Set<string>();
 
-/** CREATE2 address the V2 factory deploys for (I, root, dailyLimit, salt). The address commits to the initial key and limit. */
+/** CREATE2 address the matching factory deploys for (I, root, dailyLimit, salt). The address commits to the initial key and limit. */
 export function predictAccountAddress(I: Hex, root: Hex, dailyLimit: bigint, salt = 0n, factory: Address = PQ_ACCOUNT_FACTORY, entryPoint: Address = ENTRYPOINT_V07): Address {
-  if (!creationCodeChecked) {
-    if (keccak256(PQ_ACCOUNT_CREATION_CODE) !== PQ_ACCOUNT_CREATION_CODE_HASH) throw new Error("embedded PQAccount creation code is corrupted");
-    creationCodeChecked = true;
+  const key = factory.toLowerCase();
+  const { code, hash } = creationCodeForFactory(factory);
+  if (!creationCodeChecked.has(key)) {
+    if (keccak256(code) !== hash) throw new Error("embedded PQAccount creation code is corrupted");
+    creationCodeChecked.add(key);
   }
   const args = encodeAbiParameters([{ type: "address" }, { type: "bytes16" }, { type: "bytes32" }, { type: "uint128" }], [entryPoint, I, root, dailyLimit]);
-  return getAddress(getContractAddress({ opcode: "CREATE2", from: factory, salt: pad(toHex(salt), { size: 32 }), bytecode: concat([PQ_ACCOUNT_CREATION_CODE, args]) }));
+  return getAddress(getContractAddress({ opcode: "CREATE2", from: factory, salt: pad(toHex(salt), { size: 32 }), bytecode: concat([code, args]) }));
 }

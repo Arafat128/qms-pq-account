@@ -1,5 +1,7 @@
 export { WalletCore, foreignRecordName, pendingLedgerName } from "./wallet.ts";
-export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport, PendingSend, PrefundStatus, PendingReconcileReport, PendingClearReason, ForeignLeafAlert, GasCaps } from "./wallet.ts";
+export type { WalletCoreOptions, AccountInfo, LeafStatus, SendRequest, SendResult, RotationPlan, RotationResult, RotationPhase, PendingRotationStatus, ImportResult, GasQuote, CreateAccountOptions, AccountStatus, LeafUsageReport, PendingSend, PrefundStatus, PendingReconcileReport, PendingClearReason, ForeignLeafAlert, GasCaps, MigrationPlan } from "./wallet.ts";
+export { BUILTIN_TOKENS, MIGRATION_DEPLOY_SEED_WEI, MIGRATION_GAS_RESERVE_WEI } from "./migration.ts";
+export type { MigrationAsset, MigrationRecord } from "./migration.ts";
 export { MemoryStorage, chromeStorageAdapter, STORAGE_KEYS } from "./storage.ts";
 export type { StorageAdapter, ChromeStorageArea } from "./storage.ts";
 export { BundlerRejection, BundlerUncertain, CoreError, WalletError, isNothingSigned } from "./errors.ts";
@@ -17,5 +19,8 @@ export { ACCOUNT_ABI, userOpHash, packUserOp, toRpcUserOp, nonceForLeaf, predict
 export type { UserOperationV07, PackedUserOperation } from "./userop.ts";
 export * from "./constants.ts";
 export { PQ_ACCOUNT_DEPLOYMENT, PQ_ACCOUNT_CREATION_CODE_HASH } from "./deployment.ts";
+export { KNOWN_FACTORIES, factoryByAddress, factoryByVersion, newestDeployedFactory, accountVersionOf, pinFactoryAddress, registerFactoryForTests, resetFactoryRegistryForTests } from "./factories.ts";
+export type { AccountVersion, KnownFactory } from "./factories.ts";
+export { PQ_ACCOUNT_V24_CREATION_CODE_HASH } from "./generated/pqaccount-v24-creation-code.ts";
 export { KDF_DEFAULT, KDF_LIMITS } from "./envelope.ts";
 export type { KdfProgress } from "./envelope.ts";

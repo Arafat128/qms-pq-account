@@ -244,9 +244,19 @@ new). One was fixed (event emitted before the EntryPoint call in `withdrawDeposi
 
 * Not audited. Testnet only until an external audit.
 * Source account v2.4 charges ERC-20 `transfer` / `transferFrom` / `approve` / `increaseAllowance` against a
-  per-token daily cap (default 0). NFT transfers, `decreaseAllowance`, and other token methods are not limited.
-  Currently deployed v2_2 accounts on QMS Testnet 2 still enforce the native QMS limit only, until a new factory
-  is deployed and users migrate.
+  per-token daily cap (default 0). If the target reports ERC-165 ERC-721 (`0x80ac58cd`), `transferFrom` and
+  `approve` are treated as NFT calls: the third word is a token id, and the ERC-20 cap is not applied.
+  `safeTransferFrom` and `setApprovalForAll` stay unlimited. An ERC-20 that falsely claims ERC-721 skips the
+  cap; that spoof is accepted. Currently deployed v2_2 accounts on QMS Testnet 2 still enforce the native QMS
+  limit only, until a new factory is deployed and users migrate.
+* On v2.4, one included finalize is allowed per proposal. If that finalize fails, retries are refused until
+  the owner cancels and proposes again. The wallet reads `finalizeTried()` and says so. Finalize also needs a
+  leaf below 1008; if none is left, cancel and prepare a fresh key.
+* The wallet keeps a registry of known factories. Existing v2.2 vaults and backups open by stored factory.
+  New accounts use the newest factory that has a pinned address (v2.2 until the v2.4 factory is deployed).
+* The guided v2.2 to v2.4 move creates the new account first, then asks the owner to sign a small QMS seed
+  to that address so the new account can pay for its own deploy. Tokens and remaining QMS move only after
+  that, each with the owner's post-quantum signature. A failed step stays resumable from either account.
 * The UTC-day window allows up to twice the limit across a day boundary.
 * **A stolen key is shared control, not a takeover, but there is no exclusive recovery either.** The contract
   guarantees that a thief's key never activates as long as the owner sends a cancel within `securityDelay` of each
