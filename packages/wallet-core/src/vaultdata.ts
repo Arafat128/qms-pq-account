@@ -199,7 +199,7 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
   }
   let migrations: VaultData["migrations"];
   if (j.migrations !== undefined) {
-    if (opts.allowLeaves || typeof j.migrations !== "object" || j.migrations === null || Array.isArray(j.migrations)) fail("CORRUPTED", "bad migration record");
+    if (typeof j.migrations !== "object" || j.migrations === null || Array.isArray(j.migrations)) fail("CORRUPTED", "bad migration record");
     migrations = {};
     for (const [fromId, m] of Object.entries<any>(j.migrations)) {
       if (!/^[0-9a-f]{32}$/.test(fromId) || !m || m.fromId !== fromId || typeof m.toId !== "string" || !/^[0-9a-f]{32}$/.test(m.toId)) fail("CORRUPTED", "bad migration record");

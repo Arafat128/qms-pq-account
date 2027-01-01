@@ -79,7 +79,11 @@ export function creationCodeForFactory(factory: string): { code: Hex; hash: Hex 
 /** Tests and the post-deploy pin: set the on-chain address of a registered factory. */
 export function pinFactoryAddress(version: AccountVersion, address: Address | null): void {
   if (address === null) addressOverrides.delete(version);
-  else addressOverrides.set(version, getAddress(address));
+  else {
+    const pinned = getAddress(address);
+    if (pinned === "0x0000000000000000000000000000000000000000") throw new Error("factory address cannot be the zero address");
+    addressOverrides.set(version, pinned);
+  }
 }
 
 /** C-02 tests: register a newer factory without dropping the live v2.2 pin. */

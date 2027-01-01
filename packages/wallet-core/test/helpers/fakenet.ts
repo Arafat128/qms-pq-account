@@ -170,7 +170,8 @@ export class FakeNet implements ChainReader, BundlerClient {
     if (op.maxFeePerGas === 0n) throw new CoreError("BUNDLER", "AA23 reverted: zero maxFeePerGas");
     const gas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas;
     const rotationOp = isPropose || isCancel || epoch === acct.epoch + 1n;
-    const capWei = rotationOp && acct.rotationFloorWei !== undefined && acct.rotationFloorWei > acct.gasCapWei ? acct.rotationFloorWei : acct.gasCapWei;
+    const deployFloor = deploying && acct.version === "2.4" ? 50_000_000_000_000_000n : 0n;
+    const capWei = rotationOp && acct.rotationFloorWei !== undefined && acct.rotationFloorWei > acct.gasCapWei ? acct.rotationFloorWei : (deployFloor > acct.gasCapWei ? deployFloor : acct.gasCapWei);
     if (gas > capWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");
     const seenKey = signer.root + ":" + q;
     const prev = this.seen.get(seenKey);
