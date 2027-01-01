@@ -6,7 +6,17 @@ Built with Vite, React and TypeScript on top of the real `packages/wallet-core`:
 crash-safe one-time-key state, and ERC-4337 UserOperations sent through a bundler. Production builds fail if any mock
 core is reachable.
 
-Current version: **v1.2.0**, shown at the bottom of **Settings**. To install the published release, download [pq-wallet-extension-v1.2.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip) and extract it. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder containing `manifest.json`.
+Current version: **v1.2.1** (security fixes, see [Security fixes in v1.2.1](#security-fixes-in-v121)), shown at the bottom of **Settings**. To install the published release, download [pq-wallet-extension-v1.2.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip) and extract it. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder containing `manifest.json`.
+
+## Security fixes in v1.2.1
+
+- **Site transactions.** The approval window decodes every common token call: `approve`, `transfer`, `transferFrom`, `increaseAllowance`, `decreaseAllowance` and `setApprovalForAll`. It shows the token, the amount, the holder, and the spender, recipient or operator, plus your balance and the current allowance. An allowance above your balance, or an approval for all tokens, gets the unlimited warning. A look-alike address anywhere in the call gets the look-alike warning. A call the wallet can't decode is shown as **Unknown effect** with a clear warning, never as "0 QMS" or with a friendly title guessed from its selector.
+- **Sending.** Once you press **Sign & send**, closing the window, the timer, a site disconnect or a WalletConnect session end no longer tells the site the request was rejected. The site gets the real result, and **Reject** is disabled while the send runs.
+- **Fees.** A transaction is signed only at or below the maximum fee you reviewed. If the fee rises, nothing is signed and you review again. A swap's second step is held to the total maximum fee shown for the swap.
+- **Swaps.** The quote and review show **Price impact**: how much worse this trade's rate is than a tiny trade on the same route. From 3% the wallet warns; from 10% you must tick a separate confirmation.
+- **One-time keys.** If the network reports one-time keys as used but no transaction on chain shows it, and acting on that would skip more than 8 keys, the wallet signs nothing and skips nothing (`CHAIN_UNCONFIRMED`). One wrong RPC answer can no longer use up a key. Adding a backup RPC in Settings gives a second source.
+- **Key rotation.** After a rotation the old key is retired at once, but its secret stays sealed in the vault until the new key has been the chain's key for a while and every configured RPC agrees (about 20 blocks with a backup RPC, about 300 blocks with one RPC). If the chain shows the old key again in that time, the wallet goes back to it.
+- **Storage.** Extension storage is readable only by the wallet's own pages and service worker, not by content scripts.
 
 ## Using v1.2.0
 
@@ -152,7 +162,8 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
   `sender.origin`, page URL). It's checked against a strict per-type schema: known type, no extra keys, typed and
   length-bounded fields, address/amount/URL patterns, auto-lock values from a fixed set. Anything else gets `BAD_REQUEST`.
   Internal error details never reach the UI.
-* **What you review is what gets signed.** `reviewSend` validates the address (EIP-55 checksum, no zero address), parses
+* **What you review is what gets signed.** A send is refused if the fee at signing time is above the maximum fee
+  you reviewed. `reviewSend` validates the address (EIP-55 checksum, no zero address), parses
   the amount exactly (no floats) and estimates the fee, then returns a random single-use `reviewId` bound to those exact
   parameters for 2 minutes. `send` accepts only that id. A new recipient needs an explicit "I've verified this address"
   tick. Self-sends and contract recipients are flagged too.
@@ -177,7 +188,10 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
   * *Transactions.* Every site or app transaction opens an approval window with the origin, recipient, amount and a
     warning plus data preview for contract calls. It then goes through the same review and send path as the Send
     screen, so every safety check still blocks it, with no override. Closing the window or a 5-minute timeout
-    rejects it (4001).
+    rejects it (4001), unless you already pressed **Sign & send**: then the site gets the real result.
+  * *Token calls.* The window decodes `approve`, `transfer`, `transferFrom`, `increaseAllowance`, `decreaseAllowance`
+    and `setApprovalForAll` and shows the token, amount and every address involved. Any other call is shown as
+    **Unknown effect** with a warning.
   * *No message signing.* `personal_sign`, `eth_sign` and `eth_signTypedData*` are refused (4200): each LMS
     signature uses up a one-time key, so the wallet signs only transactions you review.
   * Read-only calls (balances, blocks, receipts, `eth_call`, gas estimates, logs) go to the configured QMS RPC.
