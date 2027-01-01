@@ -45,8 +45,8 @@ export async function withRetry<T>(
   fn: (attempt: number) => Promise<T>,
   opts: RetryOptions = {},
 ): Promise<T> {
-  const attempts = Math.max(1, opts.attempts ?? 3);
-  const baseDelayMs = Math.max(0, opts.baseDelayMs ?? 300);
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const baseDelayMs = Math.max(0, opts.baseDelayMs ?? 400);
   const sleep = opts.sleep ?? defaultSleep;
   let lastErr: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {

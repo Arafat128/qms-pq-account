@@ -999,7 +999,12 @@ const handlers: Handlers = {
       throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + inInfo.symbol + " uses.");
     }
     const from = core.getAddress(id);
-    const q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    let q;
+    try {
+      q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    } catch {
+      throw new UserError("RPC_UNAVAILABLE", "The network is busy right now. Please try again in a moment.");
+    }
     const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
     let problem: string | null = null;
     if (q.balanceIn !== null && q.balanceIn < rawIn) {
@@ -1051,7 +1056,12 @@ const handlers: Handlers = {
       throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + inInfo.symbol + " uses.");
     }
     const from = core.getAddress(id);
-    const q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    let q;
+    try {
+      q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    } catch {
+      throw new UserError("RPC_UNAVAILABLE", "The network is busy right now. Please try again in a moment.");
+    }
     if (q.amountOut === null) {
       throw new UserError("NO_LIQUIDITY", "No liquidity or route available for this pair right now.");
     }
