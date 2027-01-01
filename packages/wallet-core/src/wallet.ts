@@ -13,7 +13,7 @@ import {
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
   RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
-import { defaultGas, marginedGas, type GasKind } from "./useropGas.ts";
+import { USEROP_GAS, defaultGas, marginedGas, type GasKind } from "./useropGas.ts";
 
 /** Which shared-config default applies to an ordinary call. Approve and swap are recognised by the inner selector. */
 function callKind(callData: string): GasKind {
@@ -21,6 +21,16 @@ function callKind(callData: string): GasKind {
   if (d.includes("095ea7b3")) return "approve";
   if (d.includes("38ed1739")) return "swap";
   return "send";
+}
+
+/** The shared fallback before the ceiling clamp, so a clamp that cuts it can be refused. */
+function rawDefaultGas(kind: GasKind) {
+  const d = USEROP_GAS.defaults[kind];
+  return { verificationGasLimit: BigInt(d.verificationGas), callGasLimit: BigInt(d.callGas), preVerificationGas: BigInt(d.preVerificationGas) };
+}
+
+function below(name: string, got: bigint, need: bigint): string | null {
+  return got < need ? name + " " + got + " is below " + need : null;
 }
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, markNothingSigned, type CoreErrorCode } from "./errors.ts";
@@ -1700,6 +1710,10 @@ export class WalletCore {
         est = null;
       }
       const chosenGas = est ? marginedGas(gasKind, est) : defaultGas(gasKind);
+      const fallback = rawDefaultGas(gasKind);
+      // R-09: the floor a propose or cancel must not be signed under. An estimate that the ceiling would cut, or a
+      // fallback the ceiling would cut, is refused before signing so the one-time leaf is not spent on an op that fails.
+      const required = est ?? fallback;
       const base = est ?? { callGasLimit: chosenGas.callGasLimit, verificationGasLimit: chosenGas.verificationGasLimit, preVerificationGas: chosenGas.preVerificationGas };
       const margined = chosenGas;
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
@@ -1735,6 +1749,18 @@ export class WalletCore {
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
+      if (mode === "propose" || mode === "cancel") {
+        const short = [
+          below("verificationGasLimit", draft.verificationGasLimit, required.verificationGasLimit),
+          below("callGasLimit", draft.callGasLimit, required.callGasLimit),
+          below("preVerificationGas", draft.preVerificationGas, required.preVerificationGas),
+        ].filter((s): s is string => s !== null);
+        if (short.length) {
+          const source = est ? "the bundler's estimate" : "the measured fallback";
+          const what = mode === "propose" ? "a proposal" : "a cancel";
+          fail("GAS_LIMIT", what + " would be signed below " + source + " (" + short.join("; ") + "). Nothing was signed, so no one-time key was used.");
+        }
+      }
       if (mode === "finalize" && est) {
         // V2.3 per-field ceilings. Each field is at least the bundler's estimate, so a field above its ceiling is
         // refused rather than cut below what the estimate says the op needs (a finalize that fails wastes a leaf of
