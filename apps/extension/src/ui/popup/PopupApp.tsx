@@ -105,6 +105,9 @@ export function PopupApp() {
       if (reqId !== viewReqRef.current) return;
       if (expectedAccount && next.id !== expectedAccount) return;
       setView(next);
+      // Keep the fallback in step with the latest good read, so a later failed refresh falls back to it, not to the
+      // older value read from session storage when the popup opened.
+      if (next.balanceWei !== null) setCachedBalanceWei(next.balanceWei);
       setViewError(next.balanceWei === null ? "Couldn't load balance from the network." : null);
     } catch (err) {
       if (reqId !== viewReqRef.current) return;

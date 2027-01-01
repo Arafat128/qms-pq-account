@@ -172,6 +172,7 @@ async function lockNow() {
   clearTimeout(lockTimer);
   reviews.clear();
   core.lock();
+  balanceCache.clear();
   dapp.onLock();
 }
 async function enforceIdle() {
@@ -1079,6 +1080,7 @@ const handlers: Handlers = {
     if (await activeAccountId() !== id) throw changed();
 
     const minOut = computeMinOut(q.amountOut, slippageBps);
+    if (minOut === 0n) throw new UserError("ZERO_MIN_OUT", "The minimum received would be zero, so slippage would not protect this swap. Increase the amount.");
     const approveNeeded = q.allowance === null || needsApproval(q.allowance, rawIn);
     const deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
     const opTarget = approveNeeded ? inInfo.address : QWAP_ROUTER_ADDRESS;
@@ -1217,26 +1219,31 @@ const handlers: Handlers = {
     }
 
     // Step 2: swapExactTokensForTokens(amountIn, minOut, path, from, deadline)
-    if (await activeAccountId() !== id) {
-      throw new UserError("ACCOUNT_CHANGED", "Approval confirmed, but the active account changed before the swap ran.");
+    try {
+      if (await activeAccountId() !== id) {
+        throw new UserError("ACCOUNT_CHANGED", "Approval confirmed, but the active account changed before the swap ran.");
+      }
+      const deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
+      const swapData = encodeSwapExactTokensForTokens({
+        amountIn: sr.amountIn,
+        amountOutMin: sr.minOut,
+        path: sr.path,
+        to: sr.from,
+        deadline,
+      });
+      const step2Review = await reviewCall(QWAP_ROUTER_ADDRESS, 0n, swapData, QWAP_ROUTER_ADDRESS);
+      const swapSent = await handlers.send({ type: "send", reviewId: step2Review.reviewId });
+      await recordSwapLabel(swapSent.txHash, swapSent.userOpHash, swapSent.leaf, swapSent.status);
+      balanceCache.invalidate(id);
+      return {
+        ...swapSent,
+        approveTxHash: approveSent.txHash,
+        approveLeaf: approveSent.leaf,
+      };
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : "The swap step failed.";
+      throw new UserError("SWAP_INCOMPLETE", "The approval was confirmed, but the swap did not finish. QWAP Router may still be allowed to spend this exact " + sr.tokenIn.symbol + " amount. " + detail);
     }
-    const deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
-    const swapData = encodeSwapExactTokensForTokens({
-      amountIn: sr.amountIn,
-      amountOutMin: sr.minOut,
-      path: sr.path,
-      to: sr.from,
-      deadline,
-    });
-    const step2Review = await reviewCall(QWAP_ROUTER_ADDRESS, 0n, swapData, QWAP_ROUTER_ADDRESS);
-    const swapSent = await handlers.send({ type: "send", reviewId: step2Review.reviewId });
-    await recordSwapLabel(swapSent.txHash, swapSent.userOpHash, swapSent.leaf, swapSent.status);
-    balanceCache.invalidate(id);
-    return {
-      ...swapSent,
-      approveTxHash: approveSent.txHash,
-      approveLeaf: approveSent.leaf,
-    };
   },
 
   async switchAccount({ id }) {

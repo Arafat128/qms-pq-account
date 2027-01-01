@@ -426,12 +426,15 @@ export function SwapSent({ sent, review, nav }: { sent: SwapSentView; review: Sw
       <h2 className="center-text" data-testid="swap-sent-title">{title}</h2>
       <p className="lead center-text">
         {sent.step1Failed
-          ? "Token approval did not confirm, so the swap was not submitted."
+          ? sent.status === "pending"
+            ? "The approval was submitted and may still land, so the swap was not submitted. If it lands, QWAP Router can spend this exact " + review.tokenIn.symbol + " amount until it is used or revoked."
+            : "Token approval did not confirm, so the swap was not submitted."
           : `${inText} → ~${outText} signed with LMS key #${sent.leaf}.`}
       </p>
-      {sent.status === "reverted" && (
+      {sent.status === "reverted" && !sent.step1Failed && (
         <Notice tone="danger" title="No tokens swapped">
           The transaction reverted (for example, price moved past your slippage limit). Your {review.tokenIn.symbol} stayed in your account.
+          {sent.approveTxHash ? " The earlier approval may still let QWAP Router spend this exact " + review.tokenIn.symbol + " amount." : ""}
         </Notice>
       )}
       <div className="card tight">
