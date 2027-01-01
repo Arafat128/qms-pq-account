@@ -102,6 +102,11 @@ describe("C-03: old key kept until the rotation is confirmed", () => {
     const { net, storage, w, a } = await rotated();
     // Same shape as the extension reader: crossCheckedAccountState exists, and with no fallback it returns one answer.
     (net as any).crossCheckedAccountState = async (addr: any) => ({ states: [await net.accountState(addr)], disagreements: [], checked: 1 });
+    // Main erases the secret at rotation. This branch must still hold it before the wait and the second read.
+    expect(key0(w).status).toBe("retired");
+    expect(key0(w).seed).not.toBeNull();
+    await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
+    expect(key0(w).seed).not.toBeNull();
     net.now += 301;
     await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(key0(w).seed).toBeNull();
