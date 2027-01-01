@@ -832,7 +832,7 @@ const handlers: Handlers = {
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing token limits");
     await requireTokenCaps(core.getAddress(id));
-    const raw = parseAmount(limit, await tokenDecimals(token));
+    const raw = parseTokenAmount(limit, await tokenDecimals(token));
     if (raw === null) throw new UserError("BAD_LIMIT", "Enter a token limit of 0 or more, with no more decimals than the token uses");
     const res = await exclusive(() => core.setTokenDailyLimit(id, token, raw));
     await recordActivity(id, { kind: "daily-limit", method: "Update token limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
@@ -911,17 +911,22 @@ const handlers: Handlers = {
     if (raw === null || raw <= 0n) throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + info.symbol + " uses");
     const from = core.getAddress(id);
     const data = encodeTransfer(recipient.address, raw) as Hex;
-    const [review, bals] = await Promise.all([
-      reviewCall(tokenCheck.address, 0n, data, recipient.address),
-      fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]),
-    ]);
-    let balStr = bals[tokenCheck.address.toLowerCase()] ?? null;
-    let tokenProblem: string | null = null;
+    // Check the token balance and daily cap before the bundler estimate: a transfer the token or the account would
+    // reject makes the estimate fail, which would otherwise hide the real reason behind a bundler error.
+    let balStr = (await fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]))[tokenCheck.address.toLowerCase()] ?? null;
     if (balStr === null) balStr = (await fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]))[tokenCheck.address.toLowerCase()] ?? null;
+    let tokenProblem: string | null = null;
     if (balStr === null) tokenProblem = "Couldn't read this account's " + info.symbol + " balance from the network, so nothing was signed. Try again.";
     else if (BigInt(balStr) < raw) tokenProblem = "Not enough " + info.symbol + " in this account for this amount.";
     let tokenCapWarning: string | null = null;
     if (!tokenProblem) tokenProblem = await tokenCapProblem(from, tokenCheck.address, recipient.address, raw, info.symbol, info.decimals, (w) => { tokenCapWarning = w; });
+    let review: ReviewView;
+    try {
+      review = await reviewCall(tokenCheck.address, 0n, data, recipient.address);
+    } catch (e) {
+      if (tokenProblem) throw new UserError("TOKEN_BLOCKED", tokenProblem);
+      throw e;
+    }
     const stored = reviews.get(review.reviewId);
     if (stored) stored.tokenCheck = { address: tokenCheck.address, amount: raw, symbol: info.symbol };
     if (stored && tokenProblem) { stored.insufficient = true; stored.tokenProblem = tokenProblem; }

@@ -252,6 +252,7 @@ const label: Check = (v) => typeof v === "string" && v.trim().length >= 1 && v.l
 const id = str(1, 64, /^[A-Za-z0-9_-]+$/);
 const address = str(42, 42, /^0x[0-9a-fA-F]{40}$/);
 const amount = str(1, 40, /^[0-9]+(\.[0-9]+)?$/);
+const tokenAmount = str(1, 74, /^[0-9]+(\.[0-9]+)?$/);
 const reviewId = str(32, 32, /^[0-9a-f]+$/);
 const url = str(8, 200, /^https?:\/\/[^\s]+$/);
 const blob = str(2, 1_000_000);
@@ -293,7 +294,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   setDailyLimit: { dailyLimit: { check: amount } },
   cancelDailyLimitIncrease: {},
   getTokenPolicy: { token: { check: address } },
-  setTokenDailyLimit: { token: { check: address }, limit: { check: amount } },
+  setTokenDailyLimit: { token: { check: address }, limit: { check: tokenAmount } },
   cancelTokenDailyLimitIncrease: { token: { check: address } },
   getAllowlistStatus: { target: { check: address } },
   setAllowlisted: { target: { check: address }, allowed: { check: bool } },
