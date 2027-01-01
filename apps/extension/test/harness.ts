@@ -46,13 +46,14 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
   const notifications: { id: string; title: string; message: string }[] = [];
   const cleared: string[] = [];
   const local = opts.restart?.local ?? area(), session = area();
+  const access = { level: "" };
   const ev = (arr: Listener[]) => ({ addListener: (f: Listener) => arr.push(f) });
   const noop = { addListener: () => undefined };
   const windows = { created: [] as string[], removed: [] as number[], next: 1 };
   /** Commands the background sent to the WalletConnect offscreen page, and that page's fake state. */
   const offscreenDoc = { open: false, created: 0, cmds: [] as any[], sessions: [] as any[] };
   (globalThis as any).chrome = {
-    storage: { local, session },
+    storage: { local: Object.assign(local, { setAccessLevel: async (o: { accessLevel: string }) => { access.level = o.accessLevel; } }), session },
     offscreen: {
       hasDocument: async () => offscreenDoc.open,
       createDocument: async () => { offscreenDoc.open = true; offscreenDoc.created += 1; },
@@ -241,5 +242,5 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
     if (!async) resolve(undefined);
   });
   const closeWindow = (id: number) => { for (const l of listeners.windowRemoved) l(id); };
-  return { windows, site, lastRequestId, closeWindow, offscreenDoc, fromOffscreen, alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
+  return { accessLevel: access.level, windows, site, lastRequestId, closeWindow, offscreenDoc, fromOffscreen, alarms, badge, thief, thiefPropose, thiefCancel, storedSigned, net, hooks, notifications, cleared, listeners, call, ok, send, alerts, fireAlarm, setup, propose, burn, foreignPropose, account, acct, addr, core: () => core, session, local, settle };
 }

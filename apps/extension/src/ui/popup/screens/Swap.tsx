@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { AccountView, StateView, SwapQuoteView, SwapReviewView, SwapSentView, TokenBalanceView } from "../../../shared/messages";
-import { DEFAULT_SLIPPAGE_BPS, SWAP_SLIPPAGE_PRESETS_BPS, SWAP_TOKENS, type SlippageBps } from "../../../shared/swap";
+import { DEFAULT_SLIPPAGE_BPS, PRICE_IMPACT_HIGH_BPS, PRICE_IMPACT_WARN_BPS, SWAP_SLIPPAGE_PRESETS_BPS, SWAP_TOKENS, impactLabel, type SlippageBps } from "../../../shared/swap";
 import { parseTokenAmount } from "../../../shared/tokens";
 import { txUrl } from "../../../shared/constants";
 import { formatCompactUnits, formatUnits, shortHash } from "../../../shared/validate";
@@ -307,6 +307,7 @@ export function SwapForm({
             <Row k="Minimum received" v={formatUnits(BigInt(quote.tokenOut.minOutRaw), outInfo.decimals, outInfo.decimals) + " " + outInfo.symbol} mono />
             <Row k="Rate" v={quote.rate} mono />
             <Row k="Route" v={<span data-testid="swap-route">{quote.routeSymbols.join(" → ")} ({quote.routeKind === "direct" ? "Direct" : "via WQMS"})</span>} />
+            <Row k="Price impact" v={<span data-testid="swap-quote-impact" className={quote.priceImpactBps !== null && quote.priceImpactBps >= PRICE_IMPACT_WARN_BPS ? "warn-text" : ""}>{quote.priceImpactBps === null ? "Unknown" : impactLabel(quote.priceImpactBps)}</span>} mono />
             {quote.needsApproval && (
               <span className="micro">Includes a one-time exact {inInfo.symbol} approval for QWAP Router (2 steps).</span>
             )}
@@ -317,6 +318,11 @@ export function SwapForm({
       {quote?.noLiquidity && (
         <Notice tone="warn" title="No liquidity available" icon="alert">
           <span data-testid="swap-no-liquidity">{quote.problem ?? "No liquidity or route available for this pair."}</span>
+        </Notice>
+      )}
+      {quote && quote.priceImpactBps !== null && quote.priceImpactBps >= PRICE_IMPACT_WARN_BPS && (
+        <Notice tone={quote.priceImpactBps >= PRICE_IMPACT_HIGH_BPS ? "danger" : "warn"} title="High price impact" icon="alert">
+          <span data-testid="swap-quote-impact-warn">This trade moves the pool price by about {impactLabel(quote.priceImpactBps)}. You would get much less than the current rate. A smaller amount gets a better rate.</span>
         </Notice>
       )}
       {quoteErr && <p className="err" role="alert" data-testid="swap-quote-err">{quoteErr}</p>}
@@ -350,9 +356,12 @@ export function SwapReview({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState("");
+  const [impactAck, setImpactAck] = useState(false);
   const now = useNow();
   const secs = Math.max(0, Math.ceil((review.expiresAt - now) / 1000));
   const expired = secs === 0;
+  const impact = review.priceImpactBps;
+  const highImpact = impact !== null && impact >= PRICE_IMPACT_HIGH_BPS;
 
   const back = () => nav({ name: "swap", tokenIn, tokenOut, amount, slippageBps });
 
@@ -389,6 +398,7 @@ export function SwapReview({
         <Row k={"Minimum received (" + slippageLabel(review.slippageBps) + ")"} v={<strong data-testid="swap-review-minout">{formatUnits(BigInt(review.tokenOut.minOutRaw), review.tokenOut.decimals, review.tokenOut.decimals)} {review.tokenOut.symbol}</strong>} mono />
         <Row k="Rate" v={review.rate} mono />
         <Row k="Route" v={review.routeSymbols.join(" → ") + (review.routeKind === "direct" ? " (Direct)" : " (via WQMS)")} />
+        <Row k="Price impact" v={<span data-testid="swap-review-impact" className={impact !== null && impact >= PRICE_IMPACT_WARN_BPS ? "warn-text" : ""}>{impact === null ? "Unknown" : impactLabel(impact)}</span>} mono />
         <Row k="Router" v={<span className="mono" title={review.router}>{shortHash(review.router)}</span>} />
       </div>
 
@@ -405,6 +415,18 @@ export function SwapReview({
         <Row k="Signature" v={review.steps === 2 ? "2 LMS keys (#" + review.nextLeaf + ", #" + (review.nextLeaf + 1) + ")" : "LMS key #" + review.nextLeaf} />
       </div>
 
+      {impact === null && <Notice tone="warn" title="Price impact unknown" icon="alert"><span data-testid="swap-review-impact-unknown">The wallet couldn't compare this trade with the current pool rate. Check the rate and minimum received before you swap.</span></Notice>}
+      {impact !== null && impact >= PRICE_IMPACT_WARN_BPS && (
+        <Notice tone={highImpact ? "danger" : "warn"} title={highImpact ? "Very high price impact" : "High price impact"} icon="alert">
+          <span data-testid="swap-review-impact-warn">This trade's rate is about {impactLabel(impact)} worse than the current pool rate. The minimum received is based on this worse rate, so slippage does not protect you from it. A smaller amount gets a better rate.</span>
+        </Notice>
+      )}
+      {highImpact && (
+        <label className="check compact" data-testid="swap-impact-ack">
+          <input type="checkbox" checked={impactAck} onChange={(e) => setImpactAck(e.target.checked)} />
+          <span>I accept a price impact of about {impactLabel(impact!)} on this swap</span>
+        </label>
+      )}
       {review.tokenCapWarning && <Notice tone="warn" title="Token limit unavailable" icon="alert">{review.tokenCapWarning}</Notice>}
       {review.tokenProblem && <Notice tone="danger" title="Can't complete swap"><span data-testid="swap-token-problem">{review.tokenProblem}</span></Notice>}
       {!review.tokenProblem && review.insufficient && (
@@ -423,7 +445,7 @@ export function SwapReview({
 
       <div className="btn-row">
         <Button variant="ghost" onClick={back} disabled={busy}>Edit</Button>
-        <Button icon="swap" busy={busy} disabled={expired || review.insufficient} onClick={confirm} data-testid="swap-confirm-btn">
+        <Button icon="swap" busy={busy} disabled={expired || review.insufficient || (highImpact && !impactAck)} onClick={confirm} data-testid="swap-confirm-btn">
           {expired ? "Review expired" : busy && review.needsApproval ? "Approving & swapping…" : "Sign & swap"}
         </Button>
       </div>

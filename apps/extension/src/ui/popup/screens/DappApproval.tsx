@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import type { DappRequestView, ReviewView, SentView, WcInfoView } from "../../../shared/messages";
+import type { DappRequestView, ReviewView, SentView, TokenCallView, WcInfoView } from "../../../shared/messages";
+import { TOKEN_CALL_SELECTORS, decodeErc20Call, findKnownToken, isUnverifiedToken } from "../../../shared/tokens";
 import { CHAIN_ID, txUrl } from "../../../shared/constants";
-import { decodeErc20Call, findKnownToken } from "../../../shared/tokens";
-import { ACTIVITY_LABELS, classifyCalldata } from "../../../shared/txClassify";
 import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
@@ -176,12 +175,23 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const expired = !!review && secs === 0;
   const funds = review ? fundsNotice(review) : null;
   const preview = tx.data.slice(0, 2 + DATA_PREVIEW_BYTES * 2);
-  const erc20 = isCall ? decodeErc20Call(tx.data) : null;
-  const knownToken = erc20 ? findKnownToken(tx.to) : null;
-  const classified = classifyCalldata({ to: tx.to, valueWei: BigInt(tx.valueWei), data: tx.data });
-  const actionTitle = classified.method && classified.kind !== "contract" ? classified.method : ACTIVITY_LABELS[classified.kind];
+  // E-01: the window shows what the background decoded from the calldata and read from the token contract. A call the
+  // wallet cannot decode is shown as unknown, never with a friendly title taken from its selector alone.
+  // The calldata is also decoded here, so the amount and the addresses stay visible while the fee is checked and when
+  // that check fails (for example when the account cannot pay the fee). The background's view, with balances, replaces it.
+  const tc = review?.tokenCall ?? previewTokenCall(tx, req.account?.address ?? null);
+  const known = tc && tc.kind !== "unknown" ? tc : null;
+  const unknownCall = isCall && (!tc || tc.kind === "unknown");
   const nativeExact = formatUnits(BigInt(tx.valueWei), 18);
-  const tokenAmt = erc20 && knownToken ? (erc20.unlimited ? "Unlimited" : formatUnits(erc20.amount, knownToken.decimals, knownToken.decimals)) : null;
+  const amtText = (raw: string | null, unlimited: boolean) => (unlimited ? "Unlimited" : raw === null ? "?" : known?.decimals !== null && known?.decimals !== undefined ? formatUnits(BigInt(raw), known.decimals, known.decimals) : raw + " raw units");
+  const sym = known ? (known.symbol ?? "tokens") + (known.verified ? "" : " (unverified token)") : "";
+  const allowance = !!known && (known.kind === "approve" || known.kind === "increaseAllowance" || known.kind === "decreaseAllowance" || known.kind === "setApprovalForAll");
+  const moves = !!known && (known.kind === "transfer" || known.kind === "transferFrom");
+  const headline = !known ? null
+    : known.kind === "setApprovalForAll" ? (known.approved ? "All" : "Revoke")
+    : amtText(known.amountRaw, known.unlimited);
+  const eyebrow = !known ? "" : known.kind === "approve" ? "Approve spending" : known.kind === "increaseAllowance" ? "Increase spending allowance" : known.kind === "decreaseAllowance" ? "Reduce spending allowance"
+    : known.kind === "setApprovalForAll" ? (known.approved ? "Approve an operator for all tokens" : "Revoke operator approval") : known.kind === "transferFrom" ? "Transfer from " + (known.fromThisAccount ? "this account" : shortAddress(known.from ?? "")) : "Transfer";
 
   return (
     <div className="approval-layout" data-testid="dapp-tx">
@@ -189,24 +199,34 @@ function TxApproval({ req }: { req: DappRequestView }) {
         <SiteCard req={req} />
 
         <div className="review-amount compact">
-          {erc20 && knownToken && BigInt(tx.valueWei) === 0n ? (
+          {known && BigInt(tx.valueWei) === 0n ? (
             <>
-              <div className="review-token-head"><TokenIcon symbol={knownToken.symbol} size={24} /><span className="eyebrow">{erc20.kind === "approve" ? "Approve spending" : "Transfer"}</span></div>
-              <div className="big-amt" data-testid="dapp-tx-value">{tokenAmt}<span className="unit">{knownToken.symbol}</span></div>
+              <div className="review-token-head"><TokenIcon symbol={known.symbol ?? "Token"} size={24} unverified={!known.verified} /><span className="eyebrow">{eyebrow}</span></div>
+              <div className="big-amt" data-testid="dapp-tx-value">{headline}<span className="unit">{known.kind === "setApprovalForAll" ? (known.symbol ?? "tokens") : sym}</span></div>
               <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
+            </>
+          ) : unknownCall ? (
+            <>
+              <div className="review-token-head"><TokenIcon symbol="QMS" size={24} /><span className="eyebrow">Contract call</span></div>
+              <div className="big-amt" data-testid="dapp-tx-value" data-unknown="true">Unknown<span className="unit">effect</span></div>
+              <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value · this wallet can't tell what this call does</span>
             </>
           ) : (
             <>
-              <div className="review-token-head"><TokenIcon symbol={knownToken ? knownToken.symbol : "QMS"} size={24} /><span className="eyebrow">{isCall ? actionTitle : "Send"}</span></div>
+              <div className="review-token-head"><TokenIcon symbol={known?.symbol ?? "QMS"} size={24} unverified={!!known && !known.verified} /><span className="eyebrow">{known ? eyebrow : isCall ? (loading ? "Checking…" : "Contract call") : "Send"}</span></div>
               <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
-              {erc20 && knownToken && <span className="micro" data-testid="dapp-tx-token">{erc20.kind === "approve" ? "Approves " : "Transfers "}{tokenAmt} {knownToken.symbol}</span>}
+              {known && <span className="micro" data-testid="dapp-tx-token">{eyebrow}: {headline} {sym}</span>}
             </>
           )}
         </div>
 
         <div className="card tight">
-          <div className="row col"><span className="row-k">{knownToken ? knownToken.symbol + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
-          {erc20 && <div className="row col"><span className="row-k">{erc20.kind === "approve" ? "Spender" : "Recipient"}</span><span data-testid="dapp-tx-spender"><AddressBlock address={erc20.target} /></span></div>}
+          <div className="row col"><span className="row-k">{known ? (known.symbol ?? "Token") + " contract" : "To"}</span><span data-testid="dapp-tx-to"><AddressBlock address={tx.to} /></span></div>
+          {known?.kind === "transferFrom" && known.from && <div className="row col"><span className="row-k">Tokens taken from</span><span data-testid="dapp-tx-from"><AddressBlock address={known.from} /></span></div>}
+          {known && <div className="row col"><span className="row-k">{allowance ? (known.kind === "setApprovalForAll" ? "Operator" : "Spender") : "Recipient"}</span><span data-testid="dapp-tx-spender"><AddressBlock address={known.party} /></span></div>}
+          {known && known.balanceRaw !== null && <Row k={known.kind === "transferFrom" && !known.fromThisAccount ? "Holder balance" : "Your balance"} v={amtText(known.balanceRaw, false) + " " + (known.symbol ?? "")} mono />}
+          {known && allowance && known.allowanceRaw !== null && known.kind !== "setApprovalForAll" && <Row k="Allowance now" v={amtText(known.allowanceRaw, BigInt(known.allowanceRaw) >= (1n << 255n)) + " " + (known.symbol ?? "")} mono />}
+          {known && known.kind === "increaseAllowance" && known.allowanceRaw !== null && known.amountRaw !== null && <Row k="Allowance after" v={amtText((BigInt(known.allowanceRaw) + BigInt(known.amountRaw)).toString(), BigInt(known.allowanceRaw) + BigInt(known.amountRaw) >= (1n << 255n)) + " " + (known.symbol ?? "")} mono />}
           {review && (
             <>
               <Row k="Max fee" v={formatUnits(BigInt(review.feeWei), 8) + " QMS"} mono />
@@ -221,11 +241,9 @@ function TxApproval({ req }: { req: DappRequestView }) {
               {isCall && (
                 <>
                   <span className="micro" data-testid="dapp-calldata">
-                    {erc20 && knownToken
-                      ? (erc20.kind === "approve"
-                        ? "Lets " + shortAddress(erc20.target) + " spend up to " + tokenAmt + " " + knownToken.symbol + " (" + tx.selector + ")."
-                        : "Sends " + tokenAmt + " " + knownToken.symbol + " to " + shortAddress(erc20.target) + " (" + tx.selector + ").")
-                      : "Contract call (" + tx.selector + "), " + tx.dataBytes + " bytes."}
+                    {known
+                      ? eyebrow + ": " + headline + " " + sym + " (" + tx.selector + ")."
+                      : "Contract call (" + tx.selector + "), " + tx.dataBytes + " bytes. This wallet can't decode it."}
                   </span>
                   <code className="mono dapp-data">{preview}{preview.length < tx.data.length ? "…" : ""}</code>
                 </>
@@ -235,9 +253,25 @@ function TxApproval({ req }: { req: DappRequestView }) {
         </div>
 
         {/* Critical security warnings stay prominent */}
-        {erc20?.unlimited && (
-          <Notice tone="danger" title="Unlimited token approval" icon="alert">
-            Lets {shortAddress(erc20.target)} spend all of your {knownToken?.symbol ?? "token"} balance. Approve only if you trust this contract.
+        {known && allowance && known.unlimited && (
+          <Notice tone="danger" title={known.kind === "setApprovalForAll" ? "Approval for all tokens" : "Unlimited token approval"} icon="alert">
+            <span data-testid="dapp-unlimited">Lets {shortAddress(known.party)} take {known.kind === "setApprovalForAll" ? "every token" : "all of your " + (known.symbol ?? "token")} from this account, now and later. Approve only if you trust this contract.</span>
+          </Notice>
+        )}
+        {known?.kind === "transferFrom" && !known.fromThisAccount && (
+          <Notice tone="danger" title="Moves another account's tokens" icon="alert">
+            <span data-testid="dapp-foreign-holder">This call moves tokens from {shortAddress(known.from ?? "")}, not from this account. It only works if that holder allowed this account to spend them.</span>
+          </Notice>
+        )}
+        {known && moves && known.balanceRaw !== null && known.amountRaw !== null && BigInt(known.amountRaw) > BigInt(known.balanceRaw) && (
+          <Notice tone="warn" title="More than the balance" icon="alert">This call moves more {known.symbol ?? "tokens"} than the balance, so it will probably fail, but it still uses a one-time key and pays the fee.</Notice>
+        )}
+        {known && !known.verified && (
+          <Notice tone="warn" title="Unverified token" icon="alert">This token contract is not one of the wallet's built-in tokens. Its name and symbol can be copied by anyone. Check the contract address.</Notice>
+        )}
+        {unknownCall && (
+          <Notice tone="danger" title="This wallet can't tell what this call does" icon="alert">
+            <span data-testid="dapp-unknown-call">{tc && tc.kind === "unknown" && tc.tokenCallShaped ? "The call looks like a token approval or transfer, but its data is malformed, so the wallet can't show the amount or the address it affects. " : ""}It may move tokens or QMS, or give someone permission to move them. Read the data under Details, and continue only if you trust this site and know what the call does.</span>
           </Notice>
         )}
         {review?.warnings.lookalike && <Notice tone="danger" title="Look-alike address" icon="alert">{LOOKALIKE_WARNING}</Notice>}
@@ -263,7 +297,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
           </label>
         )}
         <div className="btn-row">
-          <Button variant="ghost" onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => void reject(req.requestId)} data-testid="dapp-reject">Reject</Button>
           {review && !expired
             ? <Button icon="key" busy={busy} disabled={!armed || (needsAck && !ack) || (wc?.verify === "mismatch" && !mismatchAck) || wc?.verify === "scam" || review.insufficient} onClick={confirm} data-testid="dapp-send">Sign & send</Button>
             : <Button variant="soft" icon="refresh" busy={loading} onClick={() => void load()} data-testid="dapp-retry">Check again</Button>}
@@ -272,6 +306,23 @@ function TxApproval({ req }: { req: DappRequestView }) {
       </div>
     </div>
   );
+}
+
+/** Calldata-only view of a token call, used until the background returns balances and allowances. */
+function previewTokenCall(tx: { to: string; data: string }, account: string | null): TokenCallView | null {
+  if (!tx.data || tx.data === "0x" || tx.data.length < 10) return null;
+  const selector = tx.data.slice(0, 10).toLowerCase();
+  const d = decodeErc20Call(tx.data);
+  if (!d) return { kind: "unknown", selector, tokenCallShaped: TOKEN_CALL_SELECTORS.has(selector) };
+  const token = findKnownToken(tx.to);
+  return {
+    kind: d.kind, selector, token: tx.to, symbol: token?.symbol ?? null, decimals: token?.decimals ?? null,
+    verified: !!token && !isUnverifiedToken(tx.to), party: d.target, ...(d.from ? { from: d.from } : {}),
+    fromThisAccount: d.kind !== "transferFrom" || (!!account && d.from!.toLowerCase() === account.toLowerCase()),
+    amountRaw: d.kind === "setApprovalForAll" ? null : d.amount.toString(), unlimited: d.unlimited,
+    ...(d.approved !== undefined ? { approved: d.approved } : {}),
+    balanceRaw: null, allowanceRaw: null,
+  };
 }
 
 function WcProposalApproval({ req }: { req: DappRequestView }) {

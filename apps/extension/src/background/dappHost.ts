@@ -44,6 +44,8 @@ interface Approval {
   topic: string | null;
   /** Runs right before the wallet signs (WalletConnect records the request as answered first). A throw stops the send. */
   beforeSend: (() => Promise<void>) | null;
+  /** E-02: the window closed or the site left while the send was in progress; clean up once the result is delivered. */
+  closeWhenSent: boolean;
 }
 export interface ApprovalOptions { topic?: string; beforeSend?: () => Promise<void> }
 
@@ -122,6 +124,14 @@ export function createDappHost(deps: DappHostDeps) {
   function finish(id: string, outcome: { result: unknown } | { error: ProviderError }, closeWindow = true): boolean {
     const a = approvals.get(id);
     if (!a || a.settled) return false;
+    // E-02: once the user pressed Sign & send, the transaction may already be signed, so nothing may answer the site
+    // "rejected" any more. The window close, the Reject button, the timer, a disconnect and a WalletConnect session end
+    // all wait for the real result, which sendTx then delivers.
+    if (a.sending && "error" in outcome) {
+      a.closeWhenSent = closeWindow || a.closeWhenSent;
+      if (closeWindow) a.windowId = null;
+      return false;
+    }
     clearTimeout(a.timer);
     if ("error" in outcome) a.reject(outcome.error); else a.resolve(outcome.result);
     if (closeWindow) {
@@ -169,18 +179,27 @@ export function createDappHost(deps: DappHostDeps) {
     const createdAt = now();
     const a: Approval = {
       id, kind, source, origin, createdAt, expiresAt: createdAt + APPROVAL_TIMEOUT_MS, tx, wc, windowId: null,
-      timer: setTimeout(() => finish(id, { error: rejected("The request timed out.") }), APPROVAL_TIMEOUT_MS),
-      promise, resolve, reject, reviewId: null, sending: false, settled: false, capKey, topic, beforeSend: opts.beforeSend ?? null,
+      timer: setTimeout(() => onTimeout(id), APPROVAL_TIMEOUT_MS),
+      promise, resolve, reject, reviewId: null, sending: false, settled: false, capKey, topic, beforeSend: opts.beforeSend ?? null, closeWhenSent: false,
     };
     approvals.set(id, a);
     void showWindow(a);
     return promise;
   }
 
+  /** The approval timer. While a send is in progress it waits and checks again instead of rejecting. */
+  function onTimeout(id: string) {
+    const a = approvals.get(id);
+    if (!a || a.settled) return;
+    if (a.sending) { a.timer = setTimeout(() => onTimeout(id), 1_000); return; }
+    finish(id, { error: rejected("The request timed out.") });
+  }
+
   function onWindowRemoved(windowId: number) {
     for (const a of [...approvals.values()]) {
       if (a.windowId !== windowId) continue;
       if (a.settled) approvals.delete(a.id);
+      else if (a.sending) { a.closeWhenSent = true; a.windowId = null; }
       else finish(a.id, { error: rejected() });
     }
   }
@@ -383,16 +402,24 @@ export function createDappHost(deps: DappHostDeps) {
       } catch (e) {
         // Nothing was signed and the review was put back: let the same review be sent again.
         if (isNothingSigned(e) && a.reviewId === null && !a.settled) a.reviewId = reviewId;
+        // K7-02: a close or disconnect during the send was held back. Clear the in-flight flag first, then deliver
+        // the held rejection if the send failed. A window left open keeps the request open so the user can reject it.
+        a.sending = false;
+        if (a.closeWhenSent && !a.settled) finish(a.id, { error: rejected() });
         throw e;
       } finally { a.sending = false; }
       if (sent.txHash) finish(a.id, { result: sent.txHash }, false);
       else {
         finish(a.id, { error: new ProviderError(RPC_ERR.INTERNAL, "Sent, but not confirmed yet. Check Activity in PQ Wallet before trying again.", { userOpHash: sent.userOpHash }) }, false);
       }
+      // E-02: the window was closed (or the site disconnected) during the send: the site already has the real result.
+      if (a.closeWhenSent) { approvals.delete(a.id); clearTimeout(a.timer); }
       return sent;
     },
     async reject(requestId: string): Promise<null> {
       const a = approvals.get(requestId);
+      // E-02: a send in progress cannot be rejected; the window shows its result.
+      if (a?.sending) throw new DappUserError("SENDING", "This transaction is being sent and can no longer be rejected. Check Activity in PQ Wallet.");
       if (a && !a.settled) finish(a.id, { error: rejected() });
       else if (a) { approvals.delete(a.id); if (a.windowId !== null) void chrome.windows.remove(a.windowId).catch(() => undefined); }
       return null;

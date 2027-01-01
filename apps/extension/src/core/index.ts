@@ -60,6 +60,16 @@ export class SettingsChainReader implements CoreChainReader {
     const c = this.c();
     return c.landedUserOps ? c.landedUserOps(account) : missing("landedUserOps");
   }
+  /** E-03: a used leaf counts only with its EntryPoint event; without the method nothing is proven. */
+  leafUseEvidence(...[account, epoch, leaves]: Parameters<NonNullable<CoreChainReader["leafUseEvidence"]>>) {
+    const c = this.c();
+    return c.leafUseEvidence ? c.leafUseEvidence(account, epoch, leaves) : Promise.resolve(leaves.map(() => null));
+  }
+  /** C-03: the account's key read on the main RPC and every fallback. */
+  crossCheckedAccountState(account: Parameters<NonNullable<CoreChainReader["crossCheckedAccountState"]>>[0]) {
+    const c = this.c();
+    return c.crossCheckedAccountState ? c.crossCheckedAccountState(account) : missing("crossCheckedAccountState");
+  }
   /** R5: block height and chain-wide inclusions, so the core can tell a censoring bundler from a stalled chain. */
   blockNumber() { const c = this.c(); return c.blockNumber ? c.blockNumber() : missing("blockNumber"); }
   userOpsLandedSince(fromBlock: bigint) { const c = this.c(); return c.userOpsLandedSince ? c.userOpsLandedSince(fromBlock) : missing("userOpsLandedSince"); }

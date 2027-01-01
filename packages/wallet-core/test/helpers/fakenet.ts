@@ -61,6 +61,17 @@ export class FakeNet implements ChainReader, BundlerClient {
     return leaves.map((q) => (this.nonces.get(getAddress(a) + ":" + nonceKey(epoch, q)) ?? 0n) > 0n);
   }
 
+  /** E-03: like RpcChainReader, a used leaf counts only with a UserOperationEvent of this account on that leaf. */
+  async leafUseEvidence(a: Address, epoch: bigint, leaves: number[]): Promise<(Hex | null)[]> {
+    const used = await this.leafUsage(a, epoch, leaves);
+    return leaves.map((q, i) => {
+      if (!used[i]) return null;
+      const l = this.landed.find((x) => x.sender === getAddress(a) && x.nonce >> 96n === epoch && ((x.nonce >> 64n) & 0xffffffffn) === BigInt(q));
+      return l ? l.userOpHash : null;
+    });
+  }
+
+
   async entryPointUserOpHash(p: PackedUserOperation): Promise<Hex> {
     this.up();
     const op: UserOperationV07 = {

@@ -107,6 +107,8 @@ export interface SwapQuoteView {
   allowanceRaw: string | null;
   noLiquidity: boolean;
   problem: string | null;
+  /** E-04: how much worse this trade's rate is than a tiny trade on the same route (basis points); null when unknown. */
+  priceImpactBps: number | null;
 }
 export interface SwapReviewView {
   swapReviewId: string;
@@ -132,6 +134,8 @@ export interface SwapReviewView {
   nextLeaf: number;
   expiresAt: number;
   deploysAccount: boolean;
+  /** E-04: price impact in basis points (null when unknown). From 1000 the review needs a separate confirmation. */
+  priceImpactBps: number | null;
 }
 export interface SwapSentView {
   txHash: string | null;
@@ -166,7 +170,23 @@ export interface ReviewView {
   tokenCapWarning?: string;
   /** lookalike: not a known address, but its first and last characters match one this wallet sent to or owns (address poisoning). */
   warnings: { newRecipient: boolean; contract: boolean; self: boolean; lookalike: boolean };
+  /** E-01: present for any call with data. kind "unknown": the wallet cannot tell what the call does. */
+  tokenCall?: TokenCallView;
 }
+export type TokenCallView =
+  | { kind: "unknown"; selector: string; tokenCallShaped: boolean }
+  | {
+    kind: "approve" | "transfer" | "transferFrom" | "increaseAllowance" | "decreaseAllowance" | "setApprovalForAll";
+    selector: string; token: string; symbol: string | null; decimals: number | null; verified: boolean;
+    /** Spender, recipient or operator. */
+    party: string;
+    /** transferFrom: the holder the tokens come from. */
+    from?: string;
+    fromThisAccount: boolean;
+    amountRaw: string | null; unlimited: boolean; approved?: boolean;
+    /** The holder's balance of this token, and (allowance calls) the party's current allowance; null when unreadable. */
+    balanceRaw: string | null; allowanceRaw: string | null;
+  };
 export type SendStatus = "included" | "reverted" | "pending";
 export interface SentView {
   txHash: string | null; userOpHash: string; leaf: number; status: SendStatus; deployedAccount: boolean;

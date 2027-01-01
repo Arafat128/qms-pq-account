@@ -25,8 +25,8 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     const { net, w, a } = await fresh();
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(q.deploysAccount).toBe(true);
-    expect([q.verificationGasLimit, q.callGasLimit, q.preVerificationGas]).toEqual([6_149_682n, 38_376n, 101_954n]);
-    expect(q.totalGas).toBe(6_290_012n);
+    expect([q.verificationGasLimit, q.callGasLimit, q.preVerificationGas]).toEqual([6_149_682n, 28_376n, 92_686n]);
+    expect(q.totalGas).toBe(6_270_744n);
     const r = await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     expect(r).toMatchObject({ status: "included", deployedAccount: true });
     const op = net.sent.at(-1)!;
@@ -63,17 +63,17 @@ describe("per-UserOp gas cap aligned with the bundler's 7M limit", () => {
     expect(err.message).toMatch(/insufficient funds/);
     expect(net.sent.length).toBe(0);
     expect((await w.getLeafStatus(a.id)).used).toBe(0);
-    funds = 6_290_012n * 1_000_000_000n + 1n; // exactly the prefund at the fake 1 gwei fee, plus the 1 wei value
+    funds = 6_270_744n * 1_000_000_000n + 1n; // exactly the prefund at the fake 1 gwei fee, plus the 1 wei value
     expect((await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n })).status).toBe("included");
     const { w: w2, a: a2, net: net2 } = await fresh();
-    (net2 as any).accountFunds = async () => ({ balance: 6_290_012n * 1_000_000_000n, deposit: 0n }); // one wei short of prefund + value
+    (net2 as any).accountFunds = async () => ({ balance: 6_270_744n * 1_000_000_000n, deposit: 0n }); // one wei short of prefund + value
     expect(await code(w2.buildAndSend({ accountId: a2.id, to: RECIPIENT, valueWei: 1n }))).toBe("INSUFFICIENT_FUNDS");
     expect(net2.sent.length).toBe(0);
   });
 });
 
-describe("tight cancel path unchanged", () => {
-  it("still builds cancels with 320k / 60k / 60k and never asks the bundler for an estimate", async () => {
+describe("cancel gas comes from the bundler estimate", () => {
+  it("estimates a cancel, adds the margin, and clamps preVerificationGas to the shared minimum", async () => {
     const { net, w, a } = await fresh({ callGasLimit: 50_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n });
     await w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
     await w.planRotation(a.id);
@@ -88,8 +88,8 @@ describe("tight cancel path unchanged", () => {
     net.estimate = async () => { estimates++; return orig(); };
     const res = await w.cancelRotation(a.id).catch((e) => e);
     const last = net.sent.at(-1)!;
-    expect(estimates).toBe(0);
+    expect(estimates).toBeGreaterThan(0);
     expect((res as any).status ?? (res as any).code).toBe("included");
-    expect([last.verificationGasLimit, last.callGasLimit, last.preVerificationGas]).toEqual([320_000n, 60_000n, 60_000n]);
+    expect([last.verificationGasLimit, last.callGasLimit, last.preVerificationGas]).toEqual([480_000n, 60_000n, 90_005n]);
   });
 });

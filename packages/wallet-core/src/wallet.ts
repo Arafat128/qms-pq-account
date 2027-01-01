@@ -11,8 +11,33 @@ import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJ
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
   ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
+import { USEROP_GAS, defaultGas, marginedGas, type GasKind } from "./useropGas.ts";
+
+/** Which shared-config default applies to an ordinary call. Approve and swap are recognised by the inner selector. */
+function callKind(callData: string): GasKind {
+  const d = callData.toLowerCase();
+  if (d.includes("095ea7b3")) return "approve";
+  if (d.includes("38ed1739")) return "swap";
+  return "send";
+}
+
+/** The shared fallback before the ceiling clamp, so a clamp that cuts it can be refused. */
+function rawDefaultGas(kind: GasKind) {
+  const d = USEROP_GAS.defaults[kind];
+  return { verificationGasLimit: BigInt(d.verificationGas), callGasLimit: BigInt(d.callGas), preVerificationGas: BigInt(d.preVerificationGas) };
+}
+
+/** Measured gas for this operation kind, from the shared config. */
+function measuredFloor(kind: GasKind) {
+  const m = USEROP_GAS.measured[kind];
+  return { verificationGasLimit: BigInt(m.verificationGas), callGasLimit: BigInt(m.callGas), preVerificationGas: BigInt(m.preVerificationGas) };
+}
+
+function below(name: string, got: bigint, need: bigint): string | null {
+  return got < need ? name + " " + got + " is below " + need : null;
+}
 import { KDF_DEFAULT, openWithPass, type KdfProgress, parseEnvelope, sealData, sealNew, serializeEnvelope, validateKdf, type Envelope, type EnvelopeMeta, type KdfParams } from "./envelope.ts";
 import { BundlerRejection, BundlerUncertain, CoreError, WalletError, fail, markNothingSigned, type CoreErrorCode } from "./errors.ts";
 import { CONFLICT, LeafStore, UNPROVEN, type LeafState } from "./leafstate.ts";
@@ -25,6 +50,23 @@ import { isUnsigned, loadRotationOps, mergeRotationOps, putRotationOp, rotationO
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
 import { BACKUP_FORMAT, decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
+
+const UPDATE_WALLET = "Update PQ Wallet to v1.2.1";
+
+/** Bundler refusals that mean this signed rotation op cannot land until the wallet is updated. */
+function rotationUpdateReject(message: string): boolean {
+  return /PQ Wallet v1\.2\.1/i.test(message)
+    || (/preVerificationGas/i.test(message) && /(not enough|below the minimum|underpriced|too low)/i.test(message));
+}
+
+function isRotationCall(callData: string): boolean {
+  const d = callData.toLowerCase();
+  return d.startsWith("0x15aaf972") || d.startsWith("0x44100591");
+}
+
+function updateRotationError(why: string): never {
+  throw new CoreError("BUNDLER", UPDATE_WALLET + ". The bundler rejected this key-rotation step (" + why + "). No new one-time key was used.");
+}
 
 export interface WalletCoreOptions {
   storage: StorageAdapter;
@@ -148,7 +190,15 @@ export interface LeafUsageReport {
   warnings: string[];
 }
 
-export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
+export interface SendRequest {
+  accountId: string; to: string; valueWei: bigint | string | number; data?: Hex;
+  /**
+   * E-05: the highest maxFeePerGas and maxPriorityFeePerGas (wei) the user reviewed. If the bundler's price at signing
+   * time is above either, nothing is signed (FEE_CHANGED). Absent: no reviewed ceiling (library callers).
+   */
+  maxFeePerGasWei?: bigint | string | number;
+  maxPriorityFeePerGasWei?: bigint | string | number;
+}
 
 export interface SendResult {
   userOpHash: Hex; leaf: number; epoch: number; status: "included" | "reverted" | "pending";
@@ -374,6 +424,19 @@ function randomSkip(span: number, base: number): number {
   return randomBelow(Math.min(span, Math.max(1, NORMAL_LEAVES - base + 1)));
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
+/** E-05: the reviewed fee ceiling of one send. */
+interface FeeCap { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+function feeCapOf(req: SendRequest): FeeCap | undefined {
+  if (req.maxFeePerGasWei === undefined && req.maxPriorityFeePerGasWei === undefined) return undefined;
+  const read = (v: bigint | string | number | undefined, what: string) => {
+    if (v === undefined) return (1n << 256n) - 1n;
+    let b: bigint;
+    try { b = BigInt(v); } catch { return fail("INVALID_INPUT", what + " must be an integer"); }
+    if (b <= 0n) fail("INVALID_INPUT", what + " must be positive");
+    return b;
+  };
+  return { maxFeePerGas: read(req.maxFeePerGasWei, "maxFeePerGasWei"), maxPriorityFeePerGas: read(req.maxPriorityFeePerGasWei, "maxPriorityFeePerGasWei") };
+}
 /** R5: per-send censorship escalation state (submitAndWait). */
 interface CensorState { since: bigint | null; polls: number; sincePoll: number; tried: Set<number>; selfTried: boolean; done: boolean; notes: string[] }
 
@@ -414,10 +477,15 @@ function setStatuses(keys: KeyRecord[], active: KeyRecord): void {
     else if (k === following[0]) k.status = "pending";
     else {
       k.status = "retired";
-      if (!following.includes(k)) { zeroize(k.seed); k.seed = null; }
+      // C-03: a key older than the active one keeps its seed until the new key is confirmed (eraseConfirmedRetirements).
+      // Every other key that cannot sign again is wiped now, as before.
+      if (!following.includes(k) && k.epoch >= active.epoch) { zeroize(k.seed); k.seed = null; }
     }
   }
 }
+
+/** C-03: what the wallet saw when it retired a key, kept in the encrypted vault until the seed is erased. */
+interface RetirementHold { epoch: number; root: Hex; block: string | null; at: number }
 
 export class WalletCore {
   private readonly storage: StorageAdapter;
@@ -826,6 +894,17 @@ export class WalletCore {
     if (l.status !== "ok") att.gaps.push("leaf records: " + l.detail);
     // Integration: complete evidence of foreign use (a used leaf whose event is not ours, wherever it sits) pauses
     // ordinary sends at once. Leaves the owner already acknowledged stay acknowledged.
+    // R-04: a used slot with no EntryPoint event is not proof that someone else signed. Report it as unverified and do
+    // not pause ordinary sends. A foreign flag still requires the event.
+    if (att.foreign.length) {
+      const proven = await this.provenLeafSet(a.address, k.epoch, att.foreign);
+      const unproven = att.foreign.filter((q) => !proven.has(q));
+      if (unproven.length) {
+        att.foreign = att.foreign.filter((q) => proven.has(q));
+        att.unverified = [...new Set([...att.unverified, ...unproven])].sort((x, y) => x - y);
+        att.gaps.push("no transaction on chain shows key slot " + unproven.join(", ") + " used");
+      }
+    }
     if (att.foreign.length) {
       const acked = new Set((await this.readForeign(a.address, k.epoch)).acked);
       const fresh = att.foreign.filter((q) => !acked.has(q));
@@ -887,6 +966,63 @@ export class WalletCore {
     return r.used;
   }
 
+  /**
+   * E-03: true only when every listed leaf is shown used by an EntryPoint UserOperationEvent of this account and key.
+   * A reader that cannot give that evidence, or a failed read, proves nothing.
+   */
+  /** Leaves whose use an EntryPoint event shows. A missing or failed evidence read proves none of them. */
+  private async provenLeafSet(address: Address, epoch: number, leaves: number[]): Promise<Set<number>> {
+    if (!leaves.length || !this.chain.leafUseEvidence) return new Set();
+    try {
+      const ev = await this.chain.leafUseEvidence(address, BigInt(epoch), leaves);
+      return new Set(leaves.filter((_, i) => typeof ev[i] === "string" && /^0x[0-9a-f]{64}$/.test(ev[i]!)));
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      return new Set();
+    }
+  }
+
+  private async usageProven(address: Address, epoch: number, leaves: number[]): Promise<boolean> {
+    if (!leaves.length) return true;
+    if (!this.chain.leafUseEvidence) return false;
+    try {
+      const ev = await this.chain.leafUseEvidence(address, BigInt(epoch), leaves);
+      return ev.length === leaves.length && ev.every((h) => typeof h === "string" && /^0x[0-9a-f]{64}$/.test(h));
+    } catch (e) {
+      if (e instanceof CoreError && e.code === "LOCKED") throw e;
+      return false;
+    }
+  }
+
+  /**
+   * R-01 / R-02: a restore or a leaf-record recovery may move the counter only when a large usage report is backed by
+   * EntryPoint events. A small unproven report (8 slots or fewer) is still applied, as on the send path.
+   */
+  private async assertChainJumpProven(address: Address, epoch: number, usage: boolean[], next: number): Promise<void> {
+    const maxUsed = normalMaxUsed(usage);
+    if (maxUsed < next) return;
+    if (maxUsed - next + 1 <= UNPROVEN_JUMP_LIMIT) return;
+    const claimed = usage.flatMap((u, q) => (u && q >= next && q < NORMAL_LEAVES ? [q] : []));
+    if (await this.usageProven(address, epoch, claimed)) return;
+    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it. Nothing was changed. Try again later, or add a backup RPC in Settings.");
+  }
+
+  /**
+   * E-03: before an ordinary send, a chain report that leaves at or above the counter were used must be backed by
+   * events when acting on it would skip more than UNPROVEN_JUMP_LIMIT leaves. Otherwise nothing is signed and the
+   * counter stays where it is. The pre-sign guard still refuses to sign any leaf the chain reports used.
+   */
+  private async assertUsageProven(a: AccountRecord, key: KeyRecord, next: number): Promise<void> {
+    const usage = await this.scanUsage(a.address, key.epoch);
+    const maxUsed = normalMaxUsed(usage);
+    if (maxUsed < next) return;
+    // Only the reported use itself counts: the safety margin and recovery gap added on top are not part of the claim.
+    if (maxUsed - next + 1 <= UNPROVEN_JUMP_LIMIT) return;
+    const claimed = usage.flatMap((u, q) => (u && q >= next && q < NORMAL_LEAVES ? [q] : []));
+    if (await this.usageProven(a.address, key.epoch, claimed)) return;
+    fail("CHAIN_UNCONFIRMED", "the network reports key slots " + claimed[0] + "-" + claimed[claimed.length - 1] + " of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings. Do not use Recover from chain for this: it cannot prove those slots either.");
+  }
+
   private async scanUsage(address: Address, epoch: number): Promise<boolean[]> {
     const all = Array.from({ length: TOTAL_LEAVES }, (_, q) => q);
     const used = await this.scanUsageOf(address, epoch, all);
@@ -934,12 +1070,23 @@ export class WalletCore {
     let target: number | null = null;
     // Unmined-signature gap: a rollback means local records were lost or replaced, so ops signed but not mined may be
     // invisible; skip RECOVERY_LEAF_GAP past the highest ordinary leaf seen.
-    if (maxUsed >= l.state!.next) target = Math.max(maxUsed + 1 + this.margin, this.highestOrdinarySeen(usage, l.state!.next, await this.storedBindings(root, k.epoch, a.address)) + 1 + RECOVERY_LEAF_GAP);
+    if (maxUsed >= l.state!.next) {
+      target = Math.max(maxUsed + 1 + this.margin, this.highestOrdinarySeen(usage, l.state!.next, await this.storedBindings(root, k.epoch, a.address)) + 1 + RECOVERY_LEAF_GAP);
+      // E-03: a large jump needs proof that those leaves were really used. Without it the state is left as it is, and
+      // the next ordinary send refuses (assertUsageProven) instead of skipping most of the key on one RPC's word.
+      const claimed = usage.flatMap((u, q) => (u && q >= l.state!.next && q < NORMAL_LEAVES ? [q] : []));
+      if (maxUsed - l.state!.next + 1 > UNPROVEN_JUMP_LIMIT && !(await this.usageProven(a.address, k.epoch, claimed))) target = null;
+    }
     if (target !== null) target = this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage);
     // R5 review: every stored signed or write-ahead op binds its leaf, even if the journal lost that binding.
     const extra = this.unboundStored(await this.storedBindings(root, k.epoch, a.address), l.state!.signed);
     const st = target === null && !Object.keys(extra).length ? l.state! : await s.leaves.fastForward(root, k.epoch, target ?? 0, extra);
-    await this.flagForeign(a.address, k.epoch, usage, st.signed);
+    // E-03: leaves whose reported use no event backs up are not flagged here; the next ordinary send refuses
+    // (assertUsageProven) until the report is proven or withdrawn.
+    const claimedNow = usage.flatMap((u, q) => (u && q >= l.state!.next && q < NORMAL_LEAVES ? [q] : []));
+    const unproven = target === null && claimedNow.length > 0 && !(await this.usageProven(a.address, k.epoch, claimedNow));
+    if (!unproven) await this.flagForeign(a.address, k.epoch, usage, st.signed);
+    if (unproven) return st;
     s.synced.add(root);
     return st;
   }
@@ -1012,6 +1159,8 @@ export class WalletCore {
         const l = await s.leaves.load(root);
         if (l.status === "ok") continue;
         const usage = await this.scanUsage(a.address, k.epoch);
+        // R-02: recovery must not jump the counter on a usage report that no event backs up.
+        await this.assertChainJumpProven(a.address, k.epoch, usage, l.state?.next ?? 0);
         const stored = await this.storedBindings(root, k.epoch, a.address);
         const merge: Record<string, string> = { ...this.unboundStored(stored, l.state?.signed ?? {}) };
         let blocked: number[] = [];
@@ -1269,8 +1418,9 @@ export class WalletCore {
     await this.checkChain();
     const cs = await this.chain.accountState(a.address);
     const normalCapWei = this.normalCapWei(cs), rotationCapWei = this.rotationCapWei(cs);
-    const cancelGas = CANCEL_VERIFICATION_GAS + CANCEL_CALL_GAS + CANCEL_PREVERIFICATION_GAS;
-    const proposeGas = VERIFICATION_GAS_PROPOSE + PROPOSE_CALL_GAS + PROPOSE_PREVERIFICATION_GAS;
+    const cancelLimits = defaultGas("cancel"), proposeLimits = defaultGas("propose");
+    const cancelGas = cancelLimits.verificationGasLimit + cancelLimits.callGasLimit + cancelLimits.preVerificationGas;
+    const proposeGas = proposeLimits.verificationGasLimit + proposeLimits.callGasLimit + proposeLimits.preVerificationGas;
     return {
       normalCapWei, rotationCapWei, onChainRotationCap: cs.rotationGasCostCapWei !== null && cs.rotationGasCostCapWei !== undefined,
       cancelGas, proposeGas, cancelMaxFeePerGas: rotationCapWei / cancelGas, proposeMaxFeePerGas: rotationCapWei / proposeGas,
@@ -1295,15 +1445,89 @@ export class WalletCore {
       if (active.epoch !== 0) fail("KEY_MISMATCH", "account is not deployed but the wallet's active key is not its initial key");
       return { key: active, cs };
     }
-    if (eqHex(cs.root, active.root) && eqHex(cs.I, active.I) && cs.epoch === BigInt(active.epoch)) return { key: active, cs };
+    if (eqHex(cs.root, active.root) && eqHex(cs.I, active.I) && cs.epoch === BigInt(active.epoch)) {
+      await this.eraseConfirmedRetirements(a, cs);
+      return { key: active, cs };
+    }
     const next = a.keys.find((k) => k.seed && eqHex(cs.root, k.root) && eqHex(cs.I, k.I) && cs.epoch === BigInt(k.epoch));
     if (next && next.epoch > active.epoch) {
+      // C-03: act on the new key (the chain accepts nothing else), but keep the old key's seed until the change is
+      // confirmed, so one false or reorganised answer cannot erase the key the chain still trusts.
+      const held = a.keys.filter((k) => k.seed && k.epoch < next.epoch);
       setStatuses(a.keys, next);
       for (const k of a.keys) if (!k.seed) { const t = this.session().trees.get(rootKey(k)); if (t) { zeroize(t.nodes); this.session().trees.delete(rootKey(k)); } }
+      const block = this.chain.blockNumber ? await this.chain.blockNumber().then((b) => b.toString(), () => null) : null;
+      const seenAt = await this.chain.latestTimestamp().catch(() => Math.floor(Date.now() / 1000));
+      const addr = a.address.toLowerCase();
+      const list = (this.session().data.retirements ??= {});
+      const keep = (list[addr] ?? []).filter((h) => !held.some((k) => k.epoch === h.epoch && eqHex(k.root, h.root)));
+      list[addr] = [...keep, ...held.map((k) => ({ epoch: k.epoch, root: k.root, block, at: seenAt }))];
+      await this.persistVault();
+      return { key: next, cs };
+    }
+    if (next && next.status === "retired" && next.epoch < active.epoch) {
+      // C-03: the chain trusts an older key again (a reorganised or false earlier answer). Its seed was kept, so go back.
+      setStatuses(a.keys, next);
+      const list = this.session().data.retirements?.[a.address.toLowerCase()];
+      if (list) this.session().data.retirements![a.address.toLowerCase()] = list.filter((h) => h.epoch >= next.epoch);
       await this.persistVault();
       return { key: next, cs };
     }
     return fail("KEY_MISMATCH", "the account's on-chain key (epoch " + cs.epoch + ") is not one this wallet holds; refusing to sign");
+  }
+
+  /**
+   * C-03: erase the seeds of retired keys once the active key has been the chain's key for RETIRE_CONFIRM_BLOCKS blocks
+   * (RETIRE_CONFIRM_BLOCKS_SINGLE_RPC without a fallback RPC) and, with fallback RPCs, every one of them shows the same
+   * key. Until then the seeds stay, sealed in the vault, so a reorg or a false answer can be undone. Never throws for a
+   * failed read: an unconfirmed retirement simply waits.
+   */
+  private async eraseConfirmedRetirements(a: AccountRecord, cs: AccountChainState): Promise<void> {
+    const s = this.session();
+    const addr = a.address.toLowerCase();
+    const held = a.keys.filter((k) => k.status === "retired" && k.seed && k.epoch < (a.keys.find((x) => x.status === "active")?.epoch ?? 0));
+    if (!held.length) { if (s.data.retirements?.[addr]) { delete s.data.retirements[addr]; await this.persistVault(); } return; }
+    const list = (s.data.retirements ??= {});
+    let holds = list[addr] ?? [];
+    const head = this.chain.blockNumber ? await this.chain.blockNumber().catch(() => null) : null;
+    const chainTime = await this.chain.latestTimestamp().catch(() => null);
+    // A vault from before this record existed, or a hold lost some other way: start the wait now.
+    const missing = held.filter((k) => !holds.some((h) => h.epoch === k.epoch && eqHex(h.root, k.root)));
+    if (missing.length) {
+      holds = [...holds, ...missing.map((k) => ({ epoch: k.epoch, root: k.root, block: head === null ? null : head.toString(), at: chainTime ?? Math.floor(Date.now() / 1000) }))];
+      list[addr] = holds;
+      await this.persistVault();
+      return;
+    }
+    // R-03: the extension's reader always has crossCheckedAccountState. With no fallback RPC it returns one answer
+    // (checked === 1). That is the single-RPC case: the longer wait, then a second agreeing read. The short wait and
+    // the cross-check apply only when a second RPC actually answered.
+    const cross = this.chain.crossCheckedAccountState ? await this.chain.crossCheckedAccountState(a.address).catch(() => null) : null;
+    const multi = !!cross && cross.checked >= 2;
+    const need = BigInt(multi ? RETIRE_CONFIRM_BLOCKS : RETIRE_CONFIRM_BLOCKS_SINGLE_RPC);
+    // Depth in blocks when the reader reports the head; otherwise the chain clock must have moved as far (QMS Testnet 2
+    // blocks take about 1-2 s, so one second per block is the shorter, conservative reading of the same wait).
+    const ripe = held.filter((k) => {
+      const h = holds.find((x) => x.epoch === k.epoch && eqHex(x.root, k.root))!;
+      if (head !== null && h.block !== null) return head - BigInt(h.block) >= need;
+      return chainTime !== null && BigInt(chainTime - h.at) >= need;
+    });
+    if (!ripe.length) return;
+    if (multi) {
+      if (!cross || cross.disagreements.length) return;
+      if (!cross.states.every((st) => st.deployed && st.epoch === cs.epoch && eqHex(st.root, cs.root) && eqHex(st.I, cs.I))) return;
+    } else {
+      // One RPC: read again and require the same answer before erasing anything.
+      const again = await this.chain.accountState(a.address).catch(() => null);
+      if (!again || !again.deployed || again.epoch !== cs.epoch || !eqHex(again.root, cs.root)) return;
+    }
+    for (const k of ripe) {
+      zeroize(k.seed); k.seed = null;
+      const t = s.trees.get(rootKey(k)); if (t) { zeroize(t.nodes); s.trees.delete(rootKey(k)); }
+    }
+    const left = holds.filter((h) => !ripe.some((k) => k.epoch === h.epoch && eqHex(k.root, h.root)));
+    if (left.length) list[addr] = left; else delete list[addr];
+    await this.persistVault();
   }
 
   private tree(k: KeyRecord): LmsTree {
@@ -1357,7 +1581,7 @@ export class WalletCore {
   /** Signs and sends one call from the account, then waits for the receipt (status "pending" if it times out). */
   async buildAndSend(req: SendRequest): Promise<SendResult> {
     const { a, callData, to, value } = this.validateCall(req);
-    return this.sendCall(a, callData, "normal", { to, value });
+    return this.sendCall(a, callData, "normal", { to, value }, false, feeCapOf(req));
   }
 
   /**
@@ -1488,41 +1712,34 @@ export class WalletCore {
     const maxPriorityFeePerGas = fee(price?.maxPriorityFeePerGas, "maxPriorityFeePerGas");
     if (maxFeePerGas <= 0n) fail("ZERO_FEE", "bundler quoted maxFeePerGas " + maxFeePerGas + "; the account rejects zero-fee UserOps, nothing was signed");
     if (maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > maxFeePerGas) fail("BUNDLER", "bundler gas price is inconsistent");
+    const gasKind: GasKind = deploy ? "sendDeploy" : mode === "propose" ? "propose" : mode === "cancel" ? "cancel" : mode === "finalize" ? "finalize" : callKind(callData);
     const draft: UserOperationV07 = {
       sender: a.address, nonce: nonceForLeaf(epoch, st.next), callData,
       ...(deploy ? { factory: a.factory, factoryData: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [initial.I, initial.root, BigInt(a.dailyLimit), BigInt(a.salt)] }) } : {}),
       callGasLimit: 200_000n, verificationGasLimit: deploy ? VERIFICATION_GAS_WITH_DEPLOY : mode === "propose" ? VERIFICATION_GAS_PROPOSE : VERIFICATION_GAS_DEPLOYED, preVerificationGas: 100_000n,
       maxFeePerGas, maxPriorityFeePerGas, signature: dummySignature(st.next),
     };
-    if (mode === "cancel") {
-      // N-02: tight fixed limits, so a cancel still fits when the account's gas cost cap was lowered to its 0.001 QMS floor.
-      draft.verificationGasLimit = CANCEL_VERIFICATION_GAS;
-      draft.callGasLimit = CANCEL_CALL_GAS;
-      draft.preVerificationGas = CANCEL_PREVERIFICATION_GAS;
-    } else if (mode === "propose") {
-      // R4-02: PQAccountV2.2 records a proposal in validation only after the LMS signature verifies, so a gas estimate
-      // with the dummy signature always reverts (RotationNotRecorded, 0x4bd042b4). Use fixed limits, as cancels do.
-      draft.verificationGasLimit = VERIFICATION_GAS_PROPOSE;
-      draft.callGasLimit = PROPOSE_CALL_GAS;
-      draft.preVerificationGas = PROPOSE_PREVERIFICATION_GAS;
-    } else {
-      // A bundler can answer the estimate with HTTP 5xx when its own simulation call to the RPC failed (Alto 0.0.21:
-      // "could not parse simulate validation result"), or with 502/503/504/timeout while a Free-plan host wakes up.
-      // Nothing is signed during estimation, so retry safely before failing.
-      const est = await retryPreSignBundler(() => this.bundler.estimate(draft), true);
-      const base = {
-        callGasLimit: est.callGasLimit,
-        preVerificationGas: est.preVerificationGas,
-        verificationGasLimit: deploy ? (est.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY ? est.verificationGasLimit : VERIFICATION_GAS_WITH_DEPLOY)
-          // A finalize is signed by the pending key and fails if its verification gas is short, which wastes a leaf
-          // of that key: it takes the bundler's estimate when that is above the fixed floor.
-          : mode === "finalize" && est.verificationGasLimit > draft.verificationGasLimit ? est.verificationGasLimit : draft.verificationGasLimit,
-      };
-      const margined = {
-        callGasLimit: (est.callGasLimit * 12n) / 10n + 10_000n,
-        preVerificationGas: (est.preVerificationGas * 11n) / 10n,
-        verificationGasLimit: deploy || mode === "finalize" ? ((est.verificationGasLimit * 12n) / 10n > base.verificationGasLimit ? (est.verificationGasLimit * 12n) / 10n : base.verificationGasLimit) : draft.verificationGasLimit,
-      };
+    {
+      // Estimate every UserOp type. A propose estimate reverts with the dummy signature (the proposal is recorded only
+      // after the real signature verifies), so a failed estimate falls back to the measured default in the shared config.
+      // Nothing is signed during estimation, so a bundler error is retried before the fallback.
+      let est: { callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint } | null = null;
+      try { est = await retryPreSignBundler(() => this.bundler.estimate(draft), true); }
+      catch (e) {
+        // A simulation revert (a propose with the dummy signature) falls back to the measured default.
+        // A bundler that is down or refuses the estimate still fails before anything is signed.
+        const msg = e instanceof Error ? e.message : String(e);
+        if ((mode === "propose" || mode === "cancel") && rotationUpdateReject(msg)) updateRotationError(msg);
+        if (!/0x4bd042b4|RotationNotRecorded/i.test(msg)) throw e;
+        est = null;
+      }
+      const chosenGas = est ? marginedGas(gasKind, est) : defaultGas(gasKind);
+      const fallback = rawDefaultGas(gasKind);
+      // R-09: the floor a propose or cancel must not be signed under. An estimate that the ceiling would cut, or a
+      // fallback the ceiling would cut, is refused before signing so the one-time leaf is not spent on an op that fails.
+      const required = est ?? fallback;
+      const base = est ?? { callGasLimit: chosenGas.callGasLimit, verificationGasLimit: chosenGas.verificationGasLimit, preVerificationGas: chosenGas.preVerificationGas };
+      const margined = chosenGas;
       // The cap mirrors the bundler's own per-UserOp limit. If only the safety margins push the op over it while the
       // unmargined estimate fits, shrink the margins (never below the estimate) instead of refusing a valid op.
       // A-01: shrink the verificationGasLimit margin first and keep the callGasLimit and preVerificationGas margins,
@@ -1556,7 +1773,48 @@ export class WalletCore {
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
-      if (mode === "finalize") {
+      // K7-01: a successful but tiny estimate is not a safe limit. Raise each field to the measured need for this
+      // operation kind. The shared minimums alone sit below those measurements.
+      if (gasKind === "sendDeploy") {
+        // K7-03: deployment keeps the fixed 4.5M verification floor. Call and preVerification stay at least the
+        // shared minimums, including after margins are shrunk toward a low estimate.
+        if (draft.verificationGasLimit < VERIFICATION_GAS_WITH_DEPLOY) draft.verificationGasLimit = VERIFICATION_GAS_WITH_DEPLOY;
+        const min = USEROP_GAS.minimums;
+        if (draft.callGasLimit < BigInt(min.callGas)) draft.callGasLimit = BigInt(min.callGas);
+        if (draft.preVerificationGas < BigInt(min.preVerificationGas)) draft.preVerificationGas = BigInt(min.preVerificationGas);
+      } else {
+        const floor = measuredFloor(gasKind);
+        if (draft.verificationGasLimit < floor.verificationGasLimit) draft.verificationGasLimit = floor.verificationGasLimit;
+        if (draft.callGasLimit < floor.callGasLimit) draft.callGasLimit = floor.callGasLimit;
+        if (draft.preVerificationGas < floor.preVerificationGas) draft.preVerificationGas = floor.preVerificationGas;
+      }
+      if (mode === "propose" || mode === "cancel" || mode === "finalize") {
+        const over = (name: string, got: bigint, max: bigint) => got > max ? name + " " + got + " is above the ceiling " + max : null;
+        const bad = [over("verificationGasLimit", draft.verificationGasLimit, ROTATION_MAX_VERIFICATION_GAS), over("callGasLimit", draft.callGasLimit, ROTATION_MAX_CALL_GAS),
+          over("preVerificationGas", draft.preVerificationGas, ROTATION_MAX_PREVERIFICATION_GAS)].filter(Boolean);
+        if (bad.length) fail("GAS_LIMIT", "a " + mode + " would exceed the rotation gas ceilings (" + bad.join("; ") + "); nothing was signed, so no one-time key was used.");
+      }
+      if (mode === "propose" || mode === "cancel") {
+        // R-09 / K7-01: compare against the measured floor, and also against a higher estimate or fallback, so a
+        // ceiling cannot cut the signed gas below what this operation needs.
+        const floor = measuredFloor(gasKind);
+        const need = {
+          verificationGasLimit: required.verificationGasLimit > floor.verificationGasLimit ? required.verificationGasLimit : floor.verificationGasLimit,
+          callGasLimit: required.callGasLimit > floor.callGasLimit ? required.callGasLimit : floor.callGasLimit,
+          preVerificationGas: required.preVerificationGas > floor.preVerificationGas ? required.preVerificationGas : floor.preVerificationGas,
+        };
+        const short = [
+          below("verificationGasLimit", draft.verificationGasLimit, need.verificationGasLimit),
+          below("callGasLimit", draft.callGasLimit, need.callGasLimit),
+          below("preVerificationGas", draft.preVerificationGas, need.preVerificationGas),
+        ].filter((s): s is string => s !== null);
+        if (short.length) {
+          const source = est ? "the bundler's estimate" : "the measured fallback";
+          const what = mode === "propose" ? "a proposal" : "a cancel";
+          fail("GAS_LIMIT", what + " would be signed below " + source + " or the measured gas it needs (" + short.join("; ") + "). Nothing was signed, so no one-time key was used.");
+        }
+      }
+      if (mode === "finalize" && est) {
         // V2.3 per-field ceilings. Each field is at least the bundler's estimate, so a field above its ceiling is
         // refused rather than cut below what the estimate says the op needs (a finalize that fails wastes a leaf of
         // the pending key). Margins above a ceiling are clamped to it.
@@ -1908,14 +2166,14 @@ export class WalletCore {
     });
   }
 
-  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
+  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false, feeCap?: FeeCap): Promise<SendResult> {
     // Ordinary sends only: rotation modes may resend an op signed by an earlier call, so their errors are never marked.
     const progress = { signed: mode !== "normal" };
-    try { return await this.sendCallInner(a, callData, mode, progress, spend, allowNewLeaf); }
+    try { return await this.sendCallInner(a, callData, mode, progress, spend, allowNewLeaf, feeCap); }
     catch (e) { throw progress.signed ? e : markNothingSigned(e); }
   }
 
-  private async sendCallInner(a: AccountRecord, callData: Hex, mode: SendMode, progress: { signed: boolean }, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
+  private async sendCallInner(a: AccountRecord, callData: Hex, mode: SendMode, progress: { signed: boolean }, spend?: { to: Address; value: bigint }, allowNewLeaf = false, feeCap?: FeeCap): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
       let note: string | undefined;
@@ -1930,6 +2188,11 @@ export class WalletCore {
         }
       }
       const { key, cs, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
+      // E-05: the fee that will be signed must not exceed the fee the user reviewed. Checked before any leaf is reserved.
+      if (feeCap && (draft.maxFeePerGas > feeCap.maxFeePerGas || draft.maxPriorityFeePerGas > feeCap.maxPriorityFeePerGas)) {
+        fail("FEE_CHANGED", "the network fee rose above the reviewed maximum (" + feeCap.maxFeePerGas + " to " + draft.maxFeePerGas + " wei maxFeePerGas); nothing was signed. Review the transaction again.");
+      }
+      if (mode === "normal") await this.assertUsageProven(a, key, st.next);
       if (mode === "normal") await this.assertNoForeign(a, key.epoch);
       const funds = await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n, cs.epoch);
       const charge = { prefund: funds.prefund, value: funds.value };
@@ -1963,6 +2226,11 @@ export class WalletCore {
           const maxUsed = normalMaxUsed(usage);
           const seen = this.highestOrdinarySeen(usage, st.next, await this.storedBindings(root, key.epoch, a.address));
           const target = Math.max(maxUsed + 1 + this.margin, seen + 1 + RECOVERY_LEAF_GAP);
+          // E-03: never skip a large part of the key on a usage report that no transaction on chain backs up.
+          const claimed = usage.flatMap((u, i) => (u && i >= q && i < NORMAL_LEAVES ? [i] : []));
+          if (maxUsed - q + 1 > UNPROVEN_JUMP_LIMIT && !(await this.usageProven(a.address, key.epoch, claimed))) {
+            fail("CHAIN_UNCONFIRMED", "the network reports key slots of this key as used, but no transaction on chain shows it, so nothing was signed and no key slot was skipped. Try again later, or add a backup RPC in Settings.");
+          }
           const ff = await s.leaves.fastForward(root, key.epoch, this.keepCancelLeaves(target + randomSkip(this.resyncJitterSpan, target), usage));
           // R5-1: a used leaf at or above our own counter was not signed here: another signer is active right now.
           const flagged = await this.flagForeign(a.address, key.epoch, usage, ff.signed);
@@ -2021,6 +2289,12 @@ export class WalletCore {
       // could pay twice. A definite rejection is rethrown. A resent op the bundler already holds is fine. A rejected
       // resend keeps a ledger entry it did not create: an earlier submission of the same op may still be held.
       if (!(rebroadcast && alreadyKnown(e))) {
+        // An update or underpriced preVerificationGas refusal will not land through this bundler. Stop here so a
+        // later retry cannot sign the rotation again on a fresh leaf.
+        if (isRotationCall(signed.op.callData) && e instanceof Error && rotationUpdateReject(e.message)) {
+          if (added) await settled();
+          updateRotationError(e.message);
+        }
         // R5 review (HIGH-2): a bundler's word that it refused the op is not proof it can never land (it may still hold
         // and include it). The charge and stored op are dropped only when the chain refuses the op too.
         if (submitRejected(e) && (rebroadcast || await this.chainRefuses(a, key, signed))) {
@@ -2185,7 +2459,14 @@ export class WalletCore {
       try { return lmsVerify(pk, hexToBytes(o.hash.slice(2)), hexToBytes(o.op.signature.slice(2))); } catch { return false; }
     });
     if (!usable.length) return withNote({ result: null });
-    usable.sort((x, y) => x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1);
+    usable.sort((x, y) => {
+      if (mode === "propose" || mode === "cancel") {
+        const min = BigInt(USEROP_GAS.minimums.preVerificationGas);
+        const xLow = x.op.preVerificationGas < min, yLow = y.op.preVerificationGas < min;
+        if (xLow !== yLow) return xLow ? 1 : -1;
+      }
+      return x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1;
+    });
     const o = usable[0];
     // R5: with several bundlers the lowest quote counts, so one bundler quoting high cannot force a new signature.
     const price = this.bundler.lowestGasPrice ? await this.bundler.lowestGasPrice() : await this.bundler.gasPrice();
@@ -2205,6 +2486,14 @@ export class WalletCore {
         return withNote({ result: await this.submitAndWait(a, key, { op: o.op, q: o.leaf, hash: o.hash }, false, undefined, charge, true) });
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
+        // A stored op from an older wallet is resent unchanged and can be rejected. Do not retry it into a new leaf.
+        if (rotationUpdateReject(why) || why.includes(UPDATE_WALLET)) {
+          // Explicit confirmation signs one replacement. The earlier signed operation remains stored and bound.
+          if (allowNewLeaf && (mode === "propose" || mode === "cancel")) {
+            return withNote({ result: null, note: "the earlier signed " + mode + " on leaf " + o.leaf + " was rejected; a replacement was signed as you allowed." });
+          }
+          updateRotationError(why);
+        }
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
         if (!retry) {
@@ -2528,7 +2817,7 @@ export class WalletCore {
     const pendops: Record<string, unknown[]> = {};
     const pending: Record<string, unknown[]> = {};
     for (const a of s.data.accounts) for (const k of a.keys) {
-      if (k.status === "retired") continue;
+      if (k.status === "retired" && !k.seed) continue;
       const l = await s.leaves.load(rootKey(k));
       // R5 review (MED-5): a backup of damaged records would restore without bindings; refuse instead.
       if (l.status !== "ok") fail("LEAF_STATE", "the one-time-key records of a key are " + l.status + " (" + l.detail + "); run recoverLeafState before exporting a backup");
@@ -2553,7 +2842,7 @@ export class WalletCore {
       v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves, bv: BACKUP_FORMAT, ...(Object.keys(rotops).length ? { rotops } : {}),
       ...(Object.keys(pendops).length ? { pendops } : {}), ...(Object.keys(pending).length ? { pending } : {}),
       peers: [await this.installId(), ...(s.data.peers ?? [])].slice(0, 16),
-      accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0).map((k) => ({ ...k })) })),
+      accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0 || !!k.seed).map((k) => ({ ...k })) })),
     };
     const pt = encodeVault(data);
     try {
@@ -2634,6 +2923,9 @@ export class WalletCore {
         const u = await this.scanUsage(a.address, k.epoch);
         usages.set(k.root, u);
         scans.set(k.root, u.lastIndexOf(true));
+        // R-01: a restore must not move the counter past a large usage report that no event backs up. Checked before
+        // anything is written, so a refused import leaves the vault as it was.
+        await this.assertChainJumpProven(a.address, k.epoch, u, backup.leaves?.[k.root]?.next ?? 0);
       }
       plans.push({ a, active, cs, maxUsed: scans.get(active.root)!, backupNext: backup.leaves?.[active.root]?.next ?? 0, scans, usages });
     }

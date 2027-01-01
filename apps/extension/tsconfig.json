@@ -15,7 +15,7 @@
     "noEmit": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "paths": { "@qms-pq/wallet-core": ["../../packages/wallet-core/types/index.d.ts"] },
+    "paths": { "@qms-pq/wallet-core": ["../../packages/wallet-core/types/wallet-core/src/index.d.ts"] },
     "types": ["chrome", "vite/client", "node"]
   },
   "include": ["src", "vite.config.ts", "buildGuard.ts"]

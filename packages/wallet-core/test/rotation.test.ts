@@ -128,7 +128,9 @@ describe("PQAccountV2 delayed rotation", () => {
     expect(w2.listAccounts()[0].epoch).toBe(0);
     const s = await w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() });
     expect(s).toMatchObject({ epoch: 1, leaf: 1 });
-    expect((w2 as any).s.data.accounts[0].keys.find((k: any) => k.epoch === 0).seed).toBeNull();
+    // C-03: the old key is retired at once, but its seed is kept until the new key is confirmed (see c03-retire.test.ts).
+    expect((w2 as any).s.data.accounts[0].keys.find((k: any) => k.epoch === 0)).toMatchObject({ status: "retired" });
+    expect((w2 as any).s.data.accounts[0].keys.find((k: any) => k.epoch === 0).seed).not.toBeNull();
     expect(w2.listAccounts()[0].epoch).toBe(1);
     expect(net.reuse).toEqual([]);
   });
@@ -172,7 +174,7 @@ describe("PQAccountV2 policy pre-checks", () => {
     expect(await code(w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n }))).toBe("GAS_CAP");
     net.maxFee = 1_000_000_000n;
     const q = await w.estimate({ accountId: a.id, to: RECIPIENT, valueWei: 1n });
-    expect(q.verificationGasLimit).toBe(320_000n);
+    expect(q.verificationGasLimit).toBe(480_000n);
     expect(await code(w.buildAndSend({ accountId: a.id, to: "0x0000000071727De22E5E9d8BAf0edAc6f37da032", valueWei: 0n }))).toBe("INVALID_INPUT");
   });
 });
