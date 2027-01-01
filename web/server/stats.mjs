@@ -8,16 +8,27 @@ const USER_OP_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8
 const WINDOW = 100;
 const BATCH = 40;
 const CACHE_MS = 45_000;
+const FAIL_PAUSE_MS = 20_000;
+const RPC_TIMEOUT_MS = 10_000;
 
 let cache = { at: 0, data: null };
 let inflight = null;
+let failedAt = 0;
 
 async function rpcBatch(calls, fetchImpl = fetch) {
-  const r = await fetchImpl(RPC_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json", "user-agent": "qms-pq-web" },
-    body: JSON.stringify(calls),
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  let r;
+  try {
+    r = await fetchImpl(RPC_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "qms-pq-web" },
+      body: JSON.stringify(calls),
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!r.ok) throw new Error(`rpc ${r.status}`);
   const json = await r.json();
   const rows = Array.isArray(json) ? json : [json];
@@ -126,7 +137,12 @@ function refreshStats(fetchImpl = fetch) {
   inflight = collectStats(fetchImpl)
     .then((data) => {
       cache = { at: Date.now(), data };
+      failedAt = 0;
       return data;
+    })
+    .catch((err) => {
+      failedAt = Date.now();
+      throw err;
     })
     .finally(() => {
       inflight = null;
@@ -134,8 +150,16 @@ function refreshStats(fetchImpl = fetch) {
   return inflight;
 }
 
+function paused() {
+  return failedAt !== 0 && Date.now() - failedAt < FAIL_PAUSE_MS;
+}
+
 export async function getStats(fetchImpl = fetch) {
   if (cache.data && Date.now() - cache.at < CACHE_MS) return cache.data;
+  if (paused()) {
+    if (cache.data) return { ...cache.data, live: false };
+    throw new Error("stats refresh paused");
+  }
   if (cache.data) {
     refreshStats(fetchImpl).catch(() => {});
     return cache.data;
@@ -146,4 +170,5 @@ export async function getStats(fetchImpl = fetch) {
 export function resetStatsCache() {
   cache = { at: 0, data: null };
   inflight = null;
+  failedAt = 0;
 }

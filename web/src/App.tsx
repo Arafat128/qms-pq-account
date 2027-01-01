@@ -118,7 +118,7 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
       <section className="hero">
         <div className="hl">
           <div className="status">
-            <span className="chip"><i />QMS Testnet 2 · Live{stats.blockNumber ? ` · Block #${formatCount(stats.blockNumber)}` : ""}</span>
+            <span className="chip"><i />QMS Testnet 2 · {stats.live === false ? "Last update" : "Live"}{stats.blockNumber ? ` · Block #${formatCount(stats.blockNumber)}` : ""}</span>
             <span className="chip">ERC-4337 v0.7</span>
             <span className="chip">LMS Post-Quantum</span>
             <span className="chip">v1.2.0</span>
@@ -134,18 +134,19 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
             <a href="/how-it-works" onClick={(e) => { e.preventDefault(); go("/how-it-works"); }}>Explore 3D Pipeline →</a>
             <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Read Docs →</a>
           </div>
+          <p className="audit-note">Testnet software, not externally audited.</p>
         </div>
         <div className="hr">
           <div className="term">
-            <div className="bar"><span>userop.verify · pqaccountv2.2</span><span>live readout</span></div>
+            <div className="bar"><span>userop.verify · pqaccountv2.2</span><span>{stats.live === false ? "last update" : "live readout"}</span></div>
             <TypeLines lines={[
               { n: "01", k: "scheme", v: "LMS_SHA256_M32_H10" },
               { n: "02", k: "lmots", v: "LMOTS_SHA256_N32_W4" },
               { n: "03", k: "leaf", v: "reserved", note: "// crash-safe, one-time", accent: true },
-              { n: "04", k: "hash", v: "SHA-256(UserOperation)" },
+              { n: "04", k: "hash", v: "keccak256(UserOperation)" },
               { n: "05", k: "path", v: "leaf → root", note: "// local Merkle path" },
               { n: "06", k: "route", v: "bundler → EntryPoint v0.7" },
-              { n: "07", k: "verify", v: "LMSVerifierHarness", accent: true },
+              { n: "07", k: "verify", v: "LMSVerifier", accent: true },
               { n: "08", k: "ecdsa", v: "none" },
             ]} />
           </div>
@@ -272,10 +273,10 @@ function Architecture() {
       <div className="pipe">
         <div className="rail"><b style={{ width: `${progress * 100}%` }} /></div>
         {[
-          ["STAGE 01", "LMS Sign", "The extension reserves the next unused one-time LMS leaf, hashes the UserOperation with SHA-256, and generates a leaf-to-root Merkle authentication path locally.", "Crash-safe 1-time leaf"],
+          ["STAGE 01", "LMS Sign", "The extension reserves the next unused one-time LMS leaf, computes the EntryPoint UserOperation hash with keccak-256, and signs that hash with LMS, which uses SHA-256. The leaf-to-root Merkle path is built locally.", "Crash-safe 1-time leaf"],
           ["STAGE 02", "Bundle UserOp", "The signed UserOperation goes to the dedicated public ERC-4337 bundler, behind a hardened JSON-RPC proxy with strict method allowlisting and rate limiting.", "Public bundler"],
           ["STAGE 03", "EntryPoint v0.7", "The bundler submits the UserOperation to the canonical ERC-4337 EntryPoint v0.7 deployed on QMS Testnet 2.", "Chain ID 19480"],
-          ["STAGE 04", "On-Chain Verify", "PQAccountV2.2 and LMSVerifierHarness verify the LMS signature on-chain, with no ECDSA owner keys and no centralized co-signer.", "RFC 8554 / NIST SP 800-208"],
+          ["STAGE 04", "On-Chain Verify", "PQAccountV2.2 verifies the LMS signature on-chain with its LMSVerifier library, with no ECDSA owner keys and no centralized co-signer.", "RFC 8554 / NIST SP 800-208"],
         ].map((node, i) => (
           <div className={`node${i <= hot ? " hot" : ""}`} key={node[0]}>
             <div className="top"><span className="no">{node[0]}</span><span className="sq" /></div>
@@ -298,13 +299,13 @@ function Architecture() {
           <div className="side">LMS · SHA-256</div>
         </div>
         <div className="stat-row">
-          <div><b>135,834</b><span>validateUserOp gas</span></div>
+          <div><b>145,447</b><span>validateUserOp gas</span></div>
           <div><b>1,024</b><span>One-time leaves / key</span></div>
           <div><b>0</b><span>ECDSA owner keys</span></div>
         </div>
         <ul>
           <li><b>Signature Scheme</b> LMS_SHA256_M32_H10 + LMOTS_SHA256_N32_W4 (RFC 8554 / NIST SP 800-208).</li>
-          <li><b>ERC-7562 Compliance</b> On-chain validation measured at 135,834 gas, well under the 500,000 verification gas ceiling.</li>
+          <li><b>Validation gas</b> On-chain validation measured at 145,447 gas on average, under the 500,000 verification gas ceiling. The public bundler cannot run ERC-7562 tracing.</li>
           <li><b>Local Vault Encryption</b> Argon2id key derivation + AES-256-GCM encrypted browser storage with 12-word recovery phrase.</li>
         </ul>
       </div>
@@ -468,9 +469,10 @@ function Docs() {
       )}
       {tab === "security" && (
         <div className="sec-grid">
+          <article><h3>Testnet software</h3><p>Testnet software, not externally audited. Use it only on QMS Testnet 2.</p></article>
           <article><h3>Hash-Based Stateful LMS</h3><p>Built on RFC 8554 and NIST SP 800-208 using SHA-256 (LMS_SHA256_M32_H10). Security relies strictly on cryptographic hash pre-image resistance rather than elliptic curves vulnerable to Shor's algorithm.</p></article>
           <article><h3>One-Time Leaf Protection</h3><p>Every signature consumes a unique one-time leaf index (0–1,023). The extension reserves the leaf atomically before signing and cross-checks on-chain state to prevent accidental leaf reuse.</p></article>
-          <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated directly by PQAccountV2.2 + LMSVerifierHarness without relying on any centralized co-signer.</p></article>
+          <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated by PQAccountV2.2, which checks the LMS signature with its LMSVerifier library. No centralized co-signer is used.</p></article>
           <article><h3>Swaps and Cached Balances</h3><p>Swap approvals are limited to the exact amount of the swap. The wallet refuses swaps whose minimum received is zero. If an approval succeeds and the swap fails, the wallet warns that the approval may remain. Cached balances are kept only for the browser session and cleared when the wallet locks.</p></article>
           <article><h3>Non-Custodial Local Signing</h3><p>Private seeds and Merkle state never leave your device. Vault material is encrypted at rest using Argon2id and AES-256-GCM, reinforced by delayed key rotation and on-chain daily spending limits.</p></article>
         </div>
@@ -493,7 +495,7 @@ function Roadmap() {
           <div className="road-top"><span>Phase 01</span><b>Live</b></div>
           <h3>Testnet Foundation</h3>
           <ul>
-            <li>PQAccountV2.2 &amp; LMSVerifierHarness verified on QMS Testnet 2</li>
+            <li>PQAccountV2.2 verified on QMS Testnet 2</li>
             <li>Dedicated public ERC-4337 v0.7 Bundler live</li>
             <li>Chrome &amp; Edge Extension v1.2.0 with EIP-6963 &amp; WalletConnect v2</li>
             <li>In-wallet QWAP swaps, cached balances and Open in tab</li>
@@ -602,7 +604,7 @@ function Footer({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (hr
       </div>
       <div className="status-banner">
         <div>QMS TESTNET 2 · CHAIN ID 19480</div>
-        <strong>LIVE ON-CHAIN · ENTRYPOINT V0.7 · LMS POST-QUANTUM</strong>
+        <strong>{stats.live === false ? "LAST UPDATE" : "LIVE ON-CHAIN"} · ENTRYPOINT V0.7 · LMS POST-QUANTUM</strong>
         <p>{live}</p>
       </div>
       <div className="footer-bottom">© 2026 PQ WALLET · MIT LICENSE</div>

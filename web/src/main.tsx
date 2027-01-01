@@ -7,14 +7,19 @@ import "@fontsource/jetbrains-mono/latin-400.css";
 import "@fontsource/jetbrains-mono/latin-500.css";
 import "@fontsource/jetbrains-mono/latin-600.css";
 import { App } from "./App";
-import { DemoApp } from "./demo/DemoApp";
 import "./styles.css";
 
-const demo = window.location.pathname.replace(/\/$/, "") === "/demo";
+// The local demo is omitted from the public build. Build it with VITE_ENABLE_DEMO=1.
+const demo = import.meta.env.VITE_ENABLE_DEMO === "1";
 
 async function boot() {
-  if (demo) await import("./demo/demo.css");
-  createRoot(document.getElementById("root")!).render(<StrictMode>{demo ? <DemoApp /> : <App />}</StrictMode>);
+  const root = createRoot(document.getElementById("root")!);
+  if (demo) {
+    const [{ DemoApp }] = await Promise.all([import("./demo/DemoApp"), import("./demo/demo.css")]);
+    root.render(<StrictMode><DemoApp /></StrictMode>);
+    return;
+  }
+  root.render(<StrictMode><App /></StrictMode>);
 }
 
 void boot();

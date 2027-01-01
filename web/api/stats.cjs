@@ -97,9 +97,13 @@ const ENTRYPOINT_DEPLOY_BLOCK = 89519;
 
 const SNAPSHOT = { pqAccounts: 16, pqUserOps: 84, entryPointUserOps: 621, bundlerOnline: true };
 const FRESH_MS = 30_000;
+// After a failed refresh, wait before asking the RPC and explorer again.
+const FAIL_PAUSE_MS = 20_000;
 // Last good live result on this instance, served when a refresh fails.
 let lastGood = null;
 let inflight = null;
+let failedAt = 0;
+let lastFailure = null;
 
 async function accountLogs(latest) {
   try {
@@ -165,10 +169,31 @@ async function collectLive() {
 function refresh() {
   if (!inflight) {
     inflight = collectLive()
-      .then((data) => { lastGood = { at: Date.now(), data }; return data; })
+      .then((data) => { lastGood = { at: Date.now(), data }; failedAt = 0; lastFailure = null; return data; })
       .finally(() => { inflight = null; });
   }
   return inflight;
+}
+
+function paused() {
+  return failedAt !== 0 && Date.now() - failedAt < FAIL_PAUSE_MS;
+}
+
+async function failureBody() {
+  if (lastGood) return { ...lastGood.data, live: false, source: 'cache' };
+  if (lastFailure) return lastFailure;
+  const bundlerOnline = await bundlerStatus().catch(() => false);
+  lastFailure = {
+    ok: false,
+    live: false,
+    source: 'snapshot',
+    network: 'QMS Testnet 2',
+    chainId: CHAIN_ID,
+    ...SNAPSHOT,
+    bundlerOnline,
+    updatedAt: null
+  };
+  return lastFailure;
 }
 
 async function coreHandler(req, res) {
@@ -178,28 +203,20 @@ async function coreHandler(req, res) {
     res.status(200).json(lastGood.data);
     return;
   }
+  if (paused()) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(await failureBody());
+    return;
+  }
   try {
     const data = await refresh();
     res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=30, stale-while-revalidate=60');
     res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=30, stale-while-revalidate=60');
     res.status(200).json(data);
   } catch (err) {
+    failedAt = Date.now();
     res.setHeader('Cache-Control', 'no-store');
-    if (lastGood) {
-      res.status(200).json({ ...lastGood.data, live: false, source: 'cache' });
-      return;
-    }
-    const bundlerOnline = await bundlerStatus().catch(() => false);
-    res.status(200).json({
-      ok: false,
-      live: false,
-      source: 'snapshot',
-      network: 'QMS Testnet 2',
-      chainId: CHAIN_ID,
-      ...SNAPSHOT,
-      bundlerOnline,
-      updatedAt: new Date().toISOString()
-    });
+    res.status(200).json(await failureBody());
   }
 }
 
@@ -250,4 +267,4 @@ module.exports = async function handler(req, res) {
   return coreHandler(req, res);
 };
 
-module.exports.resetStatsCache = function resetStatsCache() { lastGood = null; inflight = null; };
+module.exports.resetStatsCache = function resetStatsCache() { lastGood = null; inflight = null; failedAt = 0; lastFailure = null; };

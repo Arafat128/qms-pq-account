@@ -23,7 +23,7 @@ export const CONTRACTS = [
   },
   {
     name: "LMSVerifierHarness",
-    sub: "On-chain RFC 8554 LMS signature verifier",
+    sub: "Benchmark harness for the LMS verifier; accounts use the LMSVerifier library",
     value: "0x935f540305094f125078bc0d2dbf5681e67b0eda",
     href: `${EXPLORER}/address/0x935f540305094f125078bc0d2dbf5681e67b0eda`,
   },
@@ -74,11 +74,11 @@ export const FAQS = [
   },
   {
     q: "How does stateful LMS key backup and recovery work?",
-    a: "Because each LMS leaf index can only be used once, safely restoring a wallet requires both your encrypted seed/recovery phrase and knowing which leaf indices were already spent. PQ Wallet tracks used leaves on-chain and locally with crash-safe reservation, and our Phase 2 sprint adds seamless encrypted backup with automatic on-chain index sync on restore.",
+    a: "Because each LMS leaf index can only be used once, safely restoring a wallet requires both your encrypted backup and knowing which leaf indices were already spent. PQ Wallet requires an encrypted backup, tracks used leaves on-chain and locally with crash-safe reservation, and checks on-chain leaf use when a wallet is restored.",
   },
   {
     q: "How does ERC-4337 account abstraction work on QMS Testnet 2?",
-    a: "Instead of an EOA, your wallet is a smart contract (PQAccountV2.2) deployed counterfactually via our factory. When you approve a transaction, the extension signs an ERC-4337 UserOperation with LMS and sends it to the public bundler, which submits it to canonical EntryPoint v0.7 for on-chain verification by LMSVerifierHarness.",
+    a: "Instead of an EOA, your wallet is a smart contract (PQAccountV2.2) deployed counterfactually via our factory. When you approve a transaction, the extension signs an ERC-4337 UserOperation with LMS and sends it to the public bundler, which submits it to canonical EntryPoint v0.7. PQAccountV2.2 then verifies the signature on-chain.",
   },
   {
     q: "Which dApps can connect to PQ Wallet?",
@@ -99,7 +99,7 @@ export const STAGES = [
     pill: "STAGE 01 · LMS MERKLE SIGNING",
     kicker: "STAGE 01 / 04 · BROWSER EXTENSION & DAPP",
     title: "LMS Merkle Tree Signing (EIP-6963)",
-    desc: "The extension reserves the next unused one-time LMS leaf, hashes the UserOperation with SHA-256, and generates a leaf-to-root Merkle authentication path locally.",
+    desc: "The extension reserves the next unused one-time LMS leaf, computes the EntryPoint UserOperation hash with keccak-256, and signs that hash with LMS, which uses SHA-256. The leaf-to-root Merkle path is built locally.",
     l1: "Signature Scheme",
     v1: "LMS_SHA256_M32_H10",
     l2: "dApp Discovery",
@@ -134,12 +134,12 @@ export const STAGES = [
   {
     pill: "STAGE 04 · ON-CHAIN LMS FINALITY",
     kicker: "STAGE 04 / 04 · QMS TESTNET 2",
-    title: "PQAccountV2.2 + LMSVerifierHarness",
-    desc: "LMSVerifierHarness verifies the SHA-256 Merkle proof on-chain in 135,834 gas, enforces daily spending limits, executes the call, and emits finality back to your wallet.",
+    title: "PQAccountV2.2 + LMSVerifier",
+    desc: "PQAccountV2.2 verifies the LMS signature on-chain with its LMSVerifier library, enforces daily spending limits, and executes the call. Average validation was measured at 145,447 gas.",
     l1: "Verifier",
-    v1: "LMSVerifierHarness",
+    v1: "LMSVerifier",
     l2: "Validation Gas",
-    v2: "135,834 gas",
+    v2: "145,447 gas",
     l3: "Network",
     v3: "QMS Testnet 2 (19480)",
   },
