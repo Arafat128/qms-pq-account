@@ -23,7 +23,7 @@ export function Migration({ nav }: { nav: Nav }) {
     setError(null);
     try {
       const next = kind === "start"
-        ? await api({ type: "startMigration", confirm: true })
+        ? await api({ type: "startMigration", confirm: true, ...(view?.reuseCandidate ? { confirmReuse: true as const } : {}) })
         : await api({ type: "migrateStep", assetId: kind, confirm: true });
       setView(next);
       setConfirm(null);
@@ -79,11 +79,14 @@ export function Migration({ nav }: { nav: Nav }) {
             confirm === "start" ? (
               <div className="btn-row" data-testid="migration-start-confirm">
                 <Button variant="ghost" onClick={() => setConfirm(null)}>Back</Button>
-                <Button disabled={!!busy} onClick={() => void run("start")} data-testid="migration-start">Create v2.4 account</Button>
+                <Button disabled={!!busy} onClick={() => void run("start")} data-testid="migration-start">{view.reuseCandidate ? "Reuse existing v2.4 account" : "Create v2.4 account"}</Button>
               </div>
             ) : (
               <Button onClick={() => setConfirm("start")} data-testid="migration-begin">Start guided move</Button>
             )
+          )}
+          {view.factoryReady && !view.toId && view.reuseCandidate && confirm === "start" && (
+            <p className="micro" data-testid="migration-reuse-confirm">An existing v2.4 account named {view.reuseCandidate.label} can be reused for this move. Confirm reuse before linking it. Nothing is created until you confirm.</p>
           )}
           {view.status === "done" && <p className="micro" data-testid="migration-done">Move complete. Use the new v2.4 account for new sends.</p>}
         </>

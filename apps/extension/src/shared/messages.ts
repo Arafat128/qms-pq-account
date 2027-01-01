@@ -62,7 +62,7 @@ export type Request =
   | { type: "wcPair"; uri: string }
   | { type: "wcDisconnect"; topic: string }
   | { type: "getMigration" }
-  | { type: "startMigration"; confirm: true }
+  | { type: "startMigration"; confirm: true; confirmReuse?: true }
   | { type: "migrateStep"; assetId: string; confirm: true };
 
 export type RequestType = Request["type"];
@@ -322,6 +322,7 @@ export interface MigrationView {
   fromId: string; fromAddress: string; fromVersion: string; toId: string | null; toAddress: string | null;
   factoryReady: boolean; status: string; assets: MigrationAssetView[]; remaining: MigrationAssetView[];
   lastError: string | null; steps: string[];
+  reuseCandidate: { id: string; label: string; address: string } | null;
 }
 
 export interface RecoveryPhraseView { words: string[] }
@@ -373,7 +374,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   wcPair: { uri: { check: str(10, 1000, /^\s*wc:/) } },
   wcDisconnect: { topic: { check: str(64, 64, /^[0-9a-f]+$/) } },
   getMigration: {},
-  startMigration: { confirm: { check: (v) => v === true } },
+  startMigration: { confirm: { check: (v) => v === true }, confirmReuse: { check: (v) => v === true, optional: true } },
   migrateStep: { assetId: { check: str(1, 32, /^[A-Za-z0-9:_-]+$/) }, confirm: { check: (v) => v === true } },
   createVault: { password: { check: passphrase } },
   unlock: { password: { check: passphrase } },
