@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AccountView, ReviewView, SecurityAlertView, SentView, StateView } from "../../shared/messages";
-import { api } from "../api";
+import { api, errorText } from "../api";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { Logo } from "../components/Logo";
@@ -45,6 +45,11 @@ export function PopupApp() {
   const [state, setState] = useState<StateView | null>(null);
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [view, setView] = useState<AccountView | null>(null);
+  const [viewLoading, setViewLoading] = useState(true);
+  const [viewRefreshing, setViewRefreshing] = useState(false);
+  const [viewError, setViewError] = useState<string | null>(null);
+  const viewReqRef = useRef(0);
+  const activeAccountRef = useRef<string | null>(null);
   const [secAlerts, setSecAlerts] = useState<SecurityAlertView[]>([]);
   const [readIds, setReadIds] = useState<Set<string>>(() => new Set());
 
@@ -85,18 +90,53 @@ export function PopupApp() {
   const unlocked = !!state && state.hasVault && !state.locked;
   useActivityPing(unlocked);
 
-  const loadView = useCallback(async () => {
-    try { setView(await api({ type: "getAccountView" })); } catch { /* locked */ }
+  const loadView = useCallback(async (opts?: { background?: boolean }) => {
+    const reqId = ++viewReqRef.current;
+    const expectedAccount = activeAccountRef.current;
+    if (opts?.background) setViewRefreshing(true);
+    else setViewLoading(true);
+    try {
+      const next = await api({ type: "getAccountView" });
+      if (reqId !== viewReqRef.current) return;
+      if (expectedAccount && next.id !== expectedAccount) return;
+      setView(next);
+      setViewError(next.balanceWei === null ? "Couldn't load balance from the network." : null);
+    } catch (err) {
+      if (reqId !== viewReqRef.current) return;
+      setViewError(errorText(err));
+    } finally {
+      if (reqId === viewReqRef.current) {
+        setViewLoading(false);
+        setViewRefreshing(false);
+      }
+    }
   }, []);
   useEffect(() => {
-    if (!unlocked) { setView(null); setSecAlerts([]); return; }
-    void loadView();
+    const nextAcct = state?.activeAccountId ?? null;
+    if (!unlocked) {
+      activeAccountRef.current = null;
+      viewReqRef.current++;
+      setView(null);
+      setViewLoading(false);
+      setViewRefreshing(false);
+      setViewError(null);
+      setSecAlerts([]);
+      return;
+    }
+    const switched = activeAccountRef.current !== null && activeAccountRef.current !== nextAcct;
+    activeAccountRef.current = nextAcct;
+    if (switched) {
+      setView(null);
+      setViewError(null);
+      setViewLoading(true);
+    }
+    void loadView({ background: !switched && view !== null });
     const loadAlerts = () => api({ type: "getSecurityAlerts" }).then((r) => setSecAlerts(r.alerts), () => undefined);
     void loadAlerts();
-    const t = setInterval(loadView, 8000);
+    const t = setInterval(() => void loadView({ background: true }), 8000);
     const t2 = setInterval(loadAlerts, 10000);
     return () => { clearInterval(t); clearInterval(t2); };
-  }, [unlocked, route.name, state?.activeAccountId, loadView]);
+  }, [unlocked, state?.activeAccountId, loadView]);
 
   const notifications = useMemo(() => collectNotifications(view, state, secAlerts), [view, state, secAlerts]);
   const unreadCount = useMemo(() => notifications.filter((n) => !readIds.has(n.id)).length, [notifications, readIds]);
@@ -158,7 +198,7 @@ export function PopupApp() {
         </div>
       </header>
       <main className="content" key={route.name}>
-        {route.name === "home" && <Home view={view} state={state} nav={nav} />}
+        {route.name === "home" && <Home view={view} viewLoading={viewLoading} viewRefreshing={viewRefreshing} viewError={viewError} onRetryView={() => void loadView()} state={state} nav={nav} />}
         {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} initialToken={route.token} />}
         {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} token={route.token} />}
         {route.name === "sent" && <Sent sent={route.sent} review={route.review} nav={nav} />}

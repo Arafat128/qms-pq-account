@@ -1,22 +1,27 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } from "../../../shared/messages";
 import { api, errorText } from "../../api";
 import { foreignSlotsText, leafHomeSummary, rotationUrgency } from "../../copy";
 import { formatUnits, shortAddress } from "../../../shared/validate";
 import { isUnverifiedToken } from "../../../shared/tokens";
+import { resolveBalanceDisplay } from "../../../shared/balanceState";
 import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
 
-export function Home({ view, state, nav }: { view: AccountView | null; state: StateView; nav: Nav }) {
+export function Home({ view, viewLoading = false, viewRefreshing = false, viewError = null, onRetryView, state, nav }: { view: AccountView | null; viewLoading?: boolean; viewRefreshing?: boolean; viewError?: string | null; onRetryView?: () => void; state: StateView; nav: Nav }) {
   const leaf = view?.leaf;
   const status = view?.status ?? null;
   const phase = status?.rotation.phase;
   const [foreign, setForeign] = useState<number[]>([]);
   const [pausedOther, setPausedOther] = useState(false);
   const [tokens, setTokens] = useState<TokenBalanceView[] | null>(null);
+  const [tokensLoading, setTokensLoading] = useState(true);
+  const [tokensRefreshing, setTokensRefreshing] = useState(false);
+  const [tokensError, setTokensError] = useState<string | null>(null);
+  const tokenReqRef = useRef(0);
   const [addingToken, setAddingToken] = useState(false);
   const [tokenAddr, setTokenAddr] = useState("");
   const [tokenErr, setTokenErr] = useState<string | null>(null);
@@ -25,19 +30,49 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
   const [limitVal, setLimitVal] = useState("");
   const [limitErr, setLimitErr] = useState<string | null>(null);
   const [limitBusy, setLimitBusy] = useState(false);
-  const loadTokens = useCallback(() => {
-    api({ type: "listTokenBalances" }).then(setTokens, () => undefined);
+  const loadTokens = useCallback((opts?: { background?: boolean }) => {
+    const reqId = ++tokenReqRef.current;
+    if (opts?.background) setTokensRefreshing(true);
+    else setTokensLoading(true);
+    setTokensError(null);
+    api({ type: "listTokenBalances" }).then(
+      (list) => {
+        if (reqId !== tokenReqRef.current) return;
+        setTokens(list);
+        const allMissing = list.length > 0 && list.every((t) => t.balanceRaw === null);
+        setTokensError(allMissing ? "Couldn't load token balances from the network." : null);
+      },
+      (err) => {
+        if (reqId !== tokenReqRef.current) return;
+        setTokensError(errorText(err));
+      },
+    ).finally(() => {
+      if (reqId === tokenReqRef.current) {
+        setTokensLoading(false);
+        setTokensRefreshing(false);
+      }
+    });
   }, []);
-  useEffect(() => { setTokens(null); loadTokens(); }, [view?.id, loadTokens]);
   useEffect(() => {
-    const load = () => api({ type: "getForeignLeafAlert" }).then((a) => setForeign(a.flagged), () => undefined);
-    const loadOther = () => api({ type: "getForeignLeafAlert" }).then((a) => setPausedOther(a.flagged.length === 0 && (a.unverified.length > 0 || a.rpcDisagreement)), () => undefined);
-    void loadOther();
-    const t2 = setInterval(loadOther, 15_000);
-    void load();
-    const t = setInterval(load, 15_000);
-    return () => { clearInterval(t); clearInterval(t2); };
-  }, [view?.id]);
+    setTokens(null);
+    setTokensError(null);
+    loadTokens();
+  }, [state.activeAccountId, loadTokens]);
+  useEffect(() => {
+    const loadAlert = () => api({ type: "getForeignLeafAlert" }).then((a) => {
+      setForeign(a.flagged);
+      setPausedOther(a.flagged.length === 0 && (a.unverified.length > 0 || a.rpcDisagreement));
+    }, () => undefined);
+    void loadAlert();
+    const t = setInterval(loadAlert, 15_000);
+    return () => { clearInterval(t); };
+  }, [state.activeAccountId]);
+  const balanceDisplay = resolveBalanceDisplay({
+    loading: viewLoading || (!view && !viewError),
+    refreshing: viewRefreshing,
+    error: viewError,
+    balanceWei: view?.balanceWei ?? null,
+  });
   const urgency = leaf ? rotationUrgency(urgencyOf(leaf)) : null;
   const urgentRotation = leaf?.warn && urgency && urgencyOf(leaf) === "now" && phase === "not-proposed";
 
@@ -76,7 +111,35 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
           <span className="bc-net"><i className="dot" />QMS Testnet 2</span>
         </div>
         <div className="balance" data-testid="balance">
-          {view ? (view.balanceWei === null ? <span className="muted">Unavailable</span> : <>{formatUnits(BigInt(view.balanceWei), 6)}<span className="unit">QMS</span></>) : <span className="skeleton" />}
+          {balanceDisplay.kind === "loading" && (
+            <span className="balance-loading" data-testid="balance-loading">
+              <span className="skeleton" />
+              <span className="micro">Loading…</span>
+            </span>
+          )}
+          {balanceDisplay.kind === "value" && (
+            <span className="balance-value-wrap">
+              <span>{formatUnits(BigInt(balanceDisplay.wei), 6)}<span className="unit">QMS</span></span>
+              {balanceDisplay.refreshing && <span className="micro balance-status" data-testid="balance-updating">Updating…</span>}
+              {!balanceDisplay.refreshing && balanceDisplay.staleError && onRetryView && (
+                <span className="balance-inline-err">
+                  <span className="micro">Couldn&apos;t refresh</span>
+                  <button type="button" className="link accent-link" onClick={onRetryView} data-testid="balance-retry">Retry</button>
+                </span>
+              )}
+            </span>
+          )}
+          {balanceDisplay.kind === "error" && (
+            <span className="balance-error" data-testid="balance-error">
+              <span className="muted">Couldn&apos;t load balance</span>
+              {onRetryView && (
+                <button type="button" className="retry-btn" onClick={onRetryView} data-testid="balance-retry">
+                  <Icon name="refresh" size={12} />
+                  <span>Retry</span>
+                </button>
+              )}
+            </span>
+          )}
         </div>
         <div className="bc-foot">
           <span className="bc-holder">{view?.label ?? "PQ Account"}</span>
@@ -168,7 +231,14 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               </span>
             </div>
           ))}
-          {!tokens && <span className="micro">Loading tokens…</span>}
+          {!tokens && tokensLoading && <span className="micro" data-testid="tokens-loading">Loading tokens…</span>}
+          {tokensRefreshing && tokens && <span className="micro" data-testid="tokens-updating">Updating token balances…</span>}
+          {tokensError && (
+            <div className="inline-retry" data-testid="tokens-error">
+              <span className="micro">{tokensError}</span>
+              <button type="button" className="link accent-link" onClick={() => loadTokens({ background: !!tokens })} data-testid="tokens-retry">Retry</button>
+            </div>
+          )}
         </div>
       </section>
 

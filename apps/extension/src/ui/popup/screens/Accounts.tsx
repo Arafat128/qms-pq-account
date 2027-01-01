@@ -14,8 +14,19 @@ export function Accounts({ onChange }: { onChange: () => void }) {
   const [limit, setLimit] = useState(DEFAULT_DAILY_LIMIT_QMS);
   const limitOk = (() => { const w = parseAmount(limit.trim()); return w !== null && w > 0n; })();
   const [adding, setAdding] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(async () => setList(await api({ type: "listAccounts" })), []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setList(await api({ type: "listAccounts" }));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
   useEffect(() => { void load(); }, [load]);
 
   const run = async (fn: () => Promise<unknown>) => {
@@ -28,6 +39,13 @@ export function Accounts({ onChange }: { onChange: () => void }) {
   return (
     <div className="screen stack">
       <div className="screen-head"><h2>Accounts</h2></div>
+      {loading && list.length === 0 && <p className="micro" data-testid="accounts-loading">Loading accounts…</p>}
+      {!loading && list.length === 0 && error && (
+        <div className="inline-retry" data-testid="accounts-retry-box">
+          <span className="micro">{error}</span>
+          <button type="button" className="link accent-link" onClick={() => void load()} data-testid="accounts-retry">Retry</button>
+        </div>
+      )}
       <ul className="accounts" data-testid="accounts">
         {list.map((a, i) => (
           <li key={a.id} className={a.active ? "active" : ""}>

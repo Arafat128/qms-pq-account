@@ -1,7 +1,72 @@
 import type { ChainReader, CoreNetwork, Hex } from "./types";
 import { cleanTokenText } from "../shared/tokens";
 
-async function rpc<T>(url: string, method: string, params: unknown[]): Promise<T> {
+export interface RetryOptions {
+  attempts?: number;
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const secs = Number(header.trim());
+  if (Number.isFinite(secs) && secs >= 0 && secs <= 10) return Math.round(secs * 1000);
+  return null;
+}
+
+class RpcHttpError extends Error {
+  constructor(readonly status: number, readonly retryAfterMs: number | null = null) {
+    super(`RPC HTTP ${status}`);
+  }
+}
+
+/**
+ * Runs an async operation with exponential backoff on transient failures.
+ * Exposed for deterministic unit tests via injectable sleep.
+ */
+export async function withRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: RetryOptions = {},
+): Promise<T> {
+  const attempts = Math.max(1, opts.attempts ?? 3);
+  const baseDelayMs = Math.max(0, opts.baseDelayMs ?? 300);
+  const sleep = opts.sleep ?? defaultSleep;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof RpcHttpError && !isRetryableStatus(err.status)) throw err;
+      if (attempt + 1 >= attempts) break;
+      const retryAfter = err instanceof RpcHttpError && err.retryAfterMs !== null ? err.retryAfterMs : null;
+      const delay = retryAfter ?? baseDelayMs * (attempt + 1) * (attempt + 1);
+      if (delay > 0) await sleep(delay);
+    }
+  }
+  throw lastErr;
+}
+
+function rpcUrlsOf(primary: string, fallbacks?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const u of [primary, ...(fallbacks ?? [])]) {
+    const trimmed = u.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+async function rpcOnce<T>(url: string, method: string, params: unknown[]): Promise<T> {
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -10,10 +75,27 @@ async function rpc<T>(url: string, method: string, params: unknown[]): Promise<T
     referrerPolicy: "no-referrer",
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+  if (!res.ok) throw new RpcHttpError(res.status, parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null));
   const body = (await res.json()) as { result?: T; error?: unknown };
   if (body.error !== undefined || body.result === undefined) throw new Error("RPC error");
   return body.result;
+}
+
+export async function rpcWithRetry<T>(
+  urls: readonly string[],
+  method: string,
+  params: unknown[],
+  opts?: RetryOptions,
+): Promise<T> {
+  const list = urls.length ? urls : [""];
+  return withRetry(async (attempt) => {
+    const url = list[attempt % list.length]!;
+    return rpcOnce<T>(url, method, params);
+  }, opts);
+}
+
+async function rpc<T>(url: string, method: string, params: unknown[], fallbacks?: readonly string[]): Promise<T> {
+  return rpcWithRetry<T>(rpcUrlsOf(url, fallbacks), method, params);
 }
 
 const hexQuantity = (v: unknown): bigint => {
@@ -22,14 +104,24 @@ const hexQuantity = (v: unknown): bigint => {
 };
 
 export class RpcChain implements ChainReader {
-  constructor(private readonly network: () => CoreNetwork) {}
-  async getBalance(address: Hex) { return hexQuantity(await rpc(this.network().rpcUrl, "eth_getBalance", [address, "latest"])); }
-  async getGasPrice() { return hexQuantity(await rpc(this.network().rpcUrl, "eth_gasPrice", [])); }
+  constructor(private readonly network: () => CoreNetwork, private readonly retryOpts?: RetryOptions) {}
+  private urls(): string[] {
+    const n = this.network();
+    return rpcUrlsOf(n.rpcUrl, n.rpcFallbackUrls);
+  }
+  async getBalance(address: Hex) {
+    return hexQuantity(await rpcWithRetry(this.urls(), "eth_getBalance", [address, "latest"], this.retryOpts));
+  }
+  async getGasPrice() {
+    return hexQuantity(await rpcWithRetry(this.urls(), "eth_gasPrice", [], this.retryOpts));
+  }
   async isContract(address: Hex) {
-    const code = await rpc<string>(this.network().rpcUrl, "eth_getCode", [address, "latest"]);
+    const code = await rpcWithRetry<string>(this.urls(), "eth_getCode", [address, "latest"], this.retryOpts);
     return typeof code === "string" && code !== "0x" && code !== "0x0";
   }
-  async getChainId() { return Number(hexQuantity(await rpc(this.network().rpcUrl, "eth_chainId", []))); }
+  async getChainId() {
+    return Number(hexQuantity(await rpcWithRetry(this.urls(), "eth_chainId", [], this.retryOpts)));
+  }
 }
 
 function decodeAbiString(hex: unknown): string {
@@ -48,7 +140,7 @@ function decodeAbiString(hex: unknown): string {
   return dec.decode(bytes).replace(/\0+$/g, "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
 }
 
-async function rpcBatch(url: string, calls: { method: string; params: unknown[] }[]): Promise<(unknown | null)[]> {
+async function rpcBatchOnce(url: string, calls: { method: string; params: unknown[] }[]): Promise<(unknown | null)[]> {
   if (!calls.length) return [];
   const res = await fetch(url, {
     method: "POST",
@@ -58,27 +150,43 @@ async function rpcBatch(url: string, calls: { method: string; params: unknown[] 
     referrerPolicy: "no-referrer",
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw new Error("RPC HTTP " + res.status);
+  if (!res.ok) throw new RpcHttpError(res.status, parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null));
   const body = (await res.json()) as { id?: number; result?: unknown; error?: unknown }[];
   if (!Array.isArray(body)) throw new Error("RPC batch error");
   const byId = new Map(body.map((r) => [r?.id, r?.error === undefined ? r?.result : null]));
   return calls.map((_, i) => byId.get(i + 1) ?? null);
 }
 
+export async function rpcBatchWithRetry(
+  urls: readonly string[],
+  calls: { method: string; params: unknown[] }[],
+  opts?: RetryOptions,
+): Promise<(unknown | null)[]> {
+  if (!calls.length) return [];
+  const list = urls.length ? urls : [""];
+  return withRetry(async (attempt) => {
+    const url = list[attempt % list.length]!;
+    return rpcBatchOnce(url, calls);
+  }, opts);
+}
+
 /** Single batched eth_call (balanceOf) for all tracked ERC-20 tokens; returns lowercase address -> raw integer string or null. */
-export async function fetchTokenBalances(rpcUrl: string, account: string, tokens: readonly string[]): Promise<Record<string, string | null>> {
+export async function fetchTokenBalances(
+  rpcUrl: string,
+  account: string,
+  tokens: readonly string[],
+  fallbackUrls?: readonly string[],
+  retryOpts?: RetryOptions,
+): Promise<Record<string, string | null>> {
   const out: Record<string, string | null> = {};
   if (!tokens.length) return out;
   const data = "0x70a08231" + "0".repeat(24) + account.slice(2).toLowerCase();
   const calls = tokens.map((t) => ({ method: "eth_call", params: [{ to: t, data }, "latest"] }));
   let res: (unknown | null)[] = [];
   try {
-    res = await rpcBatch(rpcUrl, calls);
+    res = await rpcBatchWithRetry(rpcUrlsOf(rpcUrl, fallbackUrls), calls, retryOpts);
   } catch {
-    try {
-      await new Promise((r) => setTimeout(r, 1000));
-      res = await rpcBatch(rpcUrl, calls);
-    } catch { res = []; }
+    res = [];
   }
   tokens.forEach((t, i) => {
     const r = res[i];
@@ -88,8 +196,8 @@ export async function fetchTokenBalances(rpcUrl: string, account: string, tokens
 }
 
 /** Reads an ERC-20 contract's symbol, decimals and name from chain in one batch. */
-export async function fetchTokenMeta(rpcUrl: string, address: string): Promise<{ symbol: string; name: string; decimals: number }> {
-  const [code, symHex, decHex, nameHex] = await rpcBatch(rpcUrl, [
+export async function fetchTokenMeta(rpcUrl: string, address: string, fallbackUrls?: readonly string[]): Promise<{ symbol: string; name: string; decimals: number }> {
+  const [code, symHex, decHex, nameHex] = await rpcBatchWithRetry(rpcUrlsOf(rpcUrl, fallbackUrls), [
     { method: "eth_getCode", params: [address, "latest"] },
     { method: "eth_call", params: [{ to: address, data: "0x95d89b41" }, "latest"] },
     { method: "eth_call", params: [{ to: address, data: "0x313ce567" }, "latest"] },

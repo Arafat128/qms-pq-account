@@ -494,3 +494,18 @@ body.page { min-height: 100vh; }
 .asset-add { padding: 10px 12px; }
 .token-row-send { cursor: pointer; }
 .max-btn { align-self: flex-end; font-size: 12px; }
+
+/* Balance loading, updating, and error/retry states */
+.balance-loading { display: inline-flex; align-items: center; gap: 10px; }
+.balance-value-wrap { display: flex; flex-direction: column; gap: 4px; }
+.balance-status { color: var(--muted); }
+.balance-inline-err { display: inline-flex; align-items: center; gap: 8px; }
+.balance-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; }
+.retry-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--lime); background: transparent; color: var(--lime);
+  font: 600 11px var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
+  padding: 5px 10px; cursor: pointer;
+}
+.retry-btn:hover { background: var(--lime); color: var(--bg); }
+.inline-retry { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); background: var(--panel); }
