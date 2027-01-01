@@ -402,6 +402,10 @@ export function createDappHost(deps: DappHostDeps) {
       } catch (e) {
         // Nothing was signed and the review was put back: let the same review be sent again.
         if (isNothingSigned(e) && a.reviewId === null && !a.settled) a.reviewId = reviewId;
+        // K7-02: a close or disconnect during the send was held back. Clear the in-flight flag first, then deliver
+        // the held rejection if the send failed. A window left open keeps the request open so the user can reject it.
+        a.sending = false;
+        if (a.closeWhenSent && !a.settled) finish(a.id, { error: rejected() });
         throw e;
       } finally { a.sending = false; }
       if (sent.txHash) finish(a.id, { result: sent.txHash }, false);
