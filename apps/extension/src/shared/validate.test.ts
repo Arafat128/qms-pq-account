@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatUnits, parseAmount, toChecksumAddress, validateAddress, validateServiceUrl } from "./validate";
+import { formatCompactUnits, formatUnits, parseAmount, toChecksumAddress, validateAddress, validateServiceUrl } from "./validate";
 
 describe("addresses", () => {
   it("checksums per EIP-55", () => {
@@ -41,5 +41,27 @@ describe("service URLs", () => {
     expect(validateServiceUrl("https://user:pw@rpc.example").ok).toBe(false);
     expect(validateServiceUrl("javascript:alert(1)").ok).toBe(false);
     expect(validateServiceUrl("file:///etc/passwd").ok).toBe(false);
+  });
+});
+
+describe("formatCompactUnits", () => {
+  it("formats zero and exact whole/short decimals cleanly", () => {
+    expect(formatCompactUnits(0n, 6, 18)).toBe("0");
+    expect(formatCompactUnits(1_500_000n, 6, 6)).toBe("1.5");
+    expect(formatCompactUnits(1234n * 10n ** 18n, 6, 18)).toBe("1,234");
+  });
+
+  it("truncates long fractional balances to 6 decimals without rounding up", () => {
+    expect(formatCompactUnits(18409817950189910n, 6, 18)).toBe("0.018409");
+    expect(formatCompactUnits(1079904854027740n, 6, 18)).toBe("0.001079");
+    expect(formatCompactUnits(100000001n, 6, 8)).toBe("1");
+  });
+
+  it("never hides a tiny nonzero balance as 0", () => {
+    expect(formatCompactUnits(1n, 6, 18)).toBe("<0.000001");
+    expect(formatCompactUnits(999_999_999_999n, 6, 18)).toBe("<0.000001");
+    expect(formatCompactUnits(1n, 6, 8)).toBe("<0.000001");
+    expect(formatCompactUnits(1n, 6, 6)).toBe("0.000001");
+    expect(formatCompactUnits(1n, 2, 6)).toBe("<0.01");
   });
 });

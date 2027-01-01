@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { urgencyOf, type AccountView, type StateView, type TokenBalanceView } from "../../../shared/messages";
 import { api, errorText } from "../../api";
 import { foreignSlotsText, leafHomeSummary, rotationUrgency } from "../../copy";
-import { formatUnits, shortAddress } from "../../../shared/validate";
+import { formatCompactUnits, formatUnits, shortAddress } from "../../../shared/validate";
 import { isUnverifiedToken } from "../../../shared/tokens";
 import { resolveBalanceDisplay } from "../../../shared/balanceState";
+import { copyWithAutoClear } from "../../clipboard";
 import { Icon } from "../../components/Icon";
 import { TokenIcon } from "../../components/TokenIcon";
 import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../components/ui";
@@ -118,9 +119,16 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
               <span className="micro">Loading…</span>
             </span>
           )}
-          {balanceDisplay.kind === "value" && (
+          {balanceDisplay.kind === "value" && (() => {
+            const exactQms = formatUnits(BigInt(balanceDisplay.wei), 18, 18);
+            const compactQms = formatCompactUnits(BigInt(balanceDisplay.wei), 6, 18);
+            return (
             <span className="balance-value-wrap">
-              <span>{formatUnits(BigInt(balanceDisplay.wei), 6)}<span className="unit">QMS</span></span>
+              <span
+                className="balance-num"
+                title={exactQms + " QMS (click to copy exact)"}
+                onClick={() => { void copyWithAutoClear(exactQms).then(() => { toast("Copied exact balance: " + exactQms + " QMS"); }, () => undefined); }}
+              >{compactQms}<span className="unit">QMS</span></span>
               {balanceDisplay.refreshing && <span className="micro balance-status" data-testid="balance-updating">Updating…</span>}
               {!balanceDisplay.refreshing && balanceDisplay.staleError && onRetryView && (
                 <span className="balance-inline-err">
@@ -129,7 +137,8 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
                 </span>
               )}
             </span>
-          )}
+            );
+          })()}
           {balanceDisplay.kind === "error" && (
             <span className="balance-error" data-testid="balance-error">
               <span className="muted">Couldn&apos;t load balance</span>
@@ -222,7 +231,7 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
                 </span>
               </span>
               <span className="token-right">
-                <span className="mono token-bal" data-testid={"token-bal-" + t.symbol}>{t.balanceRaw === null ? "—" : formatUnits(BigInt(t.balanceRaw), Math.min(6, t.decimals), t.decimals)}</span>
+                <span className="mono token-bal" data-testid={"token-bal-" + t.symbol} title={t.balanceRaw === null ? undefined : formatUnits(BigInt(t.balanceRaw), t.decimals, t.decimals) + " " + t.symbol}>{t.balanceRaw === null ? "—" : formatCompactUnits(BigInt(t.balanceRaw), Math.min(6, t.decimals), t.decimals)}</span>
                 {t.custom && (
                   <button type="button" className="icon-btn sm-btn" title="Remove token" aria-label={"Remove " + t.symbol} data-testid="token-remove" onClick={async (e) => {
                     e.stopPropagation();

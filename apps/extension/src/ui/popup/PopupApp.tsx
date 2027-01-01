@@ -41,6 +41,7 @@ const SESSION_BALANCE_KEY = "pqBalanceCacheV1";
 
 /** Set when the background opened this window to approve a site's request. */
 const REQUEST_ID = (() => { const id = new URLSearchParams(location.search).get("request"); return id && /^[0-9a-f]{32}$/.test(id) ? id : null; })();
+const IS_FULL_TAB = new URLSearchParams(location.search).get("tab") === "1";
 
 export function PopupApp() {
   const [state, setState] = useState<StateView | null>(null);
@@ -193,6 +194,21 @@ export function PopupApp() {
           </span>
         </button>
         <div className="topbar-actions">
+          {!IS_FULL_TAB && (
+            <button
+              type="button"
+              className="lock-circle"
+              onClick={() => {
+                const url = chrome.runtime?.getURL?.("popup.html?tab=1") ?? "popup.html?tab=1";
+                chrome.tabs?.create?.({ url });
+              }}
+              aria-label="Open in tab"
+              title="Open in tab"
+              data-testid="open-in-tab"
+            >
+              <Icon name="expand" size={15} />
+            </button>
+          )}
           <button
             type="button"
             className={"notif-circle" + (route.name === "notifications" ? " active" : "")}

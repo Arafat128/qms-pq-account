@@ -59,6 +59,30 @@ export function formatUnits(wei: bigint, maxFraction = 6, decimals = 18): string
   return (neg ? "-" : "") + wholeStr + (frac ? "." + frac : "");
 }
 
+
+/**
+ * Compact display formatter for Home balance and token rows:
+ * - Truncates (never rounds up) to at most maxFraction decimals (default 6).
+ * - Never hides a nonzero balance: tiny positive amounts below 10^-maxFraction display as "<0.000001".
+ * - Use formatUnits(..., decimals, decimals) for exact values (Send, Max, Review, tooltips, copy).
+ */
+export function formatCompactUnits(wei: bigint, maxFraction = 6, decimals = 18): string {
+  const neg = wei < 0n;
+  const abs = neg ? -wei : wei;
+  if (abs === 0n) return "0";
+  const shownDecimals = Math.max(0, Math.min(maxFraction, decimals));
+  const base = 10n ** BigInt(decimals);
+  const whole = abs / base;
+  const fullFrac = (abs % base).toString().padStart(decimals, "0");
+  const frac = fullFrac.slice(0, shownDecimals).replace(/0+$/, "");
+  if (whole === 0n && !frac) {
+    if (shownDecimals === 0) return (neg ? "-" : "") + "<1";
+    return (neg ? "-" : "") + "<0." + "0".repeat(shownDecimals - 1) + "1";
+  }
+  const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (neg ? "-" : "") + wholeStr + (frac ? "." + frac : "");
+}
+
 export type UrlCheck = { ok: true; url: string; pattern: string } | { ok: false; error: string };
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
 

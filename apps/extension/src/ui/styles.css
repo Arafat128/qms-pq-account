@@ -509,3 +509,13 @@ body.page { min-height: 100vh; }
 }
 .retry-btn:hover { background: var(--lime); color: var(--bg); }
 .inline-retry { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); background: var(--panel); }
+
+/* Compact one-line balance & full-tab centered layout */
+.balance-card .balance { font-size: 28px; line-height: 1.15; }
+.balance-num { display: inline-flex; align-items: baseline; white-space: nowrap; cursor: pointer; }
+.balance-num:hover { color: var(--lime); }
+@media (min-width: 440px) {
+  body { display: flex; justify-content: center; align-items: flex-start; min-height: 100vh; padding: 24px 16px; background: var(--bg); }
+  #root { width: 100%; max-width: 420px; }
+  .app { width: 100%; max-width: 420px; height: min(760px, calc(100vh - 48px)); margin: 0 auto; }
+}
