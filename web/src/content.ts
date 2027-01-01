@@ -1,4 +1,5 @@
 export const GITHUB = "https://github.com/Arafat128/qms-pq-account";
+export const RELEASE_ZIP = "https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip";
 export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0";
 export const LICENSE = "https://github.com/Arafat128/qms-pq-account/blob/main/LICENSE";
 export const ISSUES = "https://github.com/Arafat128/qms-pq-account/issues";
@@ -47,6 +48,26 @@ export const EIP6963_SNIPPET = `window.addEventListener("eip6963:announceProvide
 window.dispatchEvent(new Event("eip6963:requestProvider"));`;
 
 export const FAQS = [
+  {
+    q: "How do I swap tokens in PQ Wallet?",
+    a: "Click Swap on Home and choose two of the five built-in tokens: WQMS, USDC, USDT, WETH and WBTC. The wallet compares the direct QWAP route with the route through WQMS and picks the higher output. Default slippage is 0.5%, and you can also choose 0.1% or 1%. Before you sign, the review shows the minimum you will receive. If needed, the wallet approves the exact amount and then sends the swap.",
+  },
+  {
+    q: "Can I swap native QMS or custom tokens?",
+    a: "No. The in-wallet swap supports only WQMS, USDC, USDT, WETH and WBTC on QMS Testnet 2. Wrap native QMS into WQMS before swapping it. Custom tokens are not supported by the swap screen.",
+  },
+  {
+    q: "What happens if my balance fails to load?",
+    a: "PQ Wallet shows your last cached balance immediately while it updates, or a loading indicator if no cached balance exists. It retries temporary network errors automatically. If loading still fails, select Retry. Locking the wallet clears cached balances.",
+  },
+  {
+    q: "Why are my balances shortened, and how do I see the full amount?",
+    a: "Home shows up to six decimal places. Hover over a balance to see the full value. Send, Max and swap screens use exact amounts.",
+  },
+  {
+    q: "How do I install PQ Wallet and open it in a browser tab?",
+    a: "Download pq-wallet-extension-v1.2.0.zip from GitHub Releases, extract it, and load the extracted folder with Developer Mode enabled in Chrome or Edge Extensions. Click Open in tab in the wallet popup header to open the wallet in a separate browser tab.",
+  },
   {
     q: "Why does PQ Wallet use LMS signatures instead of ECDSA?",
     a: "Standard Ethereum wallets rely on secp256k1 ECDSA, which a sufficiently powerful quantum computer could break using Shor's algorithm. PQ Wallet replaces ECDSA owner keys entirely with stateful Leighton-Micali Signatures (LMS, RFC 8554 / NIST SP 800-208), whose security depends solely on SHA-256 hash resistance.",

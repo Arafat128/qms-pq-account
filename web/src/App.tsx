@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DecryptedText } from "./components/DecryptedText";
 import { TypeLines } from "./components/TypeLines";
 import {
-  BUNDLER, CONTRACTS, EIP6963_SNIPPET, EXPLORER, FAQS, GITHUB, ISSUES, LICENSE, RELEASE, STAGES, TELEGRAM, TELEGRAM_CHAT,
+  BUNDLER, CONTRACTS, EIP6963_SNIPPET, EXPLORER, FAQS, GITHUB, ISSUES, LICENSE, RELEASE, RELEASE_ZIP, STAGES, TELEGRAM, TELEGRAM_CHAT,
 } from "./content";
 import { formatCount, useLiveStats, usePrefersReducedMotion } from "./hooks";
 import { mountPipeline } from "./viz/pipeline";
@@ -159,13 +159,14 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
       </section>
       <Ticker />
       <Features />
+      <WalletFeatures go={go} />
       <Architecture />
     </>
   );
 }
 
 function Ticker() {
-  const items = ["Smart Account · ERC-4337", "Browser Extension · EIP-6963", "WalletConnect v2", "Live Bundler", "Argon2id + AES-256-GCM", "MIT License"];
+  const items = ["Smart Account · ERC-4337", "QWAP Token Swaps", "Browser Extension · EIP-6963", "WalletConnect v2", "Live Bundler", "Argon2id + AES-256-GCM", "MIT License"];
   const loop = [...items, ...items];
   return (
     <div className="ticker" aria-hidden="true">
@@ -201,6 +202,37 @@ function Features() {
         <p>Stateful LMS hash-based signatures (RFC 8554 / NIST SP 800-208) verified on-chain instead of quantum-vulnerable ECDSA, with zero ECDSA owner keys.</p>
         <span>LMS_SHA256_M32_H10</span>
       </article>
+    </section>
+  );
+}
+
+function WalletFeatures({ go }: { go: (href: string) => void }) {
+  return (
+    <section className="wallet-features" id="wallet-features">
+      <div className="sechead">
+        <div className="idx">PQ Wallet v1.2.0</div>
+        <h2>Swap and manage<br />your tokens</h2>
+        <div className="side">QMS Testnet 2</div>
+      </div>
+      <div className="sec-grid">
+        <article>
+          <h3>Swap on QWAP</h3>
+          <p>Click Swap on Home to exchange WQMS, USDC, USDT, WETH and WBTC. PQ Wallet compares the direct route with the route through WQMS and chooses the higher output. Native QMS must be wrapped to WQMS before you can swap it.</p>
+        </article>
+        <article>
+          <h3>Review Before Signing</h3>
+          <p>Default slippage is 0.5%, with 0.1% and 1% also available. The review shows the exact estimate and the minimum you will receive. If approval is needed, the wallet approves exactly the amount being swapped, then sends the swap.</p>
+        </article>
+        <article>
+          <h3>Reliable Balances</h3>
+          <p>Your last cached balance appears instantly while the wallet updates it. Temporary failures are retried automatically. If there is no cached balance, you see a loading indicator, or an error with Retry if loading fails.</p>
+        </article>
+        <article>
+          <h3>Readable Amounts and Full-Tab View</h3>
+          <p>Home shows balances with up to six decimal places; hover to see the full value. Send, Max and swap screens use exact amounts. Click Open in tab in the popup header to use the wallet in a separate browser tab.</p>
+        </article>
+      </div>
+      <p className="wallet-features-link"><a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Installation and usage guide →</a> <a href={RELEASE} target="_blank" rel="noopener">What changed in v1.2.0 ↗</a></p>
     </section>
   );
 }
@@ -351,7 +383,7 @@ function Docs() {
     <section className="page-block">
       <div className="sechead">
         <div className="idx">Docs</div>
-        <h2>Developer &amp;<br />user docs</h2>
+        <h2>Install &amp;<br />user docs</h2>
         <div className="side">Install · integrate · verify</div>
       </div>
       <p className="page-lead">Everything needed to install PQ Wallet, integrate dApps via EIP-6963, and verify QMS Testnet 2 contracts.</p>
@@ -366,9 +398,52 @@ function Docs() {
       </div>
       {tab === "quickstart" && (
         <div className="doc-steps">
-          <article><span>01</span><h3>Install Extension v1.2.0</h3><p>Download the signed release archive from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a>, open Chrome or Edge Extensions, enable Developer Mode, and load the unpacked bundle.</p></article>
-          <article><span>02</span><h3>Initialize LMS Vault</h3><p>Generate a fresh post-quantum LMS key tree secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and confirm network selection: QMS Testnet 2 (Chain ID 19480).</p></article>
+          <article><span>01</span><h3>Install Extension v1.2.0</h3><p>Download <a href={RELEASE_ZIP} target="_blank" rel="noopener"><code>pq-wallet-extension-v1.2.0.zip</code></a> from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a> and extract it. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable Developer Mode, click Load unpacked, and select the extracted folder containing <code>manifest.json</code>.</p></article>
+          <article><span>02</span><h3>Initialize LMS Vault</h3><p>Create a wallet or restore an existing one. Your post-quantum LMS keys are secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and encrypted backup. PQ Wallet uses QMS Testnet 2 (Chain ID 19480).</p></article>
           <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.2 via the factory and verifies your LMS signature on-chain.</p></article>
+        </div>
+      )}
+      {tab === "quickstart" && (
+        <div className="wallet-docs">
+          <div className="sechead">
+            <div className="idx">Usage guide</div>
+            <h2>Using v1.2.0</h2>
+          </div>
+          <div className="sec-grid">
+            <article>
+              <h3>Swap Tokens</h3>
+              <p>Click Swap on Home. Choose two of WQMS, USDC, USDT, WETH and WBTC, enter an amount, and review the live quote. The wallet compares the direct QWAP route and the route through WQMS and uses the one with the higher output.</p>
+              <p>Native QMS must be wrapped to WQMS before swapping. Custom tokens cannot be swapped here, and a swap needs available liquidity.</p>
+            </article>
+            <article>
+              <h3>Slippage and Approval</h3>
+              <p>Slippage defaults to 0.5%; 0.1% and 1% are also available. It determines the minimum received shown on the review screen. The swap fails if it would return less.</p>
+              <p>If needed, the first transaction approves the exact swap amount and the second performs the swap. Each transaction uses a one-time LMS key. An existing sufficient allowance lets the wallet skip the approval.</p>
+            </article>
+            <article>
+              <h3>Balances</h3>
+              <p>Cached balances appear instantly and are marked Updating… while the wallet checks the network. Without a cached balance, the wallet shows a loading indicator. It retries temporary errors and provides Retry if loading fails. Locking clears the balance cache.</p>
+              <p>Home shows up to six decimal places, with the full value on hover. Send, Max and swap screens use exact amounts.</p>
+            </article>
+            <article>
+              <h3>Open in Tab and Updates</h3>
+              <p>Click Open in tab in the popup header to open the wallet in a separate browser tab. The installed version appears at the bottom of Settings.</p>
+              <p>To update, back up your wallet, replace the files in your existing extension folder with the extracted <a href={RELEASE_ZIP} target="_blank" rel="noopener">pq-wallet-extension-v1.2.0.zip</a>, and click Reload on the browser's Extensions page. Keep the extension installed so its local browser data is preserved.</p>
+            </article>
+          </div>
+          <div className="sechead">
+            <div className="idx">Release fixes</div>
+            <h2>Swap and balance fixes</h2>
+          </div>
+          <ul className="wallet-fixes">
+            <li>The wallet refuses a swap if the minimum received would be zero.</li>
+            <li>The wallet shows when an approval is still waiting for confirmation. If the approval succeeds but the swap fails, it says so and warns that the router approval may remain.</li>
+            <li>Swap estimates, minimum received, confirmation screens and new swap entries in Activity show exact amounts.</li>
+            <li>Switching accounts clears the previous account&apos;s swap balances, shows any error loading the new balances, and offers Retry.</li>
+            <li>Swap review errors describe the cause, such as a network failure, timeout or rate limit.</li>
+            <li>Locking the wallet clears cached balances, including balances from requests that finish after locking.</li>
+            <li>An older balance request cannot overwrite a newer balance after a transaction, and an open wallet keeps the latest known balance if a refresh fails.</li>
+          </ul>
         </div>
       )}
       {tab === "dapp" && (
@@ -396,6 +471,7 @@ function Docs() {
           <article><h3>Hash-Based Stateful LMS</h3><p>Built on RFC 8554 and NIST SP 800-208 using SHA-256 (LMS_SHA256_M32_H10). Security relies strictly on cryptographic hash pre-image resistance rather than elliptic curves vulnerable to Shor's algorithm.</p></article>
           <article><h3>One-Time Leaf Protection</h3><p>Every signature consumes a unique one-time leaf index (0–1,023). The extension reserves the leaf atomically before signing and cross-checks on-chain state to prevent accidental leaf reuse.</p></article>
           <article><h3>On-Chain ERC-4337 Verification</h3><p>All UserOperations pass through canonical EntryPoint v0.7 and are validated directly by PQAccountV2.2 + LMSVerifierHarness without relying on any centralized co-signer.</p></article>
+          <article><h3>Swaps and Cached Balances</h3><p>Swap approvals are limited to the exact amount of the swap. The wallet refuses swaps whose minimum received is zero. If an approval succeeds and the swap fails, the wallet warns that the approval may remain. Cached balances are kept only for the browser session and cleared when the wallet locks.</p></article>
           <article><h3>Non-Custodial Local Signing</h3><p>Private seeds and Merkle state never leave your device. Vault material is encrypted at rest using Argon2id and AES-256-GCM, reinforced by delayed key rotation and on-chain daily spending limits.</p></article>
         </div>
       )}
@@ -420,6 +496,7 @@ function Roadmap() {
             <li>PQAccountV2.2 &amp; LMSVerifierHarness verified on QMS Testnet 2</li>
             <li>Dedicated public ERC-4337 v0.7 Bundler live</li>
             <li>Chrome &amp; Edge Extension v1.2.0 with EIP-6963 &amp; WalletConnect v2</li>
+            <li>In-wallet QWAP swaps, cached balances and Open in tab</li>
             <li>Argon2id + AES-256-GCM vault &amp; on-chain daily spending limits</li>
           </ul>
         </article>

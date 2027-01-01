@@ -144,3 +144,12 @@ h1 .lm{color:var(--lime)}
   .ticker-track{animation:none}
   .cur{display:none}
 }
+
+.wallet-features{border-bottom:1px solid var(--line)}
+.wallet-features .sec-grid article,.wallet-docs .sec-grid article{border-bottom:1px solid var(--line);min-width:0}
+.wallet-features p+p,.wallet-docs p+p{margin-top:12px}
+.wallet-features-link{display:flex;flex-wrap:wrap;gap:12px 28px;padding:22px 28px;margin:0;font:500 12px var(--mono);text-transform:uppercase;letter-spacing:.06em}
+.wallet-fixes{margin:0;padding:24px 28px 28px 48px;color:var(--muted);line-height:1.6}
+.wallet-fixes li+li{margin-top:10px}
+.doc-steps code,.wallet-docs code{overflow-wrap:anywhere;font-family:var(--mono);font-size:.88em}
+@media (max-width:980px){.wallet-docs .sec-grid{grid-template-columns:1fr}.wallet-features .sec-grid{grid-template-columns:1fr}.wallet-docs .sec-grid article,.wallet-features .sec-grid article{border-right:0}}
