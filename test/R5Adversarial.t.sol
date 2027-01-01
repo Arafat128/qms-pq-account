@@ -477,6 +477,7 @@ contract R5AdversarialTest is V2TestBase {
         assertFalse(execOk(logs, 0));
         assertEq(account.keyEpoch(), 0);
         assertTrue(pendingRoot() == B_ROOT && pendingAfter() != 0, "proposal lost");
+        assertTrue(account.finalizeTried(), "C-09: a failed included finalize must be visible");
         // a second finalize of the same proposal is refused now
         rejected(signedOpDir(KEY_B, 1, 1, finalizeCall(B_ROOT)));
         // the owner cancels and proposes again: the new proposal gets a fresh finalize

@@ -1,7 +1,8 @@
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { concatBytes, fromUtf8, readU32, u32, utf8, zeroize } from "./bytes.ts";
-import { PQ_ACCOUNT_FACTORY, TOTAL_LEAVES } from "./constants.ts";
+import { TOTAL_LEAVES } from "./constants.ts";
 import { fail } from "./errors.ts";
+import { factoryByAddress } from "./factories.ts";
 import { predictAccountAddress } from "./userop.ts";
 
 export type KeyStatus = "active" | "pending" | "retired";
@@ -61,6 +62,8 @@ export interface VaultData {
    * Vault only, never part of a backup.
    */
   retirements?: Record<string, { epoch: number; root: Hex; block: string | null; at: number }[]>;
+  /** Guided v2.2 → v2.4 moves, by source account id. Vault only. */
+  migrations?: Record<string, { fromId: string; toId: string; status: "created" | "partial" | "failed" | "done"; completed: string[]; lastError: string | null; startedAt: string }>;
 }
 // (C-03) `at` is the chain time in seconds when the retirement was first seen; `block` the head then, if known.
 
@@ -86,6 +89,7 @@ export function encodeVault(d: VaultData): Uint8Array {
     // v2 (R5): pre-R5 builds refuse this payload instead of unlocking and rebuilding one-time-key state they cannot read.
     v: 2, keysChangedAt: d.keysChangedAt, peers: d.peers, lastBackupAt: d.lastBackupAt, leaves: d.leaves, bv: d.bv, rotops: d.rotops, pendops: d.pendops, pending: d.pending, installId: d.installId,
     ...(d.retirements && Object.keys(d.retirements).length ? { retirements: d.retirements } : {}),
+    ...(d.migrations && Object.keys(d.migrations).length ? { migrations: d.migrations } : {}),
     accounts: d.accounts.map((a) => ({
       id: a.id, label: a.label, address: a.address, factory: a.factory, salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt,
       keys: a.keys.map((k) => {
@@ -117,7 +121,7 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
     if (!a || typeof a.id !== "string" || !/^[0-9a-f]{32}$/.test(a.id) || ids.has(a.id)) fail("CORRUPTED", "bad account id");
     ids.add(a.id);
     if (typeof a.address !== "string" || !isAddress(a.address, { strict: false }) || typeof a.factory !== "string" || !isAddress(a.factory, { strict: false })) fail("CORRUPTED", "bad account address");
-    if (getAddress(a.factory) !== getAddress(PQ_ACCOUNT_FACTORY)) fail("CORRUPTED", "account uses an unknown factory");
+    if (!factoryByAddress(a.factory)) fail("CORRUPTED", "account uses an unknown factory");
     if (typeof a.salt !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(a.salt)) fail("CORRUPTED", "bad account salt");
     if (typeof a.dailyLimit !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(a.dailyLimit) || BigInt(a.dailyLimit) >= 1n << 128n) fail("CORRUPTED", "bad daily limit");
     if (!isIso(a.createdAt) || !Array.isArray(a.keys) || !a.keys.length) fail("CORRUPTED", "bad account record");
@@ -140,7 +144,7 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
     const first = keys.find((k) => k.epoch === 0);
     if (!first) fail("CORRUPTED", "account is missing its initial key");
     const address = getAddress(a.address);
-    if (predictAccountAddress(first!.I, first!.root, BigInt(a.dailyLimit), BigInt(a.salt)) !== address) fail("CORRUPTED", "account address does not match its initial key");
+    if (predictAccountAddress(first!.I, first!.root, BigInt(a.dailyLimit), BigInt(a.salt), getAddress(a.factory)) !== address) fail("CORRUPTED", "account address does not match its initial key");
     if (addrs.has(address)) fail("CORRUPTED", "duplicate account");
     addrs.add(address);
     return { id: a.id, label: validLabel(a.label), address, factory: getAddress(a.factory), salt: a.salt, dailyLimit: a.dailyLimit, createdAt: a.createdAt, keys };
@@ -193,7 +197,18 @@ export function decodeVault(b: Uint8Array, opts: { allowLeaves: boolean }): Vaul
       });
     }
   }
-  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}), ...(retirements && Object.keys(retirements).length ? { retirements } : {}) };
+  let migrations: VaultData["migrations"];
+  if (j.migrations !== undefined) {
+    if (typeof j.migrations !== "object" || j.migrations === null || Array.isArray(j.migrations)) fail("CORRUPTED", "bad migration record");
+    migrations = {};
+    for (const [fromId, m] of Object.entries<any>(j.migrations)) {
+      if (!/^[0-9a-f]{32}$/.test(fromId) || !m || m.fromId !== fromId || typeof m.toId !== "string" || !/^[0-9a-f]{32}$/.test(m.toId)) fail("CORRUPTED", "bad migration record");
+      if (!["created", "partial", "failed", "done"].includes(m.status) || !Array.isArray(m.completed) || m.completed.length > 16) fail("CORRUPTED", "bad migration record");
+      if (!(m.lastError === null || typeof m.lastError === "string") || typeof m.startedAt !== "string") fail("CORRUPTED", "bad migration record");
+      migrations[fromId] = { fromId, toId: m.toId, status: m.status, completed: m.completed.map(String), lastError: m.lastError, startedAt: m.startedAt };
+    }
+  }
+  return { v: 1, accounts, keysChangedAt: j.keysChangedAt, lastBackupAt: j.lastBackupAt, leaves, ...(j.bv !== undefined ? { bv: j.bv } : {}), ...(rotops ? { rotops } : {}), ...(pendops ? { pendops } : {}), ...(pending ? { pending } : {}), ...(j.installId ? { installId: j.installId } : {}), ...(j.peers?.length ? { peers: [...j.peers] } : {}), ...(retirements && Object.keys(retirements).length ? { retirements } : {}), ...(migrations && Object.keys(migrations).length ? { migrations } : {}) };
 }
 
 export function wipeVault(d: VaultData | null | undefined): void {

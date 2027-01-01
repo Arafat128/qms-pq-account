@@ -60,7 +60,10 @@ export type Request =
   | { type: "disconnectSite"; origin: string }
   | { type: "disconnectAllSites" }
   | { type: "wcPair"; uri: string }
-  | { type: "wcDisconnect"; topic: string };
+  | { type: "wcDisconnect"; topic: string }
+  | { type: "getMigration" }
+  | { type: "startMigration"; confirm: true }
+  | { type: "migrateStep"; assetId: string; confirm: true };
 
 export type RequestType = Request["type"];
 
@@ -311,6 +314,14 @@ export interface ResponseMap {
   getForeignLeafAlert: ForeignLeafView; acknowledgeForeignLeaves: { cleared: number };
   dappGetRequest: DappRequestView; dappApprove: null; dappReject: null; dappReviewTx: ReviewView; dappSendTx: SentView;
   listConnections: ConnectionsView; disconnectSite: null; disconnectAllSites: null; wcPair: null; wcDisconnect: null;
+  getMigration: MigrationView; startMigration: MigrationView; migrateStep: MigrationView;
+}
+
+export interface MigrationAssetView { id: string; kind: "seed" | "deploy" | "token" | "native"; symbol: string; amountWei: string; done: boolean }
+export interface MigrationView {
+  fromId: string; fromAddress: string; fromVersion: string; toId: string | null; toAddress: string | null;
+  factoryReady: boolean; status: string; assets: MigrationAssetView[]; remaining: MigrationAssetView[];
+  lastError: string | null; steps: string[];
 }
 
 export interface RecoveryPhraseView { words: string[] }
@@ -361,6 +372,9 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   disconnectAllSites: {},
   wcPair: { uri: { check: str(10, 1000, /^\s*wc:/) } },
   wcDisconnect: { topic: { check: str(64, 64, /^[0-9a-f]+$/) } },
+  getMigration: {},
+  startMigration: { confirm: { check: (v) => v === true } },
+  migrateStep: { assetId: { check: str(1, 32, /^[A-Za-z0-9:_-]+$/) }, confirm: { check: (v) => v === true } },
   createVault: { password: { check: passphrase } },
   unlock: { password: { check: passphrase } },
   createAccount: { label: { check: label }, dailyLimit: { check: amount, optional: true } },

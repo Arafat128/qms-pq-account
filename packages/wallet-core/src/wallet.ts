@@ -10,8 +10,8 @@ import { FailoverBundler, type SelfBundler } from "./bundlers.ts";
 import { deletePendingOp, loadPendingOps, mergeStoredPendingOps, pendingOpsFromJson, pendingOpsToJson, putPendingOp, type StoredPendingOp } from "./pendingops.ts";
 import {
   DEFAULT_BUNDLER_URL, DEFAULT_DAILY_LIMIT_WEI, DEFAULT_MAX_GAS_COST_WEI, DEFAULT_RPC_URL, DEFAULT_SAFETY_MARGIN,
-  ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY, QMS_TESTNET_CHAIN_ID,
-  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
+  ENTRYPOINT_V07, GUARD_WINDOW, MIN_SAFETY_MARGIN, CANCEL_ONLY_LEAVES, CANCEL_ONLY_LEAVES_START, NORMAL_LEAVES, QMS_TESTNET_CHAIN_ID,
+  RESERVED_LEAVES, RESTORE_SKIP_SPAN, ROTATE_URGENT_AT, DEFAULT_MAX_ROTATION_GAS_COST_WEI, DEFAULT_MAX_DEPLOY_GAS_COST_WEI, PROPOSE_LEAVES, RECOVERY_LEAF_GAP, RESYNC_JITTER_SPAN, RETIRE_CONFIRM_BLOCKS, RETIRE_CONFIRM_BLOCKS_SINGLE_RPC, UNPROVEN_JUMP_LIMIT, ROTATION_MAX_CALL_GAS, ROTATION_MAX_PREVERIFICATION_GAS, ROTATION_MAX_VERIFICATION_GAS, SIGN_GRIND, TOTAL_LEAVES, VERIFICATION_GAS_DEPLOYED, VERIFICATION_GAS_PROPOSE, VERIFICATION_GAS_WITH_DEPLOY, V24_VERIFICATION_GAS_WITH_DEPLOY, CANCEL_VERIFICATION_GAS, CANCEL_CALL_GAS, CANCEL_PREVERIFICATION_GAS, PROPOSE_CALL_GAS, PROPOSE_PREVERIFICATION_GAS, WARN_AT,
 } from "./constants.ts";
 import { USEROP_GAS, defaultGas, marginedGas, type GasKind } from "./useropGas.ts";
 
@@ -50,6 +50,8 @@ import { isUnsigned, loadRotationOps, mergeRotationOps, putRotationOp, rotationO
 import { STORAGE_KEYS, type StorageAdapter } from "./storage.ts";
 import { ACCOUNT_ABI, DEFAULT_BUNDLER_GAS_LIMITS, FACTORY_ABI, bundleGasFigures, fitEip7623Floor, dummySignature, nonceForLeaf, packUserOp, predictAccountAddress, userOpHash, type BundlerGasLimits, type UserOperationV07 } from "./userop.ts";
 import { BACKUP_FORMAT, decodeVault, encodeVault, validLabel, wipeVault, type AccountRecord, type KeyRecord, type LeafSnapshot, type VaultData } from "./vaultdata.ts";
+import { accountVersionOf, factoryByVersion, newestDeployedFactory, type AccountVersion } from "./factories.ts";
+import { BUILTIN_TOKENS, MIGRATION_DEPLOY_SEED_WEI, MIGRATION_GAS_RESERVE_WEI, encodeErc20Transfer, type MigrationAsset, type MigrationRecord } from "./migration.ts";
 
 const UPDATE_WALLET = "Update PQ Wallet to v1.2.1";
 
@@ -137,6 +139,22 @@ export interface AccountInfo {
 export interface CreateAccountOptions {
   /** PQAccountV2 initial daily limit for native QMS, in wei. Part of the address. Default 0.1 QMS. */
   dailyLimitWei?: bigint | string | number;
+  /** Factory version. Default: the newest factory that has a pinned address (v2.2 until v2.4 is deployed). */
+  factoryVersion?: AccountVersion;
+}
+
+export interface MigrationPlan {
+  fromId: string;
+  fromAddress: Address;
+  fromVersion: AccountVersion;
+  toId: string | null;
+  toAddress: Address | null;
+  factoryReady: boolean;
+  status: MigrationRecord["status"] | "idle";
+  assets: MigrationAsset[];
+  remaining: MigrationAsset[];
+  lastError: string | null;
+  steps: string[];
 }
 
 export interface LeafStatus {
@@ -816,14 +834,18 @@ export class WalletCore {
     try { dailyLimit = BigInt(opts.dailyLimitWei ?? DEFAULT_DAILY_LIMIT_WEI); } catch { return fail("INVALID_INPUT", "dailyLimitWei must be an integer"); }
     if (dailyLimit < 0n || dailyLimit >= 1n << 128n) fail("INVALID_INPUT", "dailyLimitWei out of uint128 range");
     const { key, tree } = this.newKey(0);
-    const address = predictAccountAddress(key.I, key.root, dailyLimit, 0n);
+    const rec = opts.factoryVersion ? factoryByVersion(opts.factoryVersion) : newestDeployedFactory();
+    const pinned = rec.address;
+    if (pinned === null) fail("INVALID_INPUT", "the PQAccount v" + rec.version + " factory is not deployed yet; new accounts stay on the live factory until that deploy is reviewed");
+    const factory = getAddress(pinned!);
+    const address = predictAccountAddress(key.I, key.root, dailyLimit, 0n, factory);
     try {
-      const onchain = await this.chain.factoryAddress(key.I, key.root, dailyLimit, 0n);
+      const onchain = await this.chain.factoryAddress(key.I, key.root, dailyLimit, 0n, factory);
       if (onchain !== address) fail("KEY_MISMATCH", "factory reports a different account address; refusing to create the account");
     } catch (e) { if (e instanceof CoreError && e.code === "KEY_MISMATCH") throw e; }
     await s.leaves.init(rootKey(key), 0);
     const a: AccountRecord = {
-      id: bytesToHex(randomBytes(16)), label: l, address, factory: getAddress(PQ_ACCOUNT_FACTORY), salt: "0", dailyLimit: dailyLimit.toString(),
+      id: bytesToHex(randomBytes(16)), label: l, address, factory, salt: "0", dailyLimit: dailyLimit.toString(),
       createdAt: now(), keys: [key],
     };
     s.data.accounts.push(a);
@@ -1675,12 +1697,19 @@ export class WalletCore {
       const p = a.keys.find((k) => k.status === "pending");
       if (!p || !cs.deployed || !cs.pending || !eqHex(cs.pending.root, p.root)) fail("KEY_MISMATCH", "the pending key on chain is not this wallet's pending key");
       key = p!;
+      // C-09: v2.4 accepts one included finalize per proposal. A failed included finalize blocks retries.
+      if (accountVersionOf(a.factory) === "2.4") {
+        const tried = await this.readFinalizeTried(a.address);
+        if (tried) fail("INVALID_INPUT", "this finalize already ran and failed, so v2.4 will not accept another try on the same proposal. Cancel the rotation, then propose again. Nothing was signed.");
+      }
     }
     // V2.3 caps each gas field of a rotation op. A proposal from an undeployed account would carry the ~4.5M
     // deployment verification gas, far above the 600k ceiling, so it can never land: deploy first.
     if (mode === "propose" && !cs.deployed) fail("INVALID_INPUT", "this account is not deployed yet, and PQAccountV2.3 rejects a rotation proposal bundled with deployment; deploy the account first (send from it, or use deploymentCall from any funded account), then rotate. Nothing was signed.");
     const st = await this.ensureLeafState(a, key, cs);
-    const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : TOTAL_LEAVES;
+    // C-12: v2.4 finalize must use a leaf below 1008. v2.2 still allows the full 1024.
+    const finalizeLimit = mode === "finalize" && accountVersionOf(a.factory) === "2.4" ? NORMAL_LEAVES : TOTAL_LEAVES;
+    const limit = mode === "normal" ? NORMAL_LEAVES : mode === "propose" ? CANCEL_ONLY_LEAVES_START : mode === "finalize" ? finalizeLimit : TOTAL_LEAVES;
     // B-08: once the ordinary leaves are gone, a cancel takes a cancel-only leaf (1016..1023) rather than a propose leaf,
     // so cancels never eat into the 8 proposals; the contract's counting argument (cancels <= proposals <= 8) still
     // leaves a cancel-only leaf free while anything is pending.
@@ -1688,7 +1717,9 @@ export class WalletCore {
     const cancelLeaf = cancelOnly ? await this.pickCancelLeaf(a.address, key.epoch, st) : null;
     const proposeLeaf = mode === "propose" ? await this.pickProposeLeaf(a.address, key.epoch, st) : null;
     if (!cancelOnly && mode !== "propose" && st.next >= limit) {
-      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)" : "no leaves left on this key");
+      fail("KEYS_EXHAUSTED", mode === "normal" ? "all 1008 ordinary leaves are used; only key rotation is possible now (executeRotation)"
+        : mode === "finalize" && accountVersionOf(a.factory) === "2.4" ? "this v2.4 key has no ordinary leaf left for finalize (limit 1008). Cancel the rotation and prepare a fresh key. Nothing was signed."
+        : "no leaves left on this key");
     }
     if (mode === "normal" && spend && cs.deployed && spend.value > 0n && spend.to !== a.address) {
       const room = await this.chain.spendRoom(a.address, spend.to);
@@ -1776,9 +1807,11 @@ export class WalletCore {
       // K7-01: a successful but tiny estimate is not a safe limit. Raise each field to the measured need for this
       // operation kind. The shared minimums alone sit below those measurements.
       if (gasKind === "sendDeploy") {
+        // P10M-01: the v2.4 bytecode is larger; forge measured 4,960,965 gas for a v2.4 counterfactual deploy.
+        const deployFloor = accountVersionOf(a.factory) === "2.4" ? V24_VERIFICATION_GAS_WITH_DEPLOY : VERIFICATION_GAS_WITH_DEPLOY;
         // K7-03: deployment keeps the fixed 4.5M verification floor. Call and preVerification stay at least the
         // shared minimums, including after margins are shrunk toward a low estimate.
-        if (draft.verificationGasLimit < VERIFICATION_GAS_WITH_DEPLOY) draft.verificationGasLimit = VERIFICATION_GAS_WITH_DEPLOY;
+        if (draft.verificationGasLimit < deployFloor) draft.verificationGasLimit = deployFloor;
         const min = USEROP_GAS.minimums;
         if (draft.callGasLimit < BigInt(min.callGas)) draft.callGasLimit = BigInt(min.callGas);
         if (draft.preVerificationGas < BigInt(min.preVerificationGas)) draft.preVerificationGas = BigInt(min.preVerificationGas);
@@ -1837,14 +1870,18 @@ export class WalletCore {
     // Same test as PQAccountV2._checkGasCost: gasLimit <= cap / maxFeePerGas, against the lower of ours and the account's.
     // R5 gas: propose, cancel and finalize use the separate, higher rotation cap; ordinary sends keep the normal cap.
     const rotationOp = mode !== "normal";
-    const capWei = rotationOp ? this.rotationCapWei(cs) : this.normalCapWei(cs);
+    const deployOp = !rotationOp && deploy && accountVersionOf(a.factory) === "2.4";
+    const capWei = rotationOp ? this.rotationCapWei(cs) : deployOp ? DEFAULT_MAX_DEPLOY_GAS_COST_WEI : this.normalCapWei(cs);
     if (rotationOp && totalGas > capWei / draft.maxFeePerGas) {
       const what = mode === "cancel" ? "a cancel with tight limits" : mode === "propose" ? "a proposal with fixed limits" : "a finalize";
       const v22 = cs.deployed && (cs.rotationGasCostCapWei === null || cs.rotationGasCostCapWei === undefined)
         ? " This account has no separate on-chain rotation cap (PQAccountV2.2), so its normal gas cost cap applies; only an account from the V2.3 factory lifts it." : "";
       fail(mode === "cancel" ? "CANCEL_GAS_CAPPED" : "ROTATION_GAS_CAPPED", what + " (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + totalGas * draft.maxFeePerGas + " wei, above the rotation gas cost cap of " + capWei + " wei; nothing was signed. Retry when the fee is lower." + v22);
     }
-    if (totalGas > capWei / draft.maxFeePerGas) fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
+    if (totalGas > capWei / draft.maxFeePerGas) {
+      if (deployOp) fail("GAS_CAP", "this v2.4 deployment (" + totalGas + " gas at " + draft.maxFeePerGas + " wei) would cost " + (totalGas * draft.maxFeePerGas) + " wei, above the deploy gas cost cap of " + capWei + " wei. Wait for a lower network fee and try again. Nothing was signed, so no one-time key was used.");
+      fail("GAS_CAP", "maximum gas cost " + totalGas * draft.maxFeePerGas + " wei exceeds the per-op cap of " + capWei + " wei");
+    }
     const leaf = cancelLeaf ?? proposeLeaf ?? st.next;
     draft.nonce = nonceForLeaf(epoch, leaf);
     draft.signature = dummySignature(leaf);
@@ -2735,6 +2772,9 @@ export class WalletCore {
       return out("proposed", send, cs.pending?.executeAfter);
     }
     if (plan.phase === "proposed") return out("waiting", undefined, plan.executeAfter);
+    if (accountVersionOf(a.factory) === "2.4" && await this.readFinalizeTried(a.address)) {
+      fail("INVALID_INPUT", "this finalize already ran and failed, so v2.4 will not accept another try on the same proposal. Cancel the rotation, then propose again.");
+    }
     const data = encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "finalizeKeyRotation", args: [plan.newRoot] });
     // N-01: a finalize is always sent alone, as its own single-op submission; this core never batches UserOps.
     // A cancel by the current key anywhere in the same bundle clears the proposal before the finalize executes,
@@ -2753,7 +2793,9 @@ export class WalletCore {
     const why = sent.status === "reverted"
       ? "the finalize was included but reverted" + (sent.reason ? " (" + sent.reason + ")" : "")
       : "the finalize was included but the chain does not show the new key as active";
+    const tried = accountVersionOf(a.factory) === "2.4" ? await this.readFinalizeTried(a.address) : false;
     const state = active ? "the new key is active now"
+      : tried ? "v2.4 accepts only one included finalize per proposal, so this rotation cannot be retried. Cancel it, then propose again"
       : cs.pending ? (cs.pending.executeAfter === 0 ? "the proposal is still recorded but its delay never started; cancel it and propose again" : "the rotation is still pending")
       : "nothing is pending any more (it was cancelled, or another key is active); if it was cancelled, propose again";
     return {
@@ -2794,6 +2836,202 @@ export class WalletCore {
     const { cs } = await this.reconcile(a);
     if (!cs.pending) fail("INVALID_INPUT", "no rotation is pending on chain");
     return this.sendCall(a, encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "cancelKeyRotation" }), "cancel", undefined, !!opts?.allowNewLeaf);
+  }
+
+  private async readFinalizeTried(address: Address): Promise<boolean> {
+    const cs = await this.chain.accountState(address);
+    return cs.finalizeTried === true;
+  }
+
+  // ---------------------------------------------------------------- v2.2 → v2.4 move
+
+  /** Resume from either side of a move: the v2.2 account or the v2.4 account it created. */
+  private migrationFromId(id: string): string {
+    const migs = this.session().data.migrations ?? {};
+    if (migs[id]) return id;
+    const hit = Object.values(migs).find((m) => m.toId === id);
+    return hit?.fromId ?? id;
+  }
+
+  async planMigration(fromId: string): Promise<MigrationPlan> {
+    fromId = this.migrationFromId(fromId);
+    const from = this.acct(fromId);
+    const rec = this.session().data.migrations?.[fromId];
+    const v24 = factoryByVersion("2.4");
+    const to = rec ? this.session().data.accounts.find((a) => a.id === rec.toId) ?? null : null;
+    const assets = await this.migrationAssets(from, to, rec);
+    const remaining = assets.filter((x) => !x.done);
+    return {
+      fromId, fromAddress: from.address, fromVersion: accountVersionOf(from.factory),
+      toId: to?.id ?? null, toAddress: to?.address ?? null,
+      factoryReady: !!v24.address,
+      status: rec?.status ?? "idle",
+      assets, remaining, lastError: rec?.lastError ?? null,
+      steps: [
+        "Review the v2.2 account and the assets it holds.",
+        "Create a new v2.4 account. No funds move in this step.",
+        "Send a small QMS amount to the new address so it can pay for its own deploy. This needs your signature on the v2.2 account.",
+        "Deploy the new account with a signature from its own post-quantum key.",
+        "Move each built-in token, then native QMS, each with your own signature.",
+        "If a step fails, resume from the remaining assets. Nothing moves unless you confirm that step.",
+      ],
+    };
+  }
+
+  /** Creates the v2.4 account record. Does not deploy it and does not move funds. */
+  async startMigration(fromId: string, opts: { confirm?: boolean } = {}): Promise<MigrationPlan> {
+    if (opts.confirm !== true) fail("INVALID_INPUT", "creating the v2.4 account needs your confirmation; nothing was created");
+    fromId = this.migrationFromId(fromId);
+    const from = this.acct(fromId);
+    if (accountVersionOf(from.factory) !== "2.2") fail("INVALID_INPUT", "only a v2.2 account can start this move");
+    const v24 = factoryByVersion("2.4");
+    if (!v24.address) fail("INVALID_INPUT", "the v2.4 factory is not deployed yet; existing v2.2 accounts keep working");
+    const existing = this.session().data.migrations?.[fromId];
+    if (existing) return this.planMigration(fromId);
+    const linked = new Set(Object.values(this.session().data.migrations ?? {}).map((m) => m.toId));
+    const free = this.session().data.accounts.filter((a) => accountVersionOf(a.factory) === "2.4" && !linked.has(a.id));
+    const reuse = free.find((a) => a.label === from.label + " v2.4") ?? (free.length === 1 ? free[0] : undefined);
+    if (reuse) {
+      const s = this.session();
+      (s.data.migrations ??= {})[fromId] = { fromId, toId: reuse.id, status: "created", completed: [], lastError: null, startedAt: new Date().toISOString() };
+      await this.persistVault();
+      return this.planMigration(fromId);
+    }
+    const created = await this.createAccount(from.label + " v2.4", { dailyLimitWei: from.dailyLimit, factoryVersion: "2.4" });
+    const s = this.session();
+    (s.data.migrations ??= {})[fromId] = { fromId, toId: created.id, status: "created", completed: [], lastError: null, startedAt: new Date().toISOString() };
+    await this.persistVault();
+    return this.planMigration(fromId);
+  }
+
+  /**
+   * Moves one remaining asset. Each call signs with this wallet's post-quantum key for that step only.
+   * A failed or partial move stays resumable.
+   */
+  async migrateStep(fromId: string, assetId: string, opts: { confirm?: boolean } = {}): Promise<MigrationPlan> {
+    if (opts.confirm !== true) fail("INVALID_INPUT", "this move needs your confirmation; nothing was signed");
+    fromId = this.migrationFromId(fromId);
+    const plan = await this.planMigration(fromId);
+    if (!plan.toId) fail("INVALID_INPUT", "create the v2.4 account first");
+    const asset = plan.remaining.find((x) => x.id === assetId) ?? plan.assets.find((x) => x.id === assetId);
+    if (!asset) fail("INVALID_INPUT", "unknown migration asset");
+    if (asset!.done) return plan;
+    const idx = plan.assets.findIndex((x) => x.id === assetId);
+    if (plan.assets.slice(0, idx).some((x) => !x.done)) fail("INVALID_INPUT", "finish the earlier move steps first; nothing was signed");
+    const rec = this.session().data.migrations![fromId]!;
+    if ((asset!.kind === "token" || asset!.kind === "native") && plan.toAddress) {
+      const dest = await this.chain.accountState(plan.toAddress);
+      if (!dest.deployed) fail("INVALID_INPUT", "the v2.4 destination has no account code yet; nothing was signed");
+    }
+    // P10M-02: if this step's account still holds the signed op for this step, resend that op unchanged
+    // instead of signing a new one on a fresh leaf.
+    const signerId = asset!.kind === "deploy" ? plan.toId! : fromId;
+    const signer = this.acct(signerId);
+    const signerKey = signer.keys.find((k) => k.status === "active");
+    if (signerKey) {
+      const heldOps = (await loadPendingOps(this.storage, rootKey(signerKey))).filter((o) => o.epoch === signerKey.epoch && eqHex(o.op.sender, signer.address));
+      if (heldOps.length) {
+        const expected = this.migrationStepCallData(asset!, plan);
+        const match = expected ? heldOps.find((o) => o.op.callData.toLowerCase() === expected.toLowerCase()) : undefined;
+        if (match === undefined) fail("CHAIN", "a signed operation is still pending on this account. Wait for it to settle, or resend it unchanged. Nothing new was signed.");
+        else {
+          const resent = await this.resendPending(signerId, match.hash);
+          const landed = resent.some((r) => r.userOpHash === match.hash && r.status === "included");
+          const progressed = await this.planMigration(fromId);
+          const nowDone = progressed.assets.find((x) => x.id === asset!.id)?.done === true;
+          if (!landed && !nowDone) {
+            rec.status = "failed";
+            rec.lastError = "the earlier signed operation for this move is not confirmed yet; it was resent unchanged and no new leaf was spent";
+            await this.persistVault();
+            fail("CHAIN", rec.lastError);
+          }
+          rec.completed = [...new Set([...rec.completed, asset!.id])];
+          rec.lastError = null;
+          const after = await this.planMigration(fromId);
+          rec.status = after.remaining.length ? "partial" : "done";
+          await this.persistVault();
+          return this.planMigration(fromId);
+        }
+      }
+    }
+    try {
+      let sent: SendResult | null = null;
+      if (asset!.kind === "seed") {
+        const amount = BigInt(asset!.amountWei);
+        if (amount === 0n) fail("INSUFFICIENT_FUNDS", "the v2.2 account needs QMS to fund the v2.4 deploy; nothing was signed");
+        sent = await this.buildAndSend({ accountId: fromId, to: plan.toAddress!, valueWei: amount });
+      } else if (asset!.kind === "deploy") {
+        sent = await this.buildAndSend({ accountId: plan.toId!, to: plan.fromAddress, valueWei: 0n });
+      } else if (asset!.kind === "token") {
+        const amount = BigInt(asset!.amountWei);
+        if (amount > 0n) sent = await this.buildAndSend({ accountId: fromId, to: asset!.token!, valueWei: 0n, data: encodeErc20Transfer(plan.toAddress!, amount) });
+      } else {
+        const amount = BigInt(asset!.amountWei);
+        if (amount > 0n) sent = await this.buildAndSend({ accountId: fromId, to: plan.toAddress!, valueWei: amount });
+      }
+      if (sent && sent.status !== "included") fail("CHAIN", "this migration step was signed but is not confirmed on chain (" + sent.status + "). Resume later; the same signed operation is reused and no new leaf is spent.");
+      rec.completed = [...new Set([...rec.completed, asset!.id])];
+      rec.lastError = null;
+      rec.status = "partial";
+    } catch (e) {
+      rec.status = "failed";
+      rec.lastError = e instanceof Error ? e.message : String(e);
+      await this.persistVault();
+      throw e;
+    }
+    const next = await this.planMigration(fromId);
+    rec.status = next.remaining.length ? "partial" : "done";
+    await this.persistVault();
+    return this.planMigration(fromId);
+  }
+
+  /** Calldata the given migration step signs, so a pending retry can recognise the stored operation. */
+  private migrationStepCallData(asset: MigrationAsset, plan: MigrationPlan): Hex | null {
+    if (!plan.toAddress) return null;
+    if (asset.kind === "seed") {
+      const amount = BigInt(asset.amountWei);
+      if (amount === 0n) return null;
+      return encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [plan.toAddress, amount, "0x"] });
+    }
+    if (asset.kind === "deploy") return encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [plan.fromAddress, 0n, "0x"] });
+    if (asset.kind === "token") {
+      const amount = BigInt(asset.amountWei);
+      if (amount === 0n || !asset.token) return null;
+      return encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [asset.token, 0n, encodeErc20Transfer(plan.toAddress, amount)] });
+    }
+    const amount = BigInt(asset.amountWei);
+    if (amount === 0n) return null;
+    return encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "execute", args: [plan.toAddress, amount, "0x"] });
+  }
+
+  private async migrationAssets(from: AccountRecord, to: AccountRecord | null, rec: MigrationRecord | undefined): Promise<MigrationAsset[]> {
+    const done = new Set(rec?.completed ?? []);
+    const assets: MigrationAsset[] = [];
+    if (to) {
+      const deployed = (await this.chain.accountState(to.address)).deployed;
+      let toBal = 0n;
+      try { toBal = this.chain.accountFunds ? (await this.chain.accountFunds(to.address)).balance : 0n; } catch { toBal = 0n; }
+      let fromBal = 0n;
+      try { fromBal = this.chain.accountFunds ? (await this.chain.accountFunds(from.address)).balance : 0n; } catch { fromBal = 0n; }
+      const seedNeed = !deployed && toBal < MIGRATION_DEPLOY_SEED_WEI ? MIGRATION_DEPLOY_SEED_WEI - toBal : 0n;
+      const seedAvail = fromBal > MIGRATION_GAS_RESERVE_WEI ? fromBal - MIGRATION_GAS_RESERVE_WEI : 0n;
+      const seedAmt = seedNeed < seedAvail ? seedNeed : seedAvail;
+      if (!deployed) {
+        assets.push({ id: "seed", kind: "seed", symbol: "QMS for deploy", amountWei: seedAmt.toString(), done: done.has("seed") || seedNeed === 0n });
+      }
+      assets.push({ id: "deploy", kind: "deploy", symbol: "Deploy v2.4", amountWei: "0", done: deployed || done.has("deploy") });
+    }
+    for (const t of BUILTIN_TOKENS) {
+      let bal = 0n;
+      try { bal = this.chain.tokenBalance ? await this.chain.tokenBalance(from.address, t.address) : 0n; } catch { bal = 0n; }
+      if (bal === 0n && !done.has("token:" + t.symbol)) continue;
+      assets.push({ id: "token:" + t.symbol, kind: "token", symbol: t.symbol, token: t.address, amountWei: bal.toString(), done: done.has("token:" + t.symbol) || bal === 0n });
+    }
+    let native = 0n;
+    try { native = this.chain.accountFunds ? (await this.chain.accountFunds(from.address)).balance : 0n; } catch { native = 0n; }
+    const movable = native > MIGRATION_GAS_RESERVE_WEI ? native - MIGRATION_GAS_RESERVE_WEI : 0n;
+    assets.push({ id: "native", kind: "native", symbol: "QMS", amountWei: movable.toString(), done: done.has("native") || movable === 0n });
+    return assets;
   }
 
   // ---------------------------------------------------------------- backup
@@ -2842,6 +3080,7 @@ export class WalletCore {
       v: 1, keysChangedAt: s.data.keysChangedAt, lastBackupAt: at, leaves, bv: BACKUP_FORMAT, ...(Object.keys(rotops).length ? { rotops } : {}),
       ...(Object.keys(pendops).length ? { pendops } : {}), ...(Object.keys(pending).length ? { pending } : {}),
       peers: [await this.installId(), ...(s.data.peers ?? [])].slice(0, 16),
+      ...(s.data.migrations && Object.keys(s.data.migrations).length ? { migrations: s.data.migrations } : {}),
       accounts: s.data.accounts.map((a) => ({ ...a, keys: a.keys.filter((k) => k.status !== "retired" || k.epoch === 0 || !!k.seed).map((k) => ({ ...k })) })),
     };
     const pt = encodeVault(data);
@@ -2943,6 +3182,7 @@ export class WalletCore {
     }
     const s = this.session();
     const imported: ImportResult["imported"] = [];
+    const restoredIds = new Map<string, string>();
     for (const p of plans) {
       const existing = s.data.accounts.find((x) => x.address === p.a.address);
       let rec: AccountRecord;
@@ -2961,6 +3201,7 @@ export class WalletCore {
         rec = { ...p.a, id: s.data.accounts.some((x) => x.id === p.a.id) ? bytesToHex(randomBytes(16)) : p.a.id };
         s.data.accounts.push(rec);
       }
+      restoredIds.set(p.a.id, rec.id);
       const active = rec.keys.find((k) => k.root === p.active.root)!;
       setStatuses(rec.keys, active);
       rec.keys = rec.keys.filter((k) => k.seed || k.epoch === 0);
@@ -3027,6 +3268,16 @@ export class WalletCore {
         });
       }
       imported.push({ id: rec.id, label: rec.label, address: rec.address, epoch: p.active.epoch, nextLeaf: st!.next, onchainMaxUsed: p.maxUsed, backupNext: p.backupNext, ...gapInfo });
+    }
+    if (backup.migrations) {
+      const next = { ...(s.data.migrations ?? {}) };
+      for (const m of Object.values(backup.migrations)) {
+        const fromId = restoredIds.get(m.fromId);
+        const toId = restoredIds.get(m.toId);
+        if (!fromId || !toId || next[fromId]) continue;
+        next[fromId] = { ...m, fromId, toId };
+      }
+      if (Object.keys(next).length) s.data.migrations = next;
     }
     if (!hasVault) { s.data.keysChangedAt = backup.keysChangedAt; s.data.lastBackupAt = backup.lastBackupAt; }
     const own = await this.installId();

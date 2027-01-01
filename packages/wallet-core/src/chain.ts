@@ -18,6 +18,8 @@ export interface AccountChainState {
    * null or absent: undeployed, or an account without it (V2.2), or unreadable; gasCostCapWei then applies to them too.
    */
   rotationGasCostCapWei?: bigint | null;
+  /** C-09: v2.4 finalizeTried(). null or absent on v2.2, which has no getter. */
+  finalizeTried?: boolean | null;
 }
 
 /** Read-only view of the chain. Everything the wallet trusts it for is cross-checked or only ever moves leaves forward. */
@@ -27,7 +29,7 @@ export interface ChainReader {
   /** true = the leaf's nonce key has sequence > 0 on the EntryPoint, i.e. a UserOp with that leaf was included. */
   leafUsage(account: Address, epoch: bigint, leaves: number[]): Promise<boolean[]>;
   entryPointUserOpHash(op: PackedUserOperation): Promise<Hex>;
-  factoryAddress(I: Hex, root: Hex, dailyLimit: bigint, salt: bigint): Promise<Address>;
+  factoryAddress(I: Hex, root: Hex, dailyLimit: bigint, salt: bigint, factory?: Address): Promise<Address>;
   /** Timestamp of the latest block (seconds), to know when a proposed rotation may be finalized. */
   latestTimestamp(): Promise<number>;
   /** Native QMS the account may still send today to this target (Infinity-like max when allowlisted). */
@@ -74,6 +76,8 @@ export interface ChainReader {
    * Throws when the simulation itself could not run.
    */
   simulateHandleOps?(op: UserOperationV07): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** ERC-20 balanceOf. Optional: migration then skips tokens it cannot read. */
+  tokenBalance?(account: Address, token: Address): Promise<bigint>;
 }
 
 /**
@@ -798,7 +802,22 @@ export class RpcChainReader implements ChainReader {
       pending: /^0x0*$/.test(pRoot) ? null : { I: pI.toLowerCase() as Hex, root: pRoot.toLowerCase() as Hex, executeAfter: Number(pAfter) },
       gasCostCapWei: BigInt(dec("gasCostCapGwei", g)) * 1_000_000_000n,
       rotationGasCostCapWei,
+      finalizeTried: await this.readFinalizeTriedOn(rpc, account),
     };
+  }
+
+  private async readFinalizeTriedOn(rpc: JsonRpc, account: Address): Promise<boolean | null> {
+    try {
+      const rc = await rpc.call<Hex>("eth_call", [{ to: account, data: encodeFunctionData({ abi: ACCOUNT_ABI, functionName: "finalizeTried" }) }, "latest"]);
+      if (typeof rc === "string" && rc.length >= 66) return Boolean(decodeFunctionResult({ abi: ACCOUNT_ABI, functionName: "finalizeTried", data: rc }));
+    } catch { /* v2.2 has no getter */ }
+    return null;
+  }
+
+  async tokenBalance(account: Address, token: Address): Promise<bigint> {
+    const data = ("0x70a08231" + account.slice(2).toLowerCase().padStart(64, "0")) as Hex;
+    const h = await this.rpc.call<Hex>("eth_call", [{ to: token, data }, "latest"]);
+    return BigInt(h);
   }
 
   async leafUsage(account: Address, epoch: bigint, leaves: number[]): Promise<boolean[]> {
@@ -816,8 +835,8 @@ export class RpcChainReader implements ChainReader {
     return (decodeFunctionResult({ abi: ENTRYPOINT_ABI, functionName: "getUserOpHash", data: h }) as Hex).toLowerCase() as Hex;
   }
 
-  async factoryAddress(I: Hex, root: Hex, dailyLimit: bigint, salt: bigint): Promise<Address> {
-    const h = await this.rpc.call<Hex>("eth_call", [{ to: this.factory, data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "getAddress", args: [I, root, dailyLimit, salt] }) }, "latest"]);
+  async factoryAddress(I: Hex, root: Hex, dailyLimit: bigint, salt: bigint, factory: Address = this.factory): Promise<Address> {
+    const h = await this.rpc.call<Hex>("eth_call", [{ to: factory, data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "getAddress", args: [I, root, dailyLimit, salt] }) }, "latest"]);
     return getAddress(decodeFunctionResult({ abi: FACTORY_ABI, functionName: "getAddress", data: h }) as Address);
   }
 

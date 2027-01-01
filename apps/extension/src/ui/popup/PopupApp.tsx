@@ -18,6 +18,7 @@ import { Review, SendForm, Sent } from "./screens/Send";
 import { SwapForm, SwapReview, SwapSent } from "./screens/Swap";
 import { Settings } from "./screens/Settings";
 import { TokenPolicy } from "./screens/TokenPolicy";
+import { Migration } from "./screens/Migration";
 import { Unlock } from "./screens/Unlock";
 import { ConnectedSites } from "./screens/ConnectedSites";
 import { DappApproval } from "./screens/DappApproval";
@@ -27,7 +28,7 @@ import { collectNotifications, NotificationCenter } from "../components/Notifica
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string; token?: string } | { name: "review"; review: ReviewView; to: string; amount: string; token?: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "swap"; tokenIn?: string; tokenOut?: string; amount?: string; slippageBps?: SlippageBps } | { name: "swapReview"; review: SwapReviewView; tokenIn: string; tokenOut: string; amount: string; slippageBps: SlippageBps } | { name: "swapSent"; sent: SwapSentView; review: SwapReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
-  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "tokenPolicy" } | { name: "connect" } | { name: "notifications" };
+  | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "tokenPolicy" } | { name: "connect" } | { name: "notifications" } | { name: "migration" };
 export type Nav = (r: Route) => void;
 
 type TabDef = { name: "home" | "activity" | "accounts" | "settings"; icon: IconName; label: string };
@@ -240,13 +241,14 @@ export function PopupApp() {
         {route.name === "swapSent" && <SwapSent sent={route.sent} review={route.review} nav={nav} />}
         {route.name === "receive" && <Receive view={view} nav={nav} />}
         {route.name === "activity" && <Activity />}
-        {route.name === "accounts" && <Accounts onChange={() => { void refresh(); void loadView(); }} />}
+        {route.name === "accounts" && <Accounts onChange={() => { void refresh(); void loadView(); }} onMigrate={() => nav({ name: "migration" })} />}
         {route.name === "backup" && <Backup state={state} nav={nav} />}
         {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
         {route.name === "foreign" && <ForeignSigner nav={nav} />}
         {route.name === "sites" && <ConnectedSites nav={nav} />}
         {route.name === "tokenPolicy" && <TokenPolicy nav={nav} />}
+        {route.name === "migration" && <Migration nav={nav} />}
         {route.name === "connect" && <ConnectedSites nav={nav} mode="walletconnect" />}
         {route.name === "notifications" && (
           <NotificationCenter items={notifications} readIds={readIds} onMarkAllRead={markAllRead} onMarkRead={markRead} nav={nav} />

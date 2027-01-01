@@ -4,6 +4,7 @@ import { CoreError } from "../../src/errors.ts";
 import { lmsVerify, WALLET_SIG_LEN } from "../../src/lms.ts";
 import { ACCOUNT_ABI, FACTORY_ABI, nonceKey, predictAccountAddress, userOpHash, type PackedUserOperation, type UserOperationV07 } from "../../src/userop.ts";
 import { CANCEL_ONLY_LEAVES_START, ENTRYPOINT_V07, NORMAL_LEAVES, PQ_ACCOUNT_FACTORY } from "../../src/constants.ts";
+import { accountVersionOf, factoryByAddress } from "../../src/factories.ts";
 
 interface Acct {
   epoch: bigint; I: Hex; root: Hex; leavesUsed: number; pending: { I: Hex; root: Hex; executeAfter: number } | null;
@@ -11,6 +12,9 @@ interface Acct {
   dailyLimit: bigint; pendingLimit?: { value: bigint; executeAfter: number } | null; spent: bigint; gasCapWei: bigint; delay: number;
   /** R5: set to emulate PQAccountV2.3 (rotationGasCostCapGwei = max(gasCostCap, 0.05 QMS)); unset = V2.2. */
   rotationFloorWei?: bigint;
+  factory: Address;
+  version: "2.2" | "2.4";
+  finalizeTried: boolean;
 }
 
 const sel = (sig: string) => toFunctionSelector(sig);
@@ -43,6 +47,10 @@ export class FakeNet implements ChainReader, BundlerClient {
   events: { name: string; I?: Hex; root?: Hex; executeAfter?: number }[] = [];
   /** R4-03: UserOperationEvent logs, as the EntryPoint emits them for every included UserOp. */
   landed: (LandedUserOp & { sender: Address })[] = [];
+  balances = new Map<Address, bigint>();
+  tokens = new Map<string, bigint>();
+  rejectSends = false;
+  failNextExecute = false;
 
   private up() { if (this.offline) throw new CoreError("CHAIN", "network down"); }
 
@@ -52,7 +60,8 @@ export class FakeNet implements ChainReader, BundlerClient {
     this.up();
     const x = this.accounts.get(getAddress(a));
     return x ? { deployed: true, epoch: x.epoch, root: x.root, I: x.I, leavesUsed: x.leavesUsed, pending: x.pending ? { ...x.pending } : null, gasCostCapWei: x.gasCapWei,
-      rotationGasCostCapWei: x.rotationFloorWei === undefined ? null : (x.rotationFloorWei > x.gasCapWei ? x.rotationFloorWei : x.gasCapWei) }
+      rotationGasCostCapWei: x.rotationFloorWei === undefined ? null : (x.rotationFloorWei > x.gasCapWei ? x.rotationFloorWei : x.gasCapWei),
+      finalizeTried: x.version === "2.4" ? x.finalizeTried : null }
       : { deployed: false, epoch: 0n, root: null, I: null, leavesUsed: 0, pending: null, gasCostCapWei: null };
   }
 
@@ -83,7 +92,7 @@ export class FakeNet implements ChainReader, BundlerClient {
     return this.lieAboutHash ? (("0x" + "ab".repeat(32)) as Hex) : userOpHash(op, 19480);
   }
 
-  async factoryAddress(I: Hex, root: Hex, limit: bigint, salt: bigint) { this.up(); return predictAccountAddress(I, root, limit, salt); }
+  async factoryAddress(I: Hex, root: Hex, limit: bigint, salt: bigint, factory: Address = PQ_ACCOUNT_FACTORY) { this.up(); return predictAccountAddress(I, root, limit, salt, factory); }
   async latestTimestamp() { this.up(); return this.now; }
   async spendRoom(a: Address) {
     this.up();
@@ -91,7 +100,10 @@ export class FakeNet implements ChainReader, BundlerClient {
     return { remainingToday: x.dailyLimit > x.spent ? x.dailyLimit - x.spent : 0n, allowlisted: false };
   }
   /** Test funds: generous by default, so the prefund check passes unless a test overrides them. */
-  async accountFunds(_a: Address) { this.up(); return { balance: 10n ** 21n, deposit: 0n }; }
+  async accountFunds(a: Address) { this.up(); return { balance: this.balances.get(getAddress(a)) ?? 10n ** 21n, deposit: 0n }; }
+  async tokenBalance(a: Address, token: Address) { this.up(); return this.tokens.get(getAddress(a) + ":" + getAddress(token)) ?? 0n; }
+  setBalance(a: Address, wei: bigint) { this.balances.set(getAddress(a), wei); }
+  setToken(a: Address, token: Address, amount: bigint) { this.tokens.set(getAddress(a) + ":" + getAddress(token), amount); }
   async spendInfo(a: Address) {
     this.up();
     const x = this.accounts.get(getAddress(a))!;
@@ -117,10 +129,11 @@ export class FakeNet implements ChainReader, BundlerClient {
     let acct = this.accounts.get(sender);
     let deploying = false;
     if (!acct) {
-      if (!op.factory || getAddress(op.factory) !== getAddress(PQ_ACCOUNT_FACTORY)) throw new CoreError("BUNDLER", "AA20 account not deployed");
+      if (!op.factory || !factoryByAddress(op.factory)) throw new CoreError("BUNDLER", "AA20 account not deployed");
       const [I, root, limit, salt] = decodeFunctionData({ abi: FACTORY_ABI, data: op.factoryData! }).args as [Hex, Hex, bigint, bigint];
-      if (predictAccountAddress(I, root, limit, salt) !== sender) throw new CoreError("BUNDLER", "AA14 initCode must return sender");
-      acct = { epoch: 0n, I: I.toLowerCase() as Hex, root: root.toLowerCase() as Hex, leavesUsed: 0, pending: null, retired: new Set(), dailyLimit: limit, spent: 0n, gasCapWei: 10n ** 16n, delay: 172800 };
+      if (predictAccountAddress(I, root, limit, salt, getAddress(op.factory)) !== sender) throw new CoreError("BUNDLER", "AA14 initCode must return sender");
+      const version = accountVersionOf(op.factory);
+      acct = { epoch: 0n, I: I.toLowerCase() as Hex, root: root.toLowerCase() as Hex, leavesUsed: 0, pending: null, retired: new Set(), dailyLimit: limit, spent: 0n, gasCapWei: 10n ** 16n, delay: 172800, factory: getAddress(op.factory), version, finalizeTried: false };
       deploying = true;
     } else if (op.factory) throw new CoreError("BUNDLER", "AA10 sender already constructed");
     if (op.nonce & ((1n << 64n) - 1n)) throw new CoreError("BUNDLER", "AA24 nonce sequence must be 0");
@@ -148,6 +161,8 @@ export class FakeNet implements ChainReader, BundlerClient {
       signer = acct;
     } else if (epoch === acct.epoch + 1n) {
       if (!acct.pending || acct.pending.executeAfter === 0 || op.callData !== FINALIZE + acct.pending.root.slice(2)) throw new CoreError("BUNDLER", "AA24 pending key may only finalize");
+      if (acct.version === "2.4" && q >= NORMAL_LEAVES) throw new CoreError("BUNDLER", "AA24 finalize leaf must be below 1008");
+      if (acct.version === "2.4" && acct.finalizeTried) throw new CoreError("BUNDLER", "AA24 finalize already tried");
       if (this.now < acct.pending.executeAfter) throw new CoreError("BUNDLER", "AA22 not due");
       signer = acct.pending;
     } else throw new CoreError("BUNDLER", "AA24 wrong epoch");
@@ -155,7 +170,8 @@ export class FakeNet implements ChainReader, BundlerClient {
     if (op.maxFeePerGas === 0n) throw new CoreError("BUNDLER", "AA23 reverted: zero maxFeePerGas");
     const gas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas;
     const rotationOp = isPropose || isCancel || epoch === acct.epoch + 1n;
-    const capWei = rotationOp && acct.rotationFloorWei !== undefined && acct.rotationFloorWei > acct.gasCapWei ? acct.rotationFloorWei : acct.gasCapWei;
+    const deployFloor = deploying && acct.version === "2.4" ? 50_000_000_000_000_000n : 0n;
+    const capWei = rotationOp && acct.rotationFloorWei !== undefined && acct.rotationFloorWei > acct.gasCapWei ? acct.rotationFloorWei : (deployFloor > acct.gasCapWei ? deployFloor : acct.gasCapWei);
     if (gas > capWei / op.maxFeePerGas) throw new CoreError("BUNDLER", "AA24 gas cost cap");
     const seenKey = signer.root + ":" + q;
     const prev = this.seen.get(seenKey);
@@ -165,6 +181,7 @@ export class FakeNet implements ChainReader, BundlerClient {
     if ((this.nonces.get(nk) ?? 0n) > 0n) throw new CoreError("BUNDLER", "AA25 invalid account nonce");
     if (!lmsVerify({ lmsType: 6, lmotsType: 3, I: hexToBytes(signer.I), root: hexToBytes(signer.root) }, hexToBytes(hash), sig)) throw new CoreError("BUNDLER", "AA24 signature error");
     this.sent.push(op);
+    if (this.rejectSends) throw new CoreError("BUNDLER", "simulated send failure");
     if (this.dropNext > 0) { this.dropNext--; return hash; }
     if (deploying) this.accounts.set(sender, acct);
     this.nonces.set(nk, 1n);
@@ -172,20 +189,43 @@ export class FakeNet implements ChainReader, BundlerClient {
     if (epoch === acct.epoch) acct.leavesUsed += 1;
     if (epoch === acct.epoch && isPropose) {
       acct.pending = { I: ("0x" + op.callData.slice(10, 42)).toLowerCase() as Hex, root: ("0x" + op.callData.slice(74, 138)).toLowerCase() as Hex, executeAfter: 0 };
+      acct.finalizeTried = false;
       this.events.push({ name: "KeyRotationRecorded", I: acct.pending.I, root: acct.pending.root });
     } else if (epoch === acct.epoch && isCancel) {
       this.events.push({ name: "KeyRotationCancelled", I: acct.pending!.I, root: acct.pending!.root });
       acct.pending = null;
+      acct.finalizeTried = false;
     }
     let success = true, reason: string | undefined;
     const call = len >= 4 ? decodeFunctionData({ abi: ACCOUNT_ABI, data: op.callData }) : { functionName: "", args: [] as unknown[] };
     const activate = (I: Hex, root: Hex, used: number) => { acct!.retired.add(acct!.root.toLowerCase()); acct!.epoch += 1n; acct!.I = I.toLowerCase() as Hex; acct!.root = root.toLowerCase() as Hex; acct!.leavesUsed = used; acct!.pending = null; };
     if (call.functionName === "execute" || call.functionName === "executeBatch") {
-      if (call.functionName === "execute") {
-        const [dest, value] = call.args as [Address, bigint, Hex];
+      if (this.failNextExecute) { this.failNextExecute = false; success = false; reason = "simulated execute failure"; }
+      else if (call.functionName === "execute") {
+        const [dest, value, data] = call.args as [Address, bigint, Hex];
         if (getAddress(dest) === getAddress(ENTRYPOINT_V07)) { success = false; reason = "ForbiddenTarget"; }
         else if (getAddress(dest) !== sender && value > 0n) {
-          if (acct.spent + value > acct.dailyLimit) { success = false; reason = "DailyLimitExceeded"; } else acct.spent += value;
+          if (acct.spent + value > acct.dailyLimit) { success = false; reason = "DailyLimitExceeded"; }
+          else {
+            acct.spent += value;
+            const fromBal = this.balances.get(sender) ?? 10n ** 21n;
+            this.balances.set(sender, fromBal - value);
+            this.balances.set(getAddress(dest), (this.balances.get(getAddress(dest)) ?? 0n) + value);
+          }
+        }
+        if (success && typeof data === "string" && data.toLowerCase().startsWith("0xa9059cbb") && data.length >= 138) {
+          const to = getAddress(("0x" + data.slice(34, 74)) as Address);
+          const amount = BigInt("0x" + data.slice(74, 138));
+          const keyFrom = sender + ":" + getAddress(dest);
+          if (this.tokens.has(keyFrom)) {
+            const have = this.tokens.get(keyFrom) ?? 0n;
+            if (have < amount) { success = false; reason = "token balance"; }
+            else {
+              this.tokens.set(keyFrom, have - amount);
+              const keyTo = to + ":" + getAddress(dest);
+              this.tokens.set(keyTo, (this.tokens.get(keyTo) ?? 0n) + amount);
+            }
+          }
         }
       }
     } else if (call.functionName === "proposeKeyRotation") {
@@ -196,8 +236,11 @@ export class FakeNet implements ChainReader, BundlerClient {
     } else if (call.functionName === "cancelKeyRotation") {
       // validation already cleared it
     } else if (call.functionName === "finalizeKeyRotation") {
-      if (this.failNextFinalizeExecution) { this.failNextFinalizeExecution = false; success = false; reason = "NoPendingRotation"; acct.pending = null; }
-      else activate(acct.pending!.I, acct.pending!.root, 1);
+      if (acct.version === "2.4") acct.finalizeTried = true;
+      if (this.failNextFinalizeExecution) {
+        this.failNextFinalizeExecution = false; success = false; reason = "NoPendingRotation";
+        if (acct.version !== "2.4") acct.pending = null;
+      } else activate(acct.pending!.I, acct.pending!.root, 1);
     } else if (call.functionName === "setDailyLimit") {
       const [newLimit] = call.args as [bigint];
       if (acct.pendingLimit && this.now >= acct.pendingLimit.executeAfter) { acct.dailyLimit = acct.pendingLimit.value; acct.pendingLimit = null; }

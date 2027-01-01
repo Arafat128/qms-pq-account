@@ -1,10 +1,10 @@
 import type { Address } from "viem";
 
 // ---------------------------------------------------------------------------------------------
-// DEPLOYMENT PIN. This is the ONLY file to change when PQAccount is redeployed. Update the four values below together, from the matching
-// deployments/<version>-pqaccount-creation-code.json, then run the wallet-core tests: userop.test.ts
-// checks the keccak of the creation code and reproduces the live test account address.
-// Pinned deployment: PQAccountV2.2.
+// DEPLOYMENT PIN. Live factory address and v2.2 creation code. Newer factories live in factories.ts with their own
+// creation code and version. Update this file together with deployments/v2_2-pqaccount-creation-code.json.
+// userop.test.ts checks the keccak of the creation code and reproduces the live test account address.
+// Pinned live deployment: PQAccountV2.2. New accounts use the newest deployed factory in factories.ts.
 // ---------------------------------------------------------------------------------------------
 
 /** Label of the pinned deployment, for logs and docs only. */

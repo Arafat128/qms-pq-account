@@ -81,6 +81,14 @@ export const ROTATION_MAX_CALL_GAS = 200_000n;
 export const ROTATION_MAX_PREVERIFICATION_GAS = 150_000n;
 /** First UserOp with initCode: account deployment is ~3.7M gas on top of validation. */
 export const VERIFICATION_GAS_WITH_DEPLOY = 4_500_000n;
+/** v2.4 deployment floor. Forge measured 4,960,965 gas for the counterfactual deploy; 6,000,000 leaves margin and stays under Alto's 7M per-op limit. */
+export const V24_VERIFICATION_GAS_WITH_DEPLOY = 6_000_000n;
+/**
+ * PQAccountV2.4 DEPLOY_GAS_COST_CAP_GWEI (0.05 QMS). A v2.4 deploy is about 6.2M gas, so the ordinary 0.01 QMS cap
+ * refuses it above about 1.6 gwei. This cap covers that deploy at realistic testnet fees. The wallet refuses before
+ * signing when even this cap is exceeded, so no one-time leaf is used.
+ */
+export const DEFAULT_MAX_DEPLOY_GAS_COST_WEI = 50_000_000_000_000_000n;
 /**
  * The local Alto bundler's max-gas-per-user-op (7M since the bundler was raised so a first send can deploy the
  * account). Alto applies it to the bundle transaction gas limit (AA95 floor x executor multiplier), not to the sum
