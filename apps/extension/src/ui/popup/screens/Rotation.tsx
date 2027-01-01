@@ -20,6 +20,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
   const [confirming, setConfirming] = useState(false);
   const [step, setStep] = useState<RotationStepView | null>(null);
   const [error, setError] = useState<{ code: string; text: string } | null>(null);
+  const [replaceKind, setReplaceKind] = useState<"rotate" | "cancel" | null>(null);
   const [feeKind, setFeeKind] = useState<"rotate" | "cancel" | null>(null);
   const [recovered, setRecovered] = useState<string[] | null>(null);
   const recover = async () => {
@@ -33,6 +34,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
   const run = async (kind: "rotate" | "cancel", allowNewLeaf = false) => {
     setBusy(kind);
     setError(null);
+    setReplaceKind(null);
     try {
       const r = await api(allowNewLeaf ? { type: kind === "rotate" ? "executeRotation" : "cancelRotation", allowNewLeaf: true } : { type: kind === "rotate" ? "executeRotation" : "cancelRotation" });
       setStep(r);
@@ -43,6 +45,7 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
       const code = e instanceof ApiError ? e.code : "";
       setError({ code, text: errorText(e) });
       if (code === "FEE_CHANGED") setFeeKind(kind);
+      if (code === "WALLET_UPDATE_REQUIRED" && state.backupDone) setReplaceKind(kind);
     } finally {
       setBusy(null);
       void load();
@@ -127,7 +130,15 @@ export function Rotation({ nav, state, onDone }: { nav: Nav; state: StateView; o
       ) : null}
       {error?.code === "WALLET_UPDATE_REQUIRED" && (
         <Notice tone="warn" title="Update PQ Wallet to v1.2.1" icon="alert">
-          <span data-testid="rotation-update-required">This key-rotation step was rejected. Update PQ Wallet to v1.2.1. No new one-time key was used.</span>
+          <span data-testid="rotation-update-required">This key-rotation step was rejected. Update PQ Wallet to v1.2.1. No new one-time key was used during this attempt.</span>
+          {replaceKind && (replaceKind === "cancel" || !blocked) && (
+            <>
+              <span>If this wallet is already on v1.2.1, you can sign one replacement on a new one-time key. The earlier signed step may still land.</span>
+              <div className="btn-row">
+                <Button variant="danger" busy={!!busy} disabled={!!busy} onClick={() => void run(replaceKind, true)} data-testid="rotation-update-replace">Confirm signing a replacement</Button>
+              </div>
+            </>
+          )}
         </Notice>
       )}
       {feeKind && (
