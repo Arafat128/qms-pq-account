@@ -681,10 +681,41 @@ export class RpcChainReader implements ChainReader {
    * same key carries that leaf. Both are read on the main RPC; a leaf without an event gets null.
    */
   async leafUseEvidence(account: Address, epoch: bigint, leaves: number[]): Promise<(Hex | null)[]> {
-    const used = await this.leafUsage(account, epoch, leaves);
+    if (!this.fallbacks.length) {
+      const used = await this.leafUsage(account, epoch, leaves);
+      const want = new Set(leaves.filter((_, i) => used[i]));
+      if (!want.size) return leaves.map(() => null);
+      const logs = await this.landedUserOps(account);
+      const byLeaf = new Map<number, Hex>();
+      for (const l of logs) {
+        if (l.nonce >> 96n !== epoch || (l.nonce & ((1n << 64n) - 1n)) !== 0n) continue;
+        const q = Number((l.nonce >> 64n) & 0xffffffffn);
+        if (want.has(q) && !byLeaf.has(q)) byLeaf.set(q, l.userOpHash.toLowerCase() as Hex);
+      }
+      return leaves.map((q, i) => (used[i] ? byLeaf.get(q) ?? null : null));
+    }
+    const main = await this.leafUseEvidenceOn(this.rpc, this.logRpc, account, epoch, leaves);
+    // A configured fallback must show the same event. A missing, lagging, or disagreeing fallback proves nothing,
+    // so one RPC cannot move the counter on its own. No fallback configured keeps the single-RPC proof.
+    const fbs = await this.usableFallbacks();
+    if (fbs.length !== this.fallbacks.length) return leaves.map(() => null);
+    for (const f of fbs) {
+      let other: (Hex | null)[];
+      try { other = await this.leafUseEvidenceOn(f.rpc, f.rpc, account, epoch, leaves); }
+      catch { return leaves.map(() => null); }
+      for (let i = 0; i < leaves.length; i++) {
+        if (!main[i] || !other[i] || main[i] !== other[i]) main[i] = null;
+      }
+    }
+    return main;
+  }
+
+  /** Nonce used on this endpoint, and the UserOperationEvent hash for that leaf on the same endpoint. */
+  private async leafUseEvidenceOn(usageRpc: JsonRpc, logRpc: JsonRpc, account: Address, epoch: bigint, leaves: number[]): Promise<(Hex | null)[]> {
+    const used = usageRpc === this.rpc ? await this.leafUsage(account, epoch, leaves) : await this.usageOn(usageRpc, account, epoch, leaves);
     const want = new Set(leaves.filter((_, i) => used[i]));
     if (!want.size) return leaves.map(() => null);
-    const logs = await this.landedUserOps(account);
+    const logs = (await this.scanEndpoint(logRpc, account)).logs;
     const byLeaf = new Map<number, Hex>();
     for (const l of logs) {
       if (l.nonce >> 96n !== epoch || (l.nonce & ((1n << 64n) - 1n)) !== 0n) continue;
