@@ -201,7 +201,7 @@ try {
 
   // ---- rotation needs a deployed account ----
   await tid(pop, "tab-home").click();
-  await pop.getByRole("button", { name: "Key rotation" }).click();
+  await tid(pop, "open-rotation").click();
   await tid(pop, "rotation-plan").waitFor();
   check("rotation UI: undeployed account cannot rotate", (await tid(pop, "rotate").isDisabled()) && (await pop.getByText("Account not deployed yet").isVisible()));
   await shot(pop, "popup-rotation-undeployed");
@@ -265,6 +265,7 @@ try {
   // ---- settings, lock / unlock, auto-lock ----
   await tid(pop, "tab-settings").click();
   await tid(pop, "autolock").waitFor();
+  await tid(pop, "advanced-settings-toggle").click();
   await tid(pop, "bundler-url").fill("http://evil.example:4337");
   await pop.getByRole("button", { name: "Save network" }).click();
   await tid(pop, "settings-error").waitFor();
