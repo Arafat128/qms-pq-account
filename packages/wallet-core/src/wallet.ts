@@ -148,7 +148,15 @@ export interface LeafUsageReport {
   warnings: string[];
 }
 
-export interface SendRequest { accountId: string; to: string; valueWei: bigint | string | number; data?: Hex }
+export interface SendRequest {
+  accountId: string; to: string; valueWei: bigint | string | number; data?: Hex;
+  /**
+   * E-05: the highest maxFeePerGas and maxPriorityFeePerGas (wei) the user reviewed. If the bundler's price at signing
+   * time is above either, nothing is signed (FEE_CHANGED). Absent: no reviewed ceiling (library callers).
+   */
+  maxFeePerGasWei?: bigint | string | number;
+  maxPriorityFeePerGasWei?: bigint | string | number;
+}
 
 export interface SendResult {
   userOpHash: Hex; leaf: number; epoch: number; status: "included" | "reverted" | "pending";
@@ -374,6 +382,19 @@ function randomSkip(span: number, base: number): number {
   return randomBelow(Math.min(span, Math.max(1, NORMAL_LEAVES - base + 1)));
 }
 type SendMode = "normal" | "propose" | "cancel" | "finalize";
+/** E-05: the reviewed fee ceiling of one send. */
+interface FeeCap { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
+function feeCapOf(req: SendRequest): FeeCap | undefined {
+  if (req.maxFeePerGasWei === undefined && req.maxPriorityFeePerGasWei === undefined) return undefined;
+  const read = (v: bigint | string | number | undefined, what: string) => {
+    if (v === undefined) return (1n << 256n) - 1n;
+    let b: bigint;
+    try { b = BigInt(v); } catch { return fail("INVALID_INPUT", what + " must be an integer"); }
+    if (b <= 0n) fail("INVALID_INPUT", what + " must be positive");
+    return b;
+  };
+  return { maxFeePerGas: read(req.maxFeePerGasWei, "maxFeePerGasWei"), maxPriorityFeePerGas: read(req.maxPriorityFeePerGasWei, "maxPriorityFeePerGasWei") };
+}
 /** R5: per-send censorship escalation state (submitAndWait). */
 interface CensorState { since: bigint | null; polls: number; sincePoll: number; tried: Set<number>; selfTried: boolean; done: boolean; notes: string[] }
 
@@ -1476,7 +1497,7 @@ export class WalletCore {
   /** Signs and sends one call from the account, then waits for the receipt (status "pending" if it times out). */
   async buildAndSend(req: SendRequest): Promise<SendResult> {
     const { a, callData, to, value } = this.validateCall(req);
-    return this.sendCall(a, callData, "normal", { to, value });
+    return this.sendCall(a, callData, "normal", { to, value }, false, feeCapOf(req));
   }
 
   /**
@@ -2027,14 +2048,14 @@ export class WalletCore {
     });
   }
 
-  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
+  private async sendCall(a: AccountRecord, callData: Hex, mode: SendMode, spend?: { to: Address; value: bigint }, allowNewLeaf = false, feeCap?: FeeCap): Promise<SendResult> {
     // Ordinary sends only: rotation modes may resend an op signed by an earlier call, so their errors are never marked.
     const progress = { signed: mode !== "normal" };
-    try { return await this.sendCallInner(a, callData, mode, progress, spend, allowNewLeaf); }
+    try { return await this.sendCallInner(a, callData, mode, progress, spend, allowNewLeaf, feeCap); }
     catch (e) { throw progress.signed ? e : markNothingSigned(e); }
   }
 
-  private async sendCallInner(a: AccountRecord, callData: Hex, mode: SendMode, progress: { signed: boolean }, spend?: { to: Address; value: bigint }, allowNewLeaf = false): Promise<SendResult> {
+  private async sendCallInner(a: AccountRecord, callData: Hex, mode: SendMode, progress: { signed: boolean }, spend?: { to: Address; value: bigint }, allowNewLeaf = false, feeCap?: FeeCap): Promise<SendResult> {
     return withLock("account:" + a.address, async () => {
       const s = this.session();
       let note: string | undefined;
@@ -2049,6 +2070,10 @@ export class WalletCore {
         }
       }
       const { key, cs, st, draft, deploy, epoch, limit, leaf: p0Leaf, cancelOnly, totalGas } = await this.prepare(a, callData, mode, spend);
+      // E-05: the fee that will be signed must not exceed the fee the user reviewed. Checked before any leaf is reserved.
+      if (feeCap && (draft.maxFeePerGas > feeCap.maxFeePerGas || draft.maxPriorityFeePerGas > feeCap.maxPriorityFeePerGas)) {
+        fail("FEE_CHANGED", "the network fee rose above the reviewed maximum (" + feeCap.maxFeePerGas + " to " + draft.maxFeePerGas + " wei maxFeePerGas); nothing was signed. Review the transaction again.");
+      }
       if (mode === "normal") await this.assertUsageProven(a, key, st.next);
       if (mode === "normal") await this.assertNoForeign(a, key.epoch);
       const funds = await this.checkPrefund(a.address, totalGas, draft.maxFeePerGas, mode === "normal" && spend ? spend.value : 0n, cs.epoch);

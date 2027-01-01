@@ -56,7 +56,8 @@ describe("W3-01: ERC-20 spender/recipient full display and look-alike warning", 
 
   it("DappApproval renders the ERC-20 spender/recipient with AddressBlock (full 42-char address)", () => {
     const src = readFileSync(resolve(import.meta.dirname, "../src/ui/popup/screens/DappApproval.tsx"), "utf8");
-    expect(src).toContain('data-testid="dapp-tx-spender"><AddressBlock address={erc20.target} />');
+    // E-01: the party now comes from the background's decoded token call (spender, recipient or operator).
+    expect(src).toContain('data-testid="dapp-tx-spender"><AddressBlock address={known.party} />');
     const html = renderToStaticMarkup(React.createElement(AddressBlock, { address: LOOKALIKE }));
     const text = html.replace(/<[^>]+>/g, "").replace(/\s+/g, "").toLowerCase();
     expect(text).toContain(LOOKALIKE.toLowerCase());

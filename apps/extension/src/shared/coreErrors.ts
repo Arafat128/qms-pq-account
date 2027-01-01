@@ -14,6 +14,7 @@ export const CORE_ERROR_MESSAGES: Record<string, string> = {
   INSUFFICIENT_FUNDS: "Not enough QMS to cover the amount, the maximum network fee and any sends still pending. Nothing was signed.",
   FOREIGN_SIGNER: "Ordinary sends are paused: this account's key was used on chain by a transaction this wallet didn't sign. Nothing was signed. Open the security review to rotate the key, or to confirm it was your other device.",
   FEE_CHANGED: "The network fee rose above what an earlier signed key-rotation step pays, and the network didn't take it. Nothing new was signed. Try again later, or confirm signing a new one, which uses another one-time key.",
+  CHAIN_UNCONFIRMED: "The network reports one-time keys of this account as used, but no transaction on chain shows it. Nothing was signed and no keys were skipped. Try again later, or add a backup RPC in Settings. If another device really used these keys, use Recover from chain on the Key rotation screen.",
   ZERO_FEE: "The bundler quoted a zero network fee, which this account refuses. Nothing was signed. Try again shortly, or check the bundler setting.",
   CANCEL_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so the cancel wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a cancel still fits.",
   ROTATION_GAS_CAPPED: "Network fees are too high for this account's rotation gas cap right now, so this key-rotation step wasn't signed. Nothing was signed. Retry shortly; the Key rotation screen shows the highest fee at which a proposal still fits.",
@@ -56,6 +57,10 @@ export function describeCoreError(code: string, detail: string): { code: string;
   }
   if (code === "CORRUPTED" && /pending-send record/.test(detail)) {
     return { code: "PENDING_RECORD_DAMAGED", message: "This account's record of sends still waiting is damaged, so sends are paused. Nothing was signed. Use Recover from chain to rebuild it from this wallet's stored transactions and the chain." };
+  }
+  // E-05: an ordinary send refused because the fee rose above the reviewed maximum.
+  if (code === "FEE_CHANGED" && /reviewed maximum/.test(detail)) {
+    return { code: "FEE_CHANGED", message: "The network fee rose above the maximum fee you reviewed. Nothing was signed. Review the transaction again to see the new fee." };
   }
   if (code === "LEAF_UNVERIFIED" && /RPCs disagree/.test(detail)) {
     return { code: "LEAF_UNVERIFIED", message: "Your network sources disagree, so sends are paused until they match. Nothing was signed. Try again later." };

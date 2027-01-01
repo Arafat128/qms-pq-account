@@ -32,28 +32,64 @@ export function findKnownToken(address: string, extra: readonly TokenInfo[] = []
   return extra.find((t) => t.address.toLowerCase() === low) ?? DEFAULT_TOKENS.find((t) => t.address.toLowerCase() === low) ?? null;
 }
 
+export type TokenCallKind = "approve" | "transfer" | "transferFrom" | "increaseAllowance" | "decreaseAllowance" | "setApprovalForAll";
+
 export interface DecodedErc20Call {
-  kind: "approve" | "transfer";
+  kind: TokenCallKind;
+  /** approve / allowance changes: the spender. transfer: the recipient. transferFrom: the recipient. */
   target: string;
+  /** transferFrom only: the holder the tokens are taken from. */
+  from?: string;
   amount: bigint;
+  /** approve / increaseAllowance for at least 2^255 (shown as "Unlimited"). */
   unlimited: boolean;
+  /** setApprovalForAll only: true grants the operator the whole balance, false revokes it. */
+  approved?: boolean;
 }
 
 const UNLIMITED_THRESHOLD = 1n << 255n;
 
-/** Decodes standard 68-byte ERC-20 approve(address,uint256) or transfer(address,uint256) calldata. */
+/** Selectors that move or allow tokens: a call with one of these that does not decode cleanly is never shown as harmless. */
+export const TOKEN_CALL_SELECTORS: ReadonlySet<string> = new Set(["0x095ea7b3", "0xa9059cbb", "0x23b872dd", "0x39509351", "0xa457c2d7", "0xa22cb465"]);
+
+const cleanWordAddress = (word: string): string | null => {
+  if (!/^0{24}[0-9a-fA-F]{40}$/.test(word)) return null;
+  const a = validateAddress("0x" + word.slice(24));
+  return a.ok ? a.address : null;
+};
+
+/**
+ * E-01: decodes the token calls that move or allow funds: approve, transfer, transferFrom, increaseAllowance,
+ * decreaseAllowance and setApprovalForAll. The fixed arguments must be present; trailing bytes are allowed, because
+ * Solidity ignores them and the call still executes. Anything malformed returns null, and the caller must then treat
+ * the call as unknown.
+ */
 export function decodeErc20Call(data: string): DecodedErc20Call | null {
-  if (typeof data !== "string" || data.length < 2 + 8 + 64 + 64 || data.length % 2 !== 0 || !/^0x[0-9a-fA-F]+$/.test(data)) return null;
+  if (typeof data !== "string" || data.length < 10 || data.length % 2 !== 0 || !/^0x[0-9a-fA-F]+$/.test(data)) return null;
   const sel = data.slice(0, 10).toLowerCase();
-  const kind = sel === "0x095ea7b3" ? "approve" : sel === "0xa9059cbb" ? "transfer" : null;
-  if (!kind) return null;
-  const word1 = data.slice(10, 74);
-  if (!/^0{24}[0-9a-fA-F]{40}$/.test(word1)) return null;
-  const addr = validateAddress("0x" + word1.slice(24));
-  if (!addr.ok) return null;
-  const amount = BigInt("0x" + data.slice(74, 138));
-  return { kind, target: addr.address, amount, unlimited: kind === "approve" && amount >= UNLIMITED_THRESHOLD };
+  if (!TOKEN_CALL_SELECTORS.has(sel)) return null;
+  const words = sel === "0x23b872dd" ? 3 : 2;
+  if (data.length < 10 + 64 * words) return null;
+  const w = (i: number) => data.slice(10 + 64 * i, 10 + 64 * (i + 1));
+  if (sel === "0x23b872dd") {
+    const from = cleanWordAddress(w(0)), to = cleanWordAddress(w(1));
+    if (!from || !to) return null;
+    return { kind: "transferFrom", from, target: to, amount: BigInt("0x" + w(2)), unlimited: false };
+  }
+  const target = cleanWordAddress(w(0));
+  if (!target) return null;
+  const amount = BigInt("0x" + w(1));
+  if (sel === "0xa22cb465") {
+    if (amount > 1n) return null;
+    return { kind: "setApprovalForAll", target, amount, unlimited: amount === 1n, approved: amount === 1n };
+  }
+  const kind: TokenCallKind = sel === "0x095ea7b3" ? "approve" : sel === "0xa9059cbb" ? "transfer" : sel === "0x39509351" ? "increaseAllowance" : "decreaseAllowance";
+  return { kind, target, amount, unlimited: (kind === "approve" || kind === "increaseAllowance") && amount >= UNLIMITED_THRESHOLD };
 }
+
+/** True for a call that lets someone else move tokens (any allowance or operator approval that is not a revocation). */
+export const isAllowanceCall = (d: DecodedErc20Call): boolean =>
+  d.kind === "approve" || d.kind === "increaseAllowance" || (d.kind === "setApprovalForAll" && d.approved === true);
 
 export const TRANSFER_SELECTOR = "0xa9059cbb";
 

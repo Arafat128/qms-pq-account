@@ -3,7 +3,7 @@ import { CoreError, createChainReader, createWalletCore, type AccountStatus, typ
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchAccountBalances, fetchChainId, fetchSwapQuote, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
 import { BalanceCache, chromeSessionBalanceStore } from "./balanceCache";
-import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, cleanTokenText, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
+import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, TOKEN_CALL_SELECTORS, cleanTokenText, decodeErc20Call, encodeTransfer, isAllowanceCall, isUnverifiedToken, parseTokenAmount, type TokenInfo } from "../shared/tokens";
 import {
   computeMinOut,
   encodeApprove,
@@ -14,13 +14,15 @@ import {
   needsApproval,
   QWAP_ROUTER_ADDRESS,
   SWAP_DEADLINE_SECONDS,
+  priceImpactBps,
+  referenceAmount,
 } from "../shared/swap";
 import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, EXPLORER_URL, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView, type TokenBalanceView,
+  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView, type TokenBalanceView, type TokenCallView,
 } from "../shared/messages";
 import { isAcceptablePassword } from "../shared/passphrase";
 import { formatUnits, isLookalike, parseAmount, validateAddress, validateServiceUrl, validateTokenAddress } from "../shared/validate";
@@ -54,7 +56,7 @@ class UserError extends Error {
 interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; restoredAt: number | null }
 interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
-interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null; recipient?: string; tokenProblem?: string | null; tokenCheck?: { address: string; amount: bigint; symbol: string } }
+interface PendingReview { params: SendParams; expiresAt: number; /** E-05: the reviewed fee ceiling, passed to the core at signing. */ maxFeePerGasWei: string; maxPriorityFeePerGasWei: string; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null; recipient?: string; tokenProblem?: string | null; tokenCheck?: { address: string; amount: bigint; symbol: string } }
 
 const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true, rpcFallbackUrls: [], bundlerUrls: [] };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
@@ -62,6 +64,9 @@ const ACTIVITY_LIMIT = 200;
 const FIRST_ACCOUNT_LABEL = "Main";
 
 const ext = new ChromeStorageAdapter(chrome.storage.local, "ext:");
+// E-06: content scripts share the extension's storage by default. Only the wallet's own pages and worker may read or
+// write it, so a compromised web page process cannot copy the vault or change settings. Session storage already is.
+void chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => undefined);
 let settings: SettingsView = { ...DEFAULT_SETTINGS };
 const network = () => ({ chainId: CHAIN_ID, rpcUrl: settings.rpcUrl, bundlerUrl: settings.bundlerUrl, rpcFallbackUrls: settings.rpcFallbackUrls, bundlerUrls: settings.bundlerUrls });
 
@@ -103,6 +108,10 @@ interface PendingSwapReview {
   insufficient: boolean;
   tokenProblem: string | null;
   fundsProblem: "insufficient" | "unavailable" | null;
+  /** E-05: the total maximum fee shown for the swap, and the part of it the approval step may use. */
+  feeWei: bigint;
+  approveFeeWei: bigint;
+  priceImpactBps: number | null;
 }
 const reviews = new Map<string, PendingReview>();
 const swapReviews = new Map<string, PendingSwapReview>();
@@ -675,22 +684,55 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipi
       ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
       : 0n;
   // The ERC-20 spender / recipient inside approve/transfer calldata gets the same look-alike check as tx.to.
+  // E-01: every party in a decoded token call (spender, recipient, and the holder in transferFrom) gets the look-alike check.
   const erc20 = decodeErc20Call(data);
-  const spender = erc20?.target.toLowerCase() ?? null;
-  const spenderLookalike = !!spender && !known.includes(spender) && !own.includes(spender) && isLookalike(spender, [...known, ...own]);
+  const parties = [erc20?.target, erc20?.from].filter((x): x is string => !!x).map((x) => x.toLowerCase());
+  const spenderLookalike = parties.some((x) => !known.includes(x) && !own.includes(x) && isLookalike(x, [...known, ...own]));
+  // E-01: what this call does to tokens, for the approval window. "unknown" means the wallet cannot tell.
+  const tokenCall = await describeTokenCall(from, check.address, data).catch(() => null);
   const reviewId = randomHex(16);
   const expiresAt = Date.now() + REVIEW_TTL_MS;
-  reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem, ...(recipient ? { recipient: partyAddr } : {}) });
+  reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem, maxFeePerGasWei: quote.maxFeePerGas.toString(), maxPriorityFeePerGasWei: quote.maxPriorityFeePerGas.toString(), ...(recipient ? { recipient: partyAddr } : {}) });
   return {
     reviewId, from, fromLabel: labelOf(id), to: check.address,
     valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
     totalWei: total.toString(), balanceWei: balance?.toString() ?? null, insufficient, fundsProblem, pendingHeldWei: pendingHeldWei.toString(), nextLeaf: quote.leaf, expiresAt,
     deploysAccount: quote.deploysAccount, remainingTodayWei: status.deployed ? status.remainingTodayWei.toString() : status.dailyLimitWei.toString(),
+    ...(tokenCall ? { tokenCall } : {}),
     warnings: { newRecipient: !self && !known.includes(lower) && !own.includes(lower), contract, self, lookalike: (!self && !known.includes(lower) && !own.includes(lower) && isLookalike(lower, [...known, ...own])) || spenderLookalike },
   };
 
 }
 
+
+/**
+ * E-01: a plain description of a token call for the approval window, read from the calldata and the chain. Returns null
+ * for a plain QMS transfer. Balances and allowances come from the token contract; when they can't be read the window
+ * says so instead of guessing.
+ */
+async function describeTokenCall(account: string, to: string, data: Hex): Promise<TokenCallView | null> {
+  if (data === "0x" || data.length < 10) return null;
+  const selector = data.slice(0, 10).toLowerCase();
+  const d = decodeErc20Call(data);
+  if (!d) return { kind: "unknown", selector, tokenCallShaped: TOKEN_CALL_SELECTORS.has(selector) };
+  const listed = (await walletTokens(await activeAccountId()).catch(() => [...DEFAULT_TOKENS])).find((t) => t.address.toLowerCase() === to.toLowerCase()) ?? null;
+  const meta = listed ?? (await fetchTokenMeta(settings.rpcUrl, to).then((m) => ({ address: to, ...m }), () => null));
+  const holder = d.kind === "transferFrom" ? d.from! : account;
+  const [balance, allowance] = await Promise.all([
+    fetchTokenBalances(settings.rpcUrl, holder, [to]).then((b) => b[to.toLowerCase()] ?? null, () => null),
+    isAllowanceCall(d) ? policyCall(to, "0xdd62ed3e" + account.slice(2).toLowerCase().padStart(64, "0") + d.target.slice(2).toLowerCase().padStart(64, "0")).then((h) => (h && h.length >= 66 ? BigInt(h.slice(0, 66)).toString() : null), () => null) : Promise.resolve(null),
+  ]);
+  const bal = balance === null ? null : BigInt(balance);
+  // Above the balance, an allowance lets the spender take everything the account holds, now and later.
+  const unlimited = d.unlimited || (isAllowanceCall(d) && d.kind !== "setApprovalForAll" && bal !== null && d.amount > bal);
+  return {
+    kind: d.kind, selector, token: to, symbol: meta ? cleanTokenText(meta.symbol) || "Token" : null, decimals: meta ? meta.decimals : null,
+    verified: !!listed && !isUnverifiedToken(to), party: d.target, ...(d.from ? { from: d.from } : {}),
+    fromThisAccount: d.kind !== "transferFrom" || d.from!.toLowerCase() === account.toLowerCase(),
+    amountRaw: d.kind === "setApprovalForAll" ? null : d.amount.toString(), unlimited, ...(d.approved !== undefined ? { approved: d.approved } : {}),
+    balanceRaw: balance, allowanceRaw: allowance,
+  };
+}
 
 // ---- spending policy: per-token daily caps (PQAccountV2.4) and the allowlist ----------------------------
 const POLICY_SELECTORS = {
@@ -751,6 +793,18 @@ async function requireTokenCaps(account: string): Promise<void> {
 
 const sentView = (res: { txHash?: string | null; userOpHash: string; leaf: number; deployedAccount: boolean; status: "included" | "reverted" | "pending"; warning?: string | null }) =>
   ({ txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning });
+
+/** E-04: price impact of this trade against a tiny trade on the same path; null when the reference quote can't be read. */
+async function swapPriceImpact(from: string, path: string[], rawIn: bigint, amountOut: bigint): Promise<number | null> {
+  const refIn = referenceAmount(rawIn);
+  if (refIn >= rawIn) return 0;
+  try {
+    const ref = await fetchSwapQuote(settings.rpcUrl, from, path[0]!, path[path.length - 1]!, refIn, settings.rpcFallbackUrls);
+    // The reference must be read on the same route, or the comparison means nothing.
+    if (ref.amountOut === null || ref.path.join(",").toLowerCase() !== path.join(",").toLowerCase()) return null;
+    return priceImpactBps(rawIn, amountOut, refIn, ref.amountOut);
+  } catch { return null; }
+}
 
 const handlers: Handlers = {
   getState: () => stateView(),
@@ -1026,6 +1080,7 @@ const handlers: Handlers = {
         allowanceRaw: q.allowance?.toString() ?? null,
         noLiquidity: true,
         problem: problem ?? "No liquidity or route available for this pair.",
+        priceImpactBps: null,
       };
     }
     const minOut = computeMinOut(q.amountOut, slippageBps);
@@ -1042,6 +1097,7 @@ const handlers: Handlers = {
       allowanceRaw: q.allowance?.toString() ?? null,
       noLiquidity: false,
       problem,
+      priceImpactBps: await swapPriceImpact(from, q.path, rawIn, q.amountOut),
     };
   },
 
@@ -1120,11 +1176,18 @@ const handlers: Handlers = {
       insufficient,
       tokenProblem,
       fundsProblem: review.fundsProblem,
+      feeWei: 0n,
+      approveFeeWei: 0n,
+      priceImpactBps: null,
     });
     const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
     const rate = formatSwapRate(rawIn, inInfo.decimals, inInfo.symbol, q.amountOut, outInfo.decimals, outInfo.symbol);
-    // When 2 ops are needed (approve + swap), estimate combined fee conservatively (~2x approve op fee).
+    // When 2 ops are needed (approve + swap), estimate combined fee conservatively (~2x approve op fee). The swap step
+    // is held to the rest of this total when it is signed (executeSwap).
     const estFeeWei = approveNeeded ? (BigInt(review.feeWei) * 2n).toString() : review.feeWei;
+    const storedSwap = swapReviews.get(swapReviewId);
+    if (storedSwap) { storedSwap.feeWei = BigInt(estFeeWei); storedSwap.approveFeeWei = approveNeeded ? BigInt(review.feeWei) : 0n; }
+    if (storedSwap) storedSwap.priceImpactBps = await swapPriceImpact(from, q.path, rawIn, q.amountOut);
     const estGasLimit = approveNeeded ? (BigInt(review.gasLimit) * 2n).toString() : review.gasLimit;
     return {
       swapReviewId,
@@ -1150,6 +1213,7 @@ const handlers: Handlers = {
       nextLeaf: review.nextLeaf,
       expiresAt: review.expiresAt,
       deploysAccount: review.deploysAccount,
+      priceImpactBps: swapReviews.get(swapReviewId)?.priceImpactBps ?? null,
     };
   },
 
@@ -1236,6 +1300,12 @@ const handlers: Handlers = {
         deadline,
       });
       const step2Review = await reviewCall(QWAP_ROUTER_ADDRESS, 0n, swapData, QWAP_ROUTER_ADDRESS);
+      // E-05: both steps together must stay within the "Network fee (max)" the user approved for this swap.
+      const approveFee = sr.approveFeeWei;
+      if (approveFee + BigInt(step2Review.feeWei) > sr.feeWei) {
+        reviews.delete(step2Review.reviewId);
+        throw new UserError("FEE_CHANGED", "The network fee rose, so the swap would cost more than the maximum fee you approved. The swap was not signed. Review the swap again.");
+      }
       const swapSent = await handlers.send({ type: "send", reviewId: step2Review.reviewId });
       await recordSwapLabel(swapSent.txHash, swapSent.userOpHash, swapSent.leaf, swapSent.status);
       balanceCache.invalidate(id);
@@ -1312,7 +1382,8 @@ const handlers: Handlers = {
         if (BigInt(balance) < tc.amount) throw new UserError("TOKEN_BLOCKED", "Not enough " + tc.symbol + " in this account for this amount. Nothing was signed. Review the transaction again.");
       }
       deferredKey = await deferredPublicKey().catch(() => null);
-      return core.buildAndSend(review.params);
+      // E-05: sign only at or below the fee the user reviewed; a higher price refuses with FEE_CHANGED.
+      return core.buildAndSend({ ...review.params, maxFeePerGasWei: review.maxFeePerGasWei, maxPriorityFeePerGasWei: review.maxPriorityFeePerGasWei });
     }); }
     catch (e) {
       // The send failed before anything was signed: the same review can be sent again while it is still valid.

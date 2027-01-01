@@ -105,14 +105,14 @@ export function classifyCalldata(input: {
 
   const erc20 = decodeErc20Call(raw);
   if (erc20) {
-    if (erc20.kind === "approve") {
+    if (erc20.kind === "approve" || erc20.kind === "increaseAllowance" || erc20.kind === "decreaseAllowance" || erc20.kind === "setApprovalForAll") {
       return {
         kind: "approval",
         method: APPROVAL_SELECTORS[sel] ?? "Approve token",
         token: input.to,
         symbol: known?.symbol,
         decimals: known ? known.decimals : null,
-        tokenAmount: erc20.amount.toString(),
+        ...(erc20.kind === "setApprovalForAll" ? {} : { tokenAmount: erc20.amount.toString() }),
         unlimited: erc20.unlimited,
         spender: erc20.target,
       };

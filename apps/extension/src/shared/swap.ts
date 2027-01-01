@@ -186,3 +186,24 @@ export function formatSwapActivityLabel(
 export function formatExactTokenAmount(raw: bigint, decimals: number): string {
   return formatUnits(raw, decimals, decimals);
 }
+
+/** E-04: price impact from this level is shown as a warning; from PRICE_IMPACT_HIGH_BPS the user must tick a separate confirmation. */
+export const PRICE_IMPACT_WARN_BPS = 300;
+export const PRICE_IMPACT_HIGH_BPS = 1000;
+
+/** The small trade used as the reference rate: one millionth of the amount, at least one raw unit. */
+export const referenceAmount = (amountIn: bigint): bigint => (amountIn / 1_000_000n > 0n ? amountIn / 1_000_000n : 1n);
+
+/**
+ * E-04: how much worse this trade's rate is than the reference (tiny) trade on the same path, in basis points.
+ * 0 when the trade is the same or better; null when it can't be computed.
+ */
+export function priceImpactBps(amountIn: bigint, amountOut: bigint, refIn: bigint, refOut: bigint): number | null {
+  if (amountIn <= 0n || refIn <= 0n || refOut <= 0n || amountOut < 0n) return null;
+  // rate ratio = (amountOut / amountIn) / (refOut / refIn)
+  const num = amountOut * refIn, den = amountIn * refOut;
+  if (num >= den) return 0;
+  return Number(((den - num) * 10_000n + den - 1n) / den);
+}
+
+export const impactLabel = (bps: number): string => (bps / 100).toFixed(2) + "%";
