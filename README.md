@@ -2,7 +2,9 @@
 
 **Post-Quantum ERC-4337 Browser Wallet & Smart Account for QMS Testnet 2**
 
-Current extension release: **[v1.2.0](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0)**. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
+Current extension release: **[v1.2.1](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1)**. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
+
+**Update to v1.2.1 before rotating keys.**
 
 PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser wallet extension (Chrome & Edge) built for **QMS Testnet 2** (Chain ID `19480`). Every transaction is authorized exclusively by an **LMS hash-based signature** (RFC 8554 / NIST SP 800-208, `LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4`) with zero ECDSA owner keys — security rests purely on SHA-256.
 
@@ -38,17 +40,17 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 ---
 
-## Install PQ Wallet v1.2.0
+## Install PQ Wallet v1.2.1
 
-PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0) as an unpacked extension.
+PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1) as an unpacked extension.
 
-1. Download [pq-wallet-extension-v1.2.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip) from the [PQ Wallet v1.2.0 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0) and extract it to a folder you will keep.
+1. Download [pq-wallet-extension-v1.2.1.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.1/pq-wallet-extension-v1.2.1.zip) from the [PQ Wallet v1.2.1 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1) and extract it to a folder you will keep.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
 5. Create or restore your wallet. To update an existing installation, back up your wallet first, replace the files in the same extension folder with the new release, and click **Reload** on the extension's card. Don't remove the extension, because removing it deletes its local browser data.
 
-See [Using PQ Wallet v1.2.0](docs/using-pq-wallet.md) for swap instructions, limitations, balance display and release fixes.
+See [Using PQ Wallet v1.2.1](docs/using-pq-wallet.md) for swap instructions, limitations, balance display and release fixes. Update to v1.2.1 before rotating keys.
 
 ---
 
@@ -112,10 +114,15 @@ All contracts are verified on [QMS Testnet Explorer](https://testnet.qmsscan.io)
 | Contract | Address |
 | --- | --- |
 | EntryPoint v0.7 (canonical) | [`0x0000000071727De22E5E9d8BAf0edAc6f37da032`](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
-| PQAccountV2.2 Factory (recommended) | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| PQAccountV2.2 Factory (live) | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
 | LMSVerifierHarness | [`0x935f540305094f125078bc0d2dbf5681e67b0eda`](https://testnet.qmsscan.io/address/0x935f540305094f125078bc0d2dbf5681e67b0eda) |
 
-> **Version note:** Always create accounts with the **PQAccountV2.2** factory (`0xc0e3F6e65979466694C74e10A09019a3279ded21`) on QMS Testnet 2 (chain ID `19480`). Earlier V1, V2.0, and V2.1 factories are deprecated; migrate any remaining funds to a V2.2 account. The wallet library pins this factory for every new account, and the deployment script refuses deprecated records. Before funding, verify the account's factory and bytecode against this address.
+| Account version | Status | Factory |
+| --- | --- | --- |
+| v2.2 | Live | [`0xc0e3F6e65979466694C74e10A09019a3279ded21`](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| v2.4 | Next | Ships with the next factory |
+
+Existing accounts keep their addresses and history. v2.4 ships with the next factory plus a guided move. Funds stay safe because every transfer needs the owner's post-quantum signature. The wallet library pins the live v2.2 factory for every new account today.
 
 ---
 
