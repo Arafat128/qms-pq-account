@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { getAddress } from "viem";
 import { MemoryStorage } from "../src/storage.ts";
-import { PQ_ACCOUNT_V24_FACTORY, newestDeployedFactory } from "../src/factories.ts";
+import { PQ_ACCOUNT_V24_FACTORY, assertEip55Checksum, newestDeployedFactory } from "../src/factories.ts";
 import { predictAccountAddress } from "../src/userop.ts";
 import { FakeNet } from "./helpers/fakenet.ts";
 import { PASS, newWallet } from "./helpers/util.ts";
@@ -28,6 +28,13 @@ const SAMPLES = [
 ];
 
 describe("pinned v2.4 factory", () => {
+  it("loads only when the pinned factory literal has its EIP-55 checksum", () => {
+    expect(PQ_ACCOUNT_V24_FACTORY).toBe("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a");
+    expect(assertEip55Checksum("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a")).toBe(FACTORY);
+    expect(() => assertEip55Checksum("0x4deee645d7b3a2ba2d04b621a1e4f3006f1c0e0a")).toThrow(/EIP-55 checksum/);
+    expect(() => assertEip55Checksum("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0A")).toThrow(/EIP-55 checksum/);
+  });
+
   it("enables migration and matches the two on-chain predictor samples", async () => {
     expect(PQ_ACCOUNT_V24_FACTORY).toBe(FACTORY);
     expect(newestDeployedFactory().address).toBe(FACTORY);

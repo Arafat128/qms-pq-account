@@ -85,7 +85,7 @@ export function App() {
           </nav>
           <div className="navr">
             <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
-            <a className="dl" href={RELEASE} target="_blank" rel="noopener">Download v1.2.1 ↓</a>
+            <a className="dl" href={RELEASE} target="_blank" rel="noopener">Download v1.3.0 ↓</a>
           </div>
           <button className="menu-toggle" type="button" aria-expanded={menuOpen} aria-label="Toggle navigation menu" onClick={() => setMenuOpen((v) => !v)}>
             {menuOpen ? "Close" : "Menu"}
@@ -97,7 +97,7 @@ export function App() {
               <a key={item.href} href={item.href} onClick={(e) => { e.preventDefault(); go(item.href); }}>{item.label}</a>
             ))}
             <a href={GITHUB} target="_blank" rel="noopener">GitHub ↗</a>
-            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.2.1 ↓</a>
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.3.0 ↓</a>
           </div>
         )}
 
@@ -130,7 +130,7 @@ function Home({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (href
           </h1>
           <p className="lead">Post-quantum LMS ERC-4337 smart accounts and a browser extension wallet, built natively for QMS Testnet 2.</p>
           <div className="cta">
-            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.2.1 ↓</a>
+            <a href={RELEASE} target="_blank" rel="noopener">Download Extension v1.3.0 ↓</a>
             <a href="/how-it-works" onClick={(e) => { e.preventDefault(); go("/how-it-works"); }}>Explore 3D Pipeline →</a>
             <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Read Docs →</a>
           </div>
@@ -192,7 +192,7 @@ function Features() {
       <article>
         <h3>Browser Extension (EIP-6963)</h3>
         <p>Manifest V3 wallet for Chrome and Edge that announces itself to dApps through EIP-6963 and connects over an injected EIP-1193 provider or WalletConnect v2.</p>
-        <a href={RELEASE} target="_blank" rel="noopener">Release v1.2.1 ↗</a>
+        <a href={RELEASE} target="_blank" rel="noopener">Release v1.3.0 ↗</a>
       </article>
       <article>
         <h3>Live Bundler</h3>
@@ -234,7 +234,7 @@ function WalletFeatures({ go }: { go: (href: string) => void }) {
           <p>Home shows balances with up to six decimal places; hover to see the full value. Send, Max and swap screens use exact amounts. Click Open in tab in the popup header to use the wallet in a separate browser tab.</p>
         </article>
       </div>
-      <p className="wallet-features-link"><a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Installation and usage guide →</a> <a href={RELEASE} target="_blank" rel="noopener">What changed in v1.2.1 ↗</a></p>
+      <p className="wallet-features-link"><a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Installation and usage guide →</a> <a href={RELEASE} target="_blank" rel="noopener">What changed in v1.3.0 ↗</a></p>
     </section>
   );
 }
@@ -400,7 +400,7 @@ function Docs() {
       </div>
       {tab === "quickstart" && (
         <div className="doc-steps">
-          <article><span>01</span><h3>Install Extension v1.2.1</h3><p>Download <a href={RELEASE_ZIP} target="_blank" rel="noopener"><code>pq-wallet-extension-v1.2.1.zip</code></a> from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a> and extract it. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable Developer Mode, click Load unpacked, and select the extracted folder containing <code>manifest.json</code>.</p></article>
+          <article><span>01</span><h3>Install Extension v1.3.0</h3><p>Download <a href={RELEASE_ZIP} target="_blank" rel="noopener"><code>pq-wallet-extension-v1.3.0.zip</code></a> from <a href={RELEASE} target="_blank" rel="noopener">GitHub Releases</a> and extract it. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable Developer Mode, click Load unpacked, and select the extracted folder containing <code>manifest.json</code>.</p></article>
           <article><span>02</span><h3>Initialize LMS Vault</h3><p>Create a wallet or restore an existing one. Your post-quantum LMS keys are secured locally with Argon2id + AES-256-GCM. Save your 12-word recovery phrase and encrypted backup. PQ Wallet uses QMS Testnet 2 (Chain ID 19480).</p></article>
           <article><span>03</span><h3>Deploy Smart Account</h3><p>Fund your deterministic counterfactual address with QMS Testnet 2 gas. Your first UserOperation automatically deploys PQAccountV2.4 via the live factory and verifies your LMS signature on-chain. Existing v2.2 accounts keep working, and the guided move to v2.4 is available in the wallet.</p></article>
         </div>
@@ -409,7 +409,7 @@ function Docs() {
         <div className="wallet-docs">
           <div className="sechead">
             <div className="idx">Usage guide</div>
-            <h2>Using v1.2.1</h2>
+            <h2>Using v1.3.0</h2>
           </div>
           <div className="sec-grid">
             <article>
@@ -430,7 +430,7 @@ function Docs() {
             <article>
               <h3>Open in Tab and Updates</h3>
               <p>Click Open in tab in the popup header to open the wallet in a separate browser tab. The installed version appears at the bottom of Settings.</p>
-              <p>To update, back up your wallet, replace the files in your existing extension folder with the extracted <a href={RELEASE_ZIP} target="_blank" rel="noopener">pq-wallet-extension-v1.2.1.zip</a>, and click Reload on the browser's Extensions page. Keep the extension installed so its local browser data is preserved.</p>
+              <p>To update, back up your wallet, replace the files in your existing extension folder with the extracted <a href={RELEASE_ZIP} target="_blank" rel="noopener">pq-wallet-extension-v1.3.0.zip</a>, and click Reload on the browser's Extensions page. Keep the extension installed so its local browser data is preserved.</p>
             </article>
           </div>
           <div className="sechead">
@@ -591,7 +591,7 @@ function Footer({ stats, go }: { stats: ReturnType<typeof useLiveStats>; go: (hr
           <a href="/docs" onClick={(e) => { e.preventDefault(); go("/docs"); }}>Docs</a>
           <a href="/roadmap" onClick={(e) => { e.preventDefault(); go("/roadmap"); }}>Roadmap</a>
           <a href={GITHUB} target="_blank" rel="noopener">GitHub</a>
-          <a href={RELEASE} target="_blank" rel="noopener">Extension v1.2.1</a>
+          <a href={RELEASE} target="_blank" rel="noopener">Extension v1.3.0</a>
         </div>
         <div>
           <h4>Community</h4>

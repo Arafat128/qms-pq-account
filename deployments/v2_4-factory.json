@@ -2,6 +2,7 @@
   "chainId": 19480,
   "factory": "0x4deee645d7b3a2ba2d04b621a1e4f3006f1c0e0a",
   "deployer": "0x0Ec6C2c51f6C6379e1766Ce70ab5084b995369e8",
+  "nonce": 143,
   "tx": "0xdb48c212071c787ad583412a0f9154611514e43e13abf1eb02455114d5b865d1",
   "block": 278166,
   "entryPoint": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
