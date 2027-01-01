@@ -19,6 +19,7 @@ export type LiveStats = {
   blockNumber?: number;
   bundlerOnline?: boolean;
   live?: boolean;
+  updatedAt?: string;
 };
 
 export function useLiveStats() {
@@ -31,6 +32,7 @@ export function useLiveStats() {
         if (!r.ok) return;
         const data = (await r.json()) as LiveStats & { ok?: boolean };
         if (!cancelled && data.ok !== false) setStats(data);
+        else if (!cancelled && data.live === false) setStats((prev) => ({ ...prev, live: false, updatedAt: data.updatedAt ?? prev.updatedAt }));
       } catch {
         /* keep last live values */
       }

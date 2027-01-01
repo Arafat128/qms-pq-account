@@ -51,4 +51,29 @@ describe("collectStats", () => {
     assert.equal(stats.pqUserOpsSucceeded, 1);
     assert.equal(stats.bundlerOnline, true);
   });
+
+  it("times out a stuck RPC call", async () => {
+    const { collectStats } = await import("./stats.mjs");
+    const fetchImpl = (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    });
+    const started = Date.now();
+    await assert.rejects(() => collectStats(fetchImpl));
+    assert.ok(Date.now() - started < 15_000, "stuck RPC should abort");
+  });
+
+  it("pauses after a failed refresh instead of calling the RPC again", async () => {
+    const { getStats, resetStatsCache } = await import("./stats.mjs");
+    resetStatsCache();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      throw new Error("offline");
+    };
+    await assert.rejects(() => getStats(fetchImpl));
+    const afterFirst = calls;
+    await assert.rejects(() => getStats(fetchImpl));
+    assert.equal(calls, afterFirst);
+    resetStatsCache();
+  });
 });

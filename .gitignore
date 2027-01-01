@@ -24,6 +24,11 @@ secrets.json
 backup.json
 **/secrets.json
 **/backup.json
+pq-wallet-backup-*.json
+**/pq-wallet-backup-*.json
+.vercel/
+*.pem
+*.key
 live-run/
 live-runs/
 **/live-run/

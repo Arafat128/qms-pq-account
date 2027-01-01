@@ -1,5 +1,6 @@
-// Headless end-to-end check: loads the demo, optionally sends a no-op from the UI, and saves screenshots.
-// Uses an installed Chrome or Edge (no browser download). Usage: node scripts/screenshot.mjs [--send]
+// Headless end-to-end check: loads the local demo, optionally sends a no-op from the UI, and saves screenshots.
+// Build the site with VITE_ENABLE_DEMO=1 first. Uses an installed Chrome or Edge (no browser download).
+// Usage: node scripts/screenshot.mjs [--send]
 import { chromium } from "playwright-core";
 import { mkdirSync } from "node:fs";
 

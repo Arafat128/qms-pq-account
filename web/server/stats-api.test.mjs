@@ -109,5 +109,16 @@ describe("/api/stats", () => {
     const body = await call();
     assert.equal(body.source, "snapshot");
     assert.equal(body.live, false);
+    assert.equal(body.updatedAt, null);
+  });
+
+  it("waits before retrying the network after a failed refresh", async () => {
+    const calls = installFetch({ explorerDown: true, rpcDown: true });
+    const first = await call();
+    assert.equal(first.source, "snapshot");
+    const scans = calls.scan;
+    const second = await call();
+    assert.equal(second.source, "snapshot");
+    assert.equal(calls.scan, scans, "a request during the pause must not scan again");
   });
 });
