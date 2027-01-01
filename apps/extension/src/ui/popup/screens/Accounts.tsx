@@ -6,7 +6,7 @@ import { api, errorText } from "../../api";
 import { Icon } from "../../components/Icon";
 import { Button } from "../../components/ui";
 
-export function Accounts({ onChange }: { onChange: () => void }) {
+export function Accounts({ onChange, onMigrate }: { onChange: () => void; onMigrate?: () => void }) {
   const [list, setList] = useState<AccountSummary[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -87,6 +87,7 @@ export function Accounts({ onChange }: { onChange: () => void }) {
       ) : (
         <Button variant="soft" icon="plus" onClick={() => setAdding(true)} data-testid="add-account">Add account</Button>
       )}
+      {onMigrate && <Button variant="ghost" onClick={onMigrate} data-testid="open-migration">Move to v2.4</Button>}
       {error && <p className="err" role="alert">{error}</p>}
       <p className="micro">Each account is its own PQAccount smart account with its own LMS key. Your backup covers all of them.</p>
     </div>

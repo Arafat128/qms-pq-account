@@ -51,6 +51,10 @@ export class SettingsChainReader implements CoreChainReader {
   spendRoom(...a: Parameters<CoreChainReader["spendRoom"]>) { return this.c().spendRoom(...a); }
   spendInfo(...a: Parameters<CoreChainReader["spendInfo"]>) { return this.c().spendInfo(...a); }
   /** Native balance and EntryPoint deposit, kept apart (AccountFunds), so the core's prefund check runs before signing. */
+  tokenBalance(account: Parameters<NonNullable<CoreChainReader["tokenBalance"]>>[0], token: Parameters<NonNullable<CoreChainReader["tokenBalance"]>>[1]) {
+    const c = this.c();
+    return c.tokenBalance ? c.tokenBalance(account, token) : missing("tokenBalance");
+  }
   accountFunds(account: Parameters<NonNullable<CoreChainReader["accountFunds"]>>[0]) {
     const c = this.c();
     return c.accountFunds ? c.accountFunds(account) : missing("accountFunds");

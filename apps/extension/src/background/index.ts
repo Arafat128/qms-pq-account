@@ -871,6 +871,25 @@ const handlers: Handlers = {
     return { id: a.id, label: a.label, address: a.address, active: true };
   },
 
+  async getMigration() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    return core.planMigration(id);
+  },
+
+  async startMigration() {
+    requireUnlocked();
+    const id = await activeAccountId();
+    if (core.listAccounts().length >= MAX_ACCOUNTS) throw new UserError("TOO_MANY_ACCOUNTS", `You can have up to ${MAX_ACCOUNTS} accounts`);
+    return exclusive(() => core.startMigration(id, { confirm: true }));
+  },
+
+  async migrateStep({ assetId }) {
+    requireUnlocked();
+    const id = await activeAccountId();
+    return exclusive(() => core.migrateStep(id, assetId, { confirm: true }));
+  },
+
   async renameAccount({ id, label }) {
     requireUnlocked();
     await exclusive(() => core.renameAccount(id, label.trim()));
