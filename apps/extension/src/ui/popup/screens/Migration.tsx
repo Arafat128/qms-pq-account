@@ -39,6 +39,7 @@ export function Migration({ nav }: { nav: Nav }) {
     <div className="screen stack" data-testid="migration-screen">
       <div className="screen-head"><h2>Move to v2.4</h2></div>
       <p className="micro">Each fund movement needs your own post-quantum signature. Nothing moves automatically. A one-time LMS leaf is never reused.</p>
+      <p className="micro" data-testid="migration-token-cap">The new v2.4 account starts with each token cap at 0. Moved tokens cannot leave until you switch to that account, set a cap, and wait out the delay. <button type="button" className="link" onClick={() => nav({ name: "tokenPolicy" })}>Open token policy</button></p>
       {view && (
         <>
           <ol className="stack" data-testid="migration-steps">
