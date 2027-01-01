@@ -1182,13 +1182,20 @@ const handlers: Handlers = {
     });
     const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
     const rate = formatSwapRate(rawIn, inInfo.decimals, inInfo.symbol, q.amountOut, outInfo.decimals, outInfo.symbol);
-    // When 2 ops are needed (approve + swap), estimate combined fee conservatively (~2x approve op fee). The swap step
-    // is held to the rest of this total when it is signed (executeSwap).
-    const estFeeWei = approveNeeded ? (BigInt(review.feeWei) * 2n).toString() : review.feeWei;
+    // When approval is needed, quote the swap step too. Its measured gas floor can be higher than the approve step,
+    // so doubling the approve fee can leave the approved maximum short and refuse a swap whose fee did not rise.
+    let estFeeWei = review.feeWei;
+    let estGasLimit = review.gasLimit;
+    if (approveNeeded) {
+      const swapData = encodeSwapExactTokensForTokens({ amountIn: rawIn, amountOutMin: minOut, path: q.path, to: from, deadline });
+      const swapQuote = await reviewCall(QWAP_ROUTER_ADDRESS, 0n, swapData, QWAP_ROUTER_ADDRESS);
+      reviews.delete(swapQuote.reviewId);
+      estFeeWei = (BigInt(review.feeWei) + BigInt(swapQuote.feeWei)).toString();
+      estGasLimit = (BigInt(review.gasLimit) + BigInt(swapQuote.gasLimit)).toString();
+    }
     const storedSwap = swapReviews.get(swapReviewId);
     if (storedSwap) { storedSwap.feeWei = BigInt(estFeeWei); storedSwap.approveFeeWei = approveNeeded ? BigInt(review.feeWei) : 0n; }
     if (storedSwap) storedSwap.priceImpactBps = await swapPriceImpact(from, q.path, rawIn, q.amountOut);
-    const estGasLimit = approveNeeded ? (BigInt(review.gasLimit) * 2n).toString() : review.gasLimit;
     return {
       swapReviewId,
       fromLabel: review.fromLabel,
