@@ -338,20 +338,8 @@ async function listTokensWithBalances(accountId: string): Promise<TokenBalanceVi
   const all = await walletTokens(accountId);
   const addr = core.getAddress(accountId);
   const addrs = all.map((t) => t.address);
-  let bals: Record<string, string | null>;
-  if (balanceCache.isFresh(accountId, 2_500)) {
-    const cached = balanceCache.getCached(accountId);
-    const hasAll = !!cached && addrs.every((a) => a.toLowerCase() in cached.tokens);
-    if (hasAll) {
-      bals = cached.tokens;
-    } else {
-      const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
-      bals = snap.tokens;
-    }
-  } else {
-    const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
-    bals = snap.tokens;
-  }
+  const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
+  const bals = snap.tokens;
   return all
     .map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
     .filter((t) => !t.detected || t.balanceRaw === null || BigInt(t.balanceRaw) > 0n);
