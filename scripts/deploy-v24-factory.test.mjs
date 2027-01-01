@@ -121,6 +121,7 @@ describe("v2.4 factory deploy script path", () => {
       const record = JSON.parse(readFileSync(join(dir, "v2_4-factory.json"), "utf8"));
       assert.equal(record.accountVersion, "2.4");
       assert.equal(record.chainId, 19480);
+      assert.equal(existsSync(join(dir, "v2_4-factory.pending.json")), false);
       const nonceBefore = await rpcCall(rpc, "eth_getTransactionCount", [TEST_DEPLOYER, "latest"]);
       const second = await run([], dir);
       assert.equal(second.status, 1);

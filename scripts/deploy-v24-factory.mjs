@@ -10,7 +10,7 @@
  *
  * Usage (after review): DEPLOYER_PRIVATE_KEY=... node scripts/deploy-v24-factory.mjs
  */
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPublicClient, createWalletClient, defineChain, http, getAddress, getContractAddress, keccak256, parseTransaction, encodeDeployData, recoverTransactionAddress } from "../packages/wallet-core/node_modules/viem/_esm/index.js";
@@ -159,6 +159,8 @@ async function main() {
     factoryRuntimeCodeHash: keccak256(code),
   };
   durableWrite(OUT, record, "wx");
+  // The success record is the no-rerun guard. Drop the pending marker so a later inspect does not look unfinished.
+  if (existsSync(PENDING)) unlinkSync(PENDING);
   console.log("wrote", OUT);
 }
 
