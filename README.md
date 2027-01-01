@@ -2,6 +2,8 @@
 
 **Post-Quantum ERC-4337 Browser Wallet & Smart Account for QMS Testnet 2**
 
+Current extension release: **[v1.2.0](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0)**. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
+
 PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser wallet extension (Chrome & Edge) built for **QMS Testnet 2** (Chain ID `19480`). Every transaction is authorized exclusively by an **LMS hash-based signature** (RFC 8554 / NIST SP 800-208, `LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4`) with zero ECDSA owner keys — security rests purely on SHA-256.
 
 ---
@@ -12,6 +14,9 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 - **One-Time-Key Safety & Automated Key Rotation:** Crash-safe leaf reservation prevents one-time signature reuse; foreign-signer detection pauses ordinary sends if another device or install uses a key slot; delayed key rotation protects against key compromise.
 - **On-Chain Daily Spending Limit:** Enforced directly in the smart account contract with a **10 QMS** default daily limit for new accounts (immediate lowering, 48-hour security delay for increases). Account source v2.4 also enforces configurable per-token ERC-20 daily caps on `transfer`, `transferFrom`, `approve` and `increaseAllowance` (default 0 until the owner sets a cap). The live QMS Testnet 2 factory is still PQAccountV2.2, whose deployed accounts cap native QMS only; sends to allowlisted targets and NFT transfers are not capped.
 - **dApp & WalletConnect v2 Support:** Connect to Web3 dApps via injected EIP-1193 provider or WalletConnect v2 pairing with human-readable ERC-20 approve/transfer decoding and full address verification.
+- **Token Swaps on QWAP:** Use **Swap** on Home to exchange WQMS, USDC, USDT, WETH and WBTC. The wallet picks the better of the direct route and the route through WQMS, with 0.5% default slippage (also 0.1% and 1%). When needed, it approves the exact amount before swapping. The review shows the minimum you will receive. Native QMS must be wrapped to WQMS first.
+- **Reliable, Readable Balances:** Cached balances appear immediately while updating. Failed requests are retried, with loading and error states and a **Retry** button. Home shows up to six decimal places, and hovering shows the full value.
+- **Open in Tab:** The popup header opens the wallet in a separate browser tab.
 - **Rich Activity History:** Automatically classifies and displays `Sent`, `Received`, `Swap`, `Liquidity Added`, `Liquidity Removed`, `Approval`, `Transfer`, `Contract Interaction`, and `Daily Limit` activity from calldata and receipt logs.
 - **Encrypted Local Vault & Recovery Backup:** Argon2id (64 MiB) + AES-256-GCM vault with mandatory encrypted backup file and 12-word recovery phrase, auto-lock idle timer, and per-account multi-wallet management.
 - **Live Public Bundler:** Runs Pimlico Alto 0.0.21 behind a hardened JSON-RPC proxy at `https://qms-pq-bundler.onrender.com` (strict 7-method allowlist, per-IP rate limiting, 64 KB body cap, no debug or metrics exposure). Alto itself always binds to `127.0.0.1` only; see **Bundler exposure** under Security Model & Notes.
@@ -28,7 +33,22 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 | `apps/extension/` | Manifest V3 browser wallet extension (Vite + React + TypeScript) for Chrome and Edge |
 | `bundler/` | Pimlico Alto configuration and hardened public RPC proxy (`bundler/public/proxy.mjs`, `render.yaml`) |
 | `deployments/` | Verified QMS Testnet 2 contract addresses, canonical EntryPoint compiler input, and live transaction records |
-| `docs/` | Protocol specifications, PQAccountV2 security architecture, and gas benchmark notes |
+| `web/` | Public PQ Wallet website and user documentation |
+| `docs/` | User guide, protocol specifications, PQAccountV2 security architecture, and gas benchmark notes |
+
+---
+
+## Install PQ Wallet v1.2.0
+
+PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0) as an unpacked extension.
+
+1. Download [pq-wallet-extension-v1.2.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip) from the [PQ Wallet v1.2.0 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.0) and extract it to a folder you will keep.
+2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
+3. Enable **Developer mode**.
+4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
+5. Create or restore your wallet. To update an existing installation, back up your wallet first, replace the files in the same extension folder with the new release, and click **Reload** on the extension's card. Don't remove the extension, because removing it deletes its local browser data.
+
+See [Using PQ Wallet v1.2.0](docs/using-pq-wallet.md) for swap instructions, limitations, balance display and release fixes.
 
 ---
 
@@ -58,7 +78,7 @@ npm test
 npm run build
 ```
 
-Load the compiled extension in Chrome or Edge:
+To load a build from source in Chrome or Edge:
 
 1. Open `chrome://extensions` (or `edge://extensions`).
 2. Enable **Developer mode**.

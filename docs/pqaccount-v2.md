@@ -103,6 +103,8 @@ only testnet dust.
 * The EntryPoint is not a call target, so the deposit can only leave through `withdrawDepositTo`, which counts
   against the limit.
 
+PQ Wallet extension v1.2.0 uses the live PQAccountV2.2 accounts for QWAP swaps. Those accounts cap native QMS only, so the per-token ERC-20 caps above do not apply to their swaps. When approval is needed, a swap sends an exact approval and then a separate swap transaction. See [Using PQ Wallet v1.2.0](using-pq-wallet.md).
+
 ### Validation and ERC-7562
 
 Validation reads and writes only the account's own storage (`leavesUsed`, and the pending key for propose and

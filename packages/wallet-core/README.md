@@ -8,6 +8,8 @@ Runtime code uses only Web Crypto (`crypto.getRandomValues`, `crypto.subtle` AES
 HKDF, HMAC, SHA-256) and `viem` (ABI encoding, keccak). `tsconfig.json` type-checks `src/` with DOM types and no Node types,
 so a Node-only API in the library fails the build.
 
+The PQ Wallet v1.2.0 browser extension builds on this library to sign QWAP token swaps and other transactions with LMS keys. The swap interface and its session-only balance cache are part of the extension; see [Using PQ Wallet v1.2.0](../../docs/using-pq-wallet.md).
+
 ## API
 
 ```ts

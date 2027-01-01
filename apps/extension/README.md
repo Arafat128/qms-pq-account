@@ -6,6 +6,18 @@ Built with Vite, React and TypeScript on top of the real `packages/wallet-core`:
 crash-safe one-time-key state, and ERC-4337 UserOperations sent through a bundler. Production builds fail if any mock
 core is reachable.
 
+Current version: **v1.2.0**, shown at the bottom of **Settings**. To install the published release, download [pq-wallet-extension-v1.2.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.0/pq-wallet-extension-v1.2.0.zip) and extract it. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder containing `manifest.json`.
+
+## Using v1.2.0
+
+- **Swap:** Click **Swap** on Home to trade the five built-in tokens WQMS, USDC, USDT, WETH and WBTC on QWAP. The wallet compares direct and WQMS-routed quotes and chooses the higher output. Default slippage is 0.5%, with 0.1% and 1% also available. If needed, an approval for the exact amount is sent before the swap. Review shows **Minimum received**. Native QMS must first be wrapped to WQMS; the swap screen does not support native QMS or custom tokens.
+- **Balances:** Cached balances appear immediately while the wallet updates them. Temporary failures are retried automatically. The wallet shows a loading state when no cached balance exists and an error or warning with **Retry** if loading fails. Home truncates balances to up to six decimal places and shows the full value on hover; Send and Max use exact values.
+- **Open in tab:** Use the header button in the popup to open the wallet centered in a browser tab.
+
+See [Using PQ Wallet v1.2.0](../../docs/using-pq-wallet.md) for the full guide and the swap and balance fixes included before this release.
+
+## Build from source
+
 ```bash
 cd apps/extension
 npm install
@@ -44,11 +56,13 @@ background.js  (MV3 service worker, the only place secrets live)
 | --- | --- |
 | `src/core/types.ts` | `WalletCore`, `StorageAdapter`, `ChainReader` and result types: the contract with wallet-core |
 | `src/core/index.ts` | `createWalletCore()` / `createChainReader()` over the settings' RPC and bundler; leaf scans back off on rate limits |
+| `src/shared/swap.ts` | QWAP swap tokens, routes, slippage and transaction encoding |
+| `src/background/balanceCache.ts` | Session-only balance cache, cleared when the wallet locks |
 | `src/core/chain.ts` | `RpcChain` (eth_getBalance / gasPrice / getCode / chainId with timeouts) |
 | `src/shared/coreErrors.ts` | User-facing text for every core error code |
 | `src/background/` | Service worker and the `chrome.storage` `StorageAdapter` |
 | `src/shared/` | Message schema + validator, EIP-55 address checks, exact decimal→wei parsing, passphrase meter |
-| `src/ui/popup/` | Popup: unlock, home, send → review → sent, receive, activity, accounts, backup, settings, rotation |
+| `src/ui/popup/` | Popup and full browser tab: unlock, home, send and swap → review → sent, receive, activity, accounts, backup, settings, rotation |
 | `src/ui/onboarding/` | Full-page flow: welcome, create passphrase, required backup, done, restore |
 | `e2e/run.mjs` | Headless end-to-end run with screenshots |
 
@@ -202,9 +216,10 @@ Argon2id (64 MiB, t=3) runs in pure JavaScript inside the service worker in 25 m
 * **Spending policy scope (QMS-08).** Live PQAccountV2.2 accounts cap native QMS only. Account source v2.4 adds
   per-token ERC-20 daily caps, which take effect only after a new factory is deployed and accounts migrate. NFT
   transfers remain uncapped. The UTC-day window allows up to twice the limit across midnight.
+* **Swaps.** QWAP swaps use the live PQAccountV2.2 accounts, which do not enforce per-token ERC-20 daily caps. If an approval succeeds and the following swap fails, the approval may remain. The wallet warns about this.
 * **No external audit.** This is testnet software; get an audit before it holds real value.
 
 ## Screenshots
 
-`docs/extension/` holds `e2e-results.json` from the headless end-to-end run. `docs/extension/real/` holds one
+Existing screenshots show earlier versions, so they may not include the Swap and Open in tab buttons added in v1.2.0. `docs/extension/` holds `e2e-results.json` from the headless end-to-end run. `docs/extension/real/` holds one
 screenshot per screen from the live run of the real extension on QMS Testnet 2, plus `live-run-summary.json`.

@@ -37,7 +37,10 @@ The compact wallet uses the same tokens, type, and grid. Fonts, the website logo
 
 - Popup: framed 360×600 shell, lime primary actions, labeled Home / Activity / Accounts / Settings tabs in the document flow so content is never covered
 - Full-page setup: framed grid panel, uppercase Space Grotesk headlines, monospace labels
-- Home keeps balance, send/receive/connect, tokens, daily limit, and signing-key status. Full history lives only on Activity
+- Home keeps balance, send/receive/swap/connect, tokens, daily limit, and signing-key status. Full history lives only on Activity
+- Home balances show up to six decimal places with the full value on hover, cached values marked as updating, and loading or error states with Retry
+- Swap quote, review, confirmation and new Activity entries show exact amounts
+- The popup header has an **Open in tab** button; the full-tab wallet is centered at about 420px wide
 - QMS and WQMS token icons use the official QMS mark
 
 ## Scope
