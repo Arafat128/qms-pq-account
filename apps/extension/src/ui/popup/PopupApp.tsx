@@ -37,6 +37,7 @@ const TABS: TabDef[] = [
 ];
 
 const NOTIF_READ_KEY = "pqNotifReadIds";
+const SESSION_BALANCE_KEY = "pqBalanceCacheV1";
 
 /** Set when the background opened this window to approve a site's request. */
 const REQUEST_ID = (() => { const id = new URLSearchParams(location.search).get("request"); return id && /^[0-9a-f]{32}$/.test(id) ? id : null; })();
@@ -45,6 +46,7 @@ export function PopupApp() {
   const [state, setState] = useState<StateView | null>(null);
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [view, setView] = useState<AccountView | null>(null);
+  const [cachedBalanceWei, setCachedBalanceWei] = useState<string | null>(null);
   const [viewLoading, setViewLoading] = useState(true);
   const [viewRefreshing, setViewRefreshing] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
@@ -117,6 +119,7 @@ export function PopupApp() {
       activeAccountRef.current = null;
       viewReqRef.current++;
       setView(null);
+      setCachedBalanceWei(null);
       setViewLoading(false);
       setViewRefreshing(false);
       setViewError(null);
@@ -127,10 +130,19 @@ export function PopupApp() {
     activeAccountRef.current = nextAcct;
     if (switched) {
       setView(null);
+      setCachedBalanceWei(null);
       setViewError(null);
       setViewLoading(true);
     }
-    void loadView({ background: !switched && view !== null });
+    // Hydrate last cached balance from session storage immediately so popup open shows a number at 0ms.
+    if (nextAcct) {
+      void chrome.storage?.session?.get(SESSION_BALANCE_KEY).then((got) => {
+        if (activeAccountRef.current !== nextAcct) return;
+        const snap = (got?.[SESSION_BALANCE_KEY] as Record<string, { balanceWei?: string | null }> | undefined)?.[nextAcct];
+        if (snap?.balanceWei) setCachedBalanceWei(snap.balanceWei);
+      }).catch(() => undefined);
+    }
+    void loadView({ background: !switched && (view !== null || cachedBalanceWei !== null) });
     const loadAlerts = () => api({ type: "getSecurityAlerts" }).then((r) => setSecAlerts(r.alerts), () => undefined);
     void loadAlerts();
     const t = setInterval(() => void loadView({ background: true }), 8000);
@@ -198,7 +210,7 @@ export function PopupApp() {
         </div>
       </header>
       <main className="content" key={route.name}>
-        {route.name === "home" && <Home view={view} viewLoading={viewLoading} viewRefreshing={viewRefreshing} viewError={viewError} onRetryView={() => void loadView()} state={state} nav={nav} />}
+        {route.name === "home" && <Home view={view} cachedBalanceWei={cachedBalanceWei} viewLoading={viewLoading} viewRefreshing={viewRefreshing} viewError={viewError} onRetryView={() => void loadView()} state={state} nav={nav} />}
         {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} initialToken={route.token} />}
         {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} token={route.token} />}
         {route.name === "sent" && <Sent sent={route.sent} review={route.review} nav={nav} />}

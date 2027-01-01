@@ -11,7 +11,7 @@ import { Button, Countdown, CopyButton, LeafRing, Notice, toast } from "../../co
 import type { Nav } from "../PopupApp";
 import { SecurityAlerts } from "../../components/SecurityAlerts";
 
-export function Home({ view, viewLoading = false, viewRefreshing = false, viewError = null, onRetryView, state, nav }: { view: AccountView | null; viewLoading?: boolean; viewRefreshing?: boolean; viewError?: string | null; onRetryView?: () => void; state: StateView; nav: Nav }) {
+export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewRefreshing = false, viewError = null, onRetryView, state, nav }: { view: AccountView | null; cachedBalanceWei?: string | null; viewLoading?: boolean; viewRefreshing?: boolean; viewError?: string | null; onRetryView?: () => void; state: StateView; nav: Nav }) {
   const leaf = view?.leaf;
   const status = view?.status ?? null;
   const phase = status?.rotation.phase;
@@ -69,9 +69,10 @@ export function Home({ view, viewLoading = false, viewRefreshing = false, viewEr
   }, [state.activeAccountId]);
   const balanceDisplay = resolveBalanceDisplay({
     loading: viewLoading || (!view && !viewError),
-    refreshing: viewRefreshing,
+    refreshing: viewRefreshing || (cachedBalanceWei !== null && view === null),
     error: viewError,
     balanceWei: view?.balanceWei ?? null,
+    cachedBalanceWei,
   });
   const urgency = leaf ? rotationUrgency(urgencyOf(leaf)) : null;
   const urgentRotation = leaf?.warn && urgency && urgencyOf(leaf) === "now" && phase === "not-proposed";

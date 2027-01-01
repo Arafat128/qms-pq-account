@@ -223,3 +223,51 @@ export async function checkBundler(url: string, chainId: number, entryPoint: str
   const eps = await rpc<unknown>(url, "eth_supportedEntryPoints", []);
   return Array.isArray(eps) && eps.some((e) => typeof e === "string" && e.toLowerCase() === entryPoint.toLowerCase()) ? "ok" : "no-entrypoint";
 }
+
+export interface BatchedBalances {
+  balanceWei: string | null;
+  tokens: Record<string, string | null>;
+}
+
+const MAX_BALANCE_BATCH = 15;
+
+/**
+ * Fetches native QMS balance and all ERC-20 token balances in a single JSON-RPC batch
+ * (chunked if there are many custom tokens) with retry, backoff, and fallback RPC support.
+ */
+export async function fetchAccountBalances(
+  rpcUrl: string,
+  account: string,
+  tokens: readonly string[],
+  fallbackUrls?: readonly string[],
+  retryOpts?: RetryOptions,
+): Promise<BatchedBalances> {
+  const data = "0x70a08231" + "0".repeat(24) + account.slice(2).toLowerCase();
+  const calls: { method: string; params: unknown[] }[] = [
+    { method: "eth_getBalance", params: [account, "latest"] },
+    ...tokens.map((t) => ({ method: "eth_call", params: [{ to: t, data }, "latest"] })),
+  ];
+  const urls = rpcUrlsOf(rpcUrl, fallbackUrls);
+  const results: (unknown | null)[] = [];
+  for (let i = 0; i < calls.length; i += MAX_BALANCE_BATCH) {
+    const chunk = calls.slice(i, i + MAX_BALANCE_BATCH);
+    try {
+      const part = await rpcBatchWithRetry(urls, chunk, retryOpts);
+      results.push(...part);
+    } catch {
+      results.push(...chunk.map(() => null));
+    }
+  }
+  const nativeRaw = results[0];
+  const balanceWei = typeof nativeRaw === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(nativeRaw)
+    ? BigInt(nativeRaw).toString()
+    : null;
+  const tokenMap: Record<string, string | null> = {};
+  tokens.forEach((t, idx) => {
+    const r = results[idx + 1];
+    tokenMap[t.toLowerCase()] = typeof r === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(r)
+      ? BigInt(r).toString()
+      : null;
+  });
+  return { balanceWei, tokens: tokenMap };
+}

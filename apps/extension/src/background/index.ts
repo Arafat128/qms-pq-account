@@ -1,6 +1,7 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
-import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
+import { checkBundler, fetchAccountBalances, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
+import { BalanceCache, chromeSessionBalanceStore } from "./balanceCache";
 import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, cleanTokenText, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
 import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
@@ -76,6 +77,8 @@ const core = createWalletCore(deps);
 const chain = createChainReader(deps);
 const watchChain = createWatchChain(network);
 const reviews = new Map<string, PendingReview>();
+const balanceCache = new BalanceCache(chromeSessionBalanceStore());
+const inFlightAccountView = new Map<string, Promise<ResponseMap["getAccountView"]>>();
 
 const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
 const UI_PAGES = ["popup.html", "onboarding.html"].map((p) => chrome.runtime.getURL(p));
@@ -305,7 +308,22 @@ async function walletTokens(accountId: string): Promise<(TokenInfo & { custom?: 
 
 async function listTokensWithBalances(accountId: string): Promise<TokenBalanceView[]> {
   const all = await walletTokens(accountId);
-  const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(accountId), all.map((t) => t.address));
+  const addr = core.getAddress(accountId);
+  const addrs = all.map((t) => t.address);
+  let bals: Record<string, string | null>;
+  if (balanceCache.isFresh(accountId, 2_500)) {
+    const cached = balanceCache.getCached(accountId);
+    const hasAll = !!cached && addrs.every((a) => a.toLowerCase() in cached.tokens);
+    if (hasAll) {
+      bals = cached.tokens;
+    } else {
+      const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
+      bals = snap.tokens;
+    }
+  } else {
+    const snap = await balanceCache.refresh(accountId, () => fetchAccountBalances(settings.rpcUrl, addr, addrs, settings.rpcFallbackUrls));
+    bals = snap.tokens;
+  }
   return all
     .map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
     .filter((t) => !t.detected || t.balanceRaw === null || BigInt(t.balanceRaw) > 0n);
@@ -963,13 +981,24 @@ const handlers: Handlers = {
   async getAccountView() {
     await adoptLandedRotations();
     const id = await activeAccountId();
-    const address = core.getAddress(id);
-    const [leaf, balanceWei, status] = await Promise.all([
-      core.getLeafStatus(id),
-      chain.getBalance(address).then((b) => b.toString(), () => null),
-      core.getAccountStatus(id).then(statusView, () => null),
-    ]);
-    return { id, label: labelOf(id), address, balanceWei, leaf: leafView(leaf), status };
+    const existing = inFlightAccountView.get(id);
+    if (existing) return existing;
+    const task = (async () => {
+      const address = core.getAddress(id);
+      const allTokens = await walletTokens(id).catch(() => [...DEFAULT_TOKENS]);
+      const [leaf, balSnap, status] = await Promise.all([
+        core.getLeafStatus(id),
+        balanceCache.refresh(id, () =>
+          fetchAccountBalances(settings.rpcUrl, address, allTokens.map((t) => t.address), settings.rpcFallbackUrls),
+        ).catch(() => ({ balanceWei: null, tokens: {}, updatedAt: Date.now() })),
+        core.getAccountStatus(id).then(statusView, () => null),
+      ]);
+      return { id, label: labelOf(id), address, balanceWei: balSnap.balanceWei, leaf: leafView(leaf), status };
+    })().finally(() => {
+      inFlightAccountView.delete(id);
+    });
+    inFlightAccountView.set(id, task);
+    return task;
   },
 
   async reviewSend({ to, amount }) {
@@ -1028,6 +1057,7 @@ const handlers: Handlers = {
     if ((!recorded || !recipientSaved) && deferredKey) {
       await deferActivity(deferredKey, { id, recipient: recipientSaved ? null : to, item }).catch(() => undefined);
     }
+    balanceCache.invalidate(id);
     void runWatch([id]);
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, status: res.status, deployedAccount: res.deployedAccount, warning: res.status === "pending" ? res.warning ?? null : null };
   },
