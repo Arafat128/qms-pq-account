@@ -2,7 +2,7 @@
 
 **Post-Quantum ERC-4337 Browser Wallet & Smart Account for QMS Testnet 2**
 
-Current extension version: **v1.3.0**. The published download is still **[v1.2.1](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1)** until the v1.3.0 release is published. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
+Current extension version: **v1.3.0**. Download **[v1.3.0](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.0)**. Website: [qms-pq-wallet.vercel.app](https://qms-pq-wallet.vercel.app).
 
 **Update to v1.2.1 before rotating keys.**
 
@@ -42,15 +42,15 @@ PQ Wallet is a post-quantum-only ERC-4337 smart account and Manifest V3 browser 
 
 ## Install PQ Wallet
 
-PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1) as an unpacked extension.
+PQ Wallet is distributed through [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.0) as an unpacked extension.
 
-1. Download [pq-wallet-extension-v1.2.1.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.2.1/pq-wallet-extension-v1.2.1.zip) from the [PQ Wallet v1.2.1 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.2.1) and extract it to a folder you will keep.
+1. Download [pq-wallet-extension-v1.3.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.0/pq-wallet-extension-v1.3.0.zip) from the [PQ Wallet v1.3.0 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.0) and extract it to a folder you will keep.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
 5. Create or restore your wallet. To update an existing installation, back up your wallet first, replace the files in the same extension folder with the new release, and click **Reload** on the extension's card. Don't remove the extension, because removing it deletes its local browser data.
 
-See [Using PQ Wallet v1.2.1](docs/using-pq-wallet.md) for swap instructions, limitations, balance display and release fixes. Update to v1.2.1 before rotating keys.
+See [Using PQ Wallet v1.3.0](docs/using-pq-wallet.md) for swap instructions, limitations, balance display and release fixes. Update to v1.2.1 before rotating keys.
 
 ---
 

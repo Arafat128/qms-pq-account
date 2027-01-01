@@ -1,4 +1,4 @@
-import { getAddress, keccak256, type Address, type Hex } from "viem";
+import { getAddress, isAddress, keccak256, type Address, type Hex } from "viem";
 import { PQ_ACCOUNT_CREATION_CODE, PQ_ACCOUNT_CREATION_CODE_HASH, PQ_ACCOUNT_FACTORY } from "./deployment.ts";
 import { PQ_ACCOUNT_V24_CREATION_CODE, PQ_ACCOUNT_V24_CREATION_CODE_HASH } from "./generated/pqaccount-v24-creation-code.ts";
 
@@ -21,8 +21,16 @@ const V22: KnownFactory = {
   creationCodeHash: PQ_ACCOUNT_CREATION_CODE_HASH,
 };
 
-/** Live PQAccount v2.4 factory on QMS Testnet 2. */
-export const PQ_ACCOUNT_V24_FACTORY: Address | null = "0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a";
+/** Require the EIP-55 mixed-case form. Lowercase and a wrong checksum both fail. */
+export function assertEip55Checksum(value: string): Address {
+  if (!isAddress(value) || getAddress(value) !== value) {
+    throw new Error("factory address must use its EIP-55 checksum");
+  }
+  return value;
+}
+
+/** Live PQAccount v2.4 factory on QMS Testnet 2. Checked at load so a bad pin cannot ship. */
+export const PQ_ACCOUNT_V24_FACTORY: Address | null = assertEip55Checksum("0x4DeEe645D7b3A2Ba2D04B621A1e4f3006f1C0E0a");
 
 const V24: KnownFactory = {
   id: "v2_4",
