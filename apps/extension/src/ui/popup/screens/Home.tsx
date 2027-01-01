@@ -169,6 +169,10 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
           <span className="action-disc"><Icon name="receive" size={16} /></span>
           <span>Receive</span>
         </button>
+        <button type="button" className="action-tile" onClick={() => nav({ name: "swap" })} data-testid="go-swap">
+          <span className="action-disc"><Icon name="swap" size={16} /></span>
+          <span>Swap</span>
+        </button>
         <button type="button" className="action-tile" onClick={() => nav({ name: "connect" })} data-testid="go-connect">
           <span className="action-disc"><Icon name="link" size={16} /></span>
           <span>Connect</span>

@@ -1,8 +1,19 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
-import { checkBundler, fetchAccountBalances, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
+import { checkBundler, fetchAccountBalances, fetchChainId, fetchSwapQuote, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
 import { BalanceCache, chromeSessionBalanceStore } from "./balanceCache";
 import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, cleanTokenText, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
+import {
+  computeMinOut,
+  encodeApprove,
+  encodeSwapExactTokensForTokens,
+  findSwapToken,
+  formatSwapActivityLabel,
+  formatSwapRate,
+  needsApproval,
+  QWAP_ROUTER_ADDRESS,
+  SWAP_DEADLINE_SECONDS,
+} from "../shared/swap";
 import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
 import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, EXPLORER_URL, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
@@ -76,7 +87,24 @@ const deps = { storage: new ChromeStorageAdapter(chrome.storage.local, "core:"),
 const core = createWalletCore(deps);
 const chain = createChainReader(deps);
 const watchChain = createWatchChain(network);
+interface PendingSwapReview {
+  accountId: string;
+  from: string;
+  opReviewId: string;
+  needsApproval: boolean;
+  tokenIn: TokenInfo;
+  tokenOut: TokenInfo;
+  amountIn: bigint;
+  amountOut: bigint;
+  minOut: bigint;
+  path: string[];
+  expiresAt: number;
+  insufficient: boolean;
+  tokenProblem: string | null;
+  fundsProblem: "insufficient" | "unavailable" | null;
+}
 const reviews = new Map<string, PendingReview>();
+const swapReviews = new Map<string, PendingSwapReview>();
 const balanceCache = new BalanceCache(chromeSessionBalanceStore());
 const inFlightAccountView = new Map<string, Promise<ResponseMap["getAccountView"]>>();
 
@@ -969,10 +997,255 @@ const handlers: Handlers = {
     };
   },
 
+
+  async getSwapQuote({ tokenIn, tokenOut, amount, slippageBps }) {
+    const id = await activeAccountId();
+    const inInfo = findSwapToken(tokenIn);
+    const outInfo = findSwapToken(tokenOut);
+    if (!inInfo || !outInfo) throw new UserError("BAD_TOKEN", "Choose from the built-in tokens to swap.");
+    if (inInfo.address.toLowerCase() === outInfo.address.toLowerCase()) {
+      throw new UserError("SAME_TOKEN", "Choose two different tokens to swap.");
+    }
+    const rawIn = parseTokenAmount(amount, inInfo.decimals);
+    if (rawIn === null || rawIn <= 0n) {
+      throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + inInfo.symbol + " uses.");
+    }
+    const from = core.getAddress(id);
+    const q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
+    let problem: string | null = null;
+    if (q.balanceIn !== null && q.balanceIn < rawIn) {
+      problem = "Not enough " + inInfo.symbol + " in this account for this amount.";
+    }
+    if (q.amountOut === null) {
+      return {
+        tokenIn: { address: inInfo.address, symbol: inInfo.symbol, decimals: inInfo.decimals, amountRaw: rawIn.toString(), balanceRaw: q.balanceIn?.toString() ?? null },
+        tokenOut: { address: outInfo.address, symbol: outInfo.symbol, decimals: outInfo.decimals, amountOutRaw: null, minOutRaw: null },
+        slippageBps,
+        path: q.path,
+        routeSymbols,
+        routeKind: q.routeKind,
+        rate: "",
+        needsApproval: q.allowance !== null ? needsApproval(q.allowance, rawIn) : true,
+        allowanceRaw: q.allowance?.toString() ?? null,
+        noLiquidity: true,
+        problem: problem ?? "No liquidity or route available for this pair.",
+      };
+    }
+    const minOut = computeMinOut(q.amountOut, slippageBps);
+    const rate = formatSwapRate(rawIn, inInfo.decimals, inInfo.symbol, q.amountOut, outInfo.decimals, outInfo.symbol);
+    return {
+      tokenIn: { address: inInfo.address, symbol: inInfo.symbol, decimals: inInfo.decimals, amountRaw: rawIn.toString(), balanceRaw: q.balanceIn?.toString() ?? null },
+      tokenOut: { address: outInfo.address, symbol: outInfo.symbol, decimals: outInfo.decimals, amountOutRaw: q.amountOut.toString(), minOutRaw: minOut.toString() },
+      slippageBps,
+      path: q.path,
+      routeSymbols,
+      routeKind: q.routeKind,
+      rate,
+      needsApproval: q.allowance !== null ? needsApproval(q.allowance, rawIn) : true,
+      allowanceRaw: q.allowance?.toString() ?? null,
+      noLiquidity: false,
+      problem,
+    };
+  },
+
+  async reviewSwap({ tokenIn, tokenOut, amount, slippageBps }) {
+    const id = await activeAccountId();
+    if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first swap.");
+    const inInfo = findSwapToken(tokenIn);
+    const outInfo = findSwapToken(tokenOut);
+    if (!inInfo || !outInfo) throw new UserError("BAD_TOKEN", "Choose from the built-in tokens to swap.");
+    if (inInfo.address.toLowerCase() === outInfo.address.toLowerCase()) {
+      throw new UserError("SAME_TOKEN", "Choose two different tokens to swap.");
+    }
+    const rawIn = parseTokenAmount(amount, inInfo.decimals);
+    if (rawIn === null || rawIn <= 0n) {
+      throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + inInfo.symbol + " uses.");
+    }
+    const from = core.getAddress(id);
+    const q = await fetchSwapQuote(settings.rpcUrl, from, inInfo.address, outInfo.address, rawIn, settings.rpcFallbackUrls);
+    if (q.amountOut === null) {
+      throw new UserError("NO_LIQUIDITY", "No liquidity or route available for this pair right now.");
+    }
+    let tokenProblem: string | null = null;
+    if (q.balanceIn === null) {
+      tokenProblem = "Couldn't read this account's " + inInfo.symbol + " balance from the network, so nothing was signed. Try again.";
+    } else if (q.balanceIn < rawIn) {
+      tokenProblem = "Not enough " + inInfo.symbol + " in this account for this swap.";
+    }
+    let tokenCapWarning: string | null = null;
+    if (!tokenProblem) {
+      tokenProblem = await tokenCapProblem(from, inInfo.address, QWAP_ROUTER_ADDRESS, rawIn, inInfo.symbol, inInfo.decimals, (w) => { tokenCapWarning = w; });
+    }
+    const changed = () => new UserError("ACCOUNT_CHANGED", "The active account changed. Review the swap again.");
+    if (await activeAccountId() !== id) throw changed();
+
+    const minOut = computeMinOut(q.amountOut, slippageBps);
+    const approveNeeded = q.allowance === null || needsApproval(q.allowance, rawIn);
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
+    const opTarget = approveNeeded ? inInfo.address : QWAP_ROUTER_ADDRESS;
+    const opData: Hex = approveNeeded
+      ? encodeApprove(QWAP_ROUTER_ADDRESS, rawIn)
+      : encodeSwapExactTokensForTokens({ amountIn: rawIn, amountOutMin: minOut, path: q.path, to: from, deadline });
+
+    const review = await reviewCall(opTarget, 0n, opData, QWAP_ROUTER_ADDRESS, (e: unknown): never => {
+      if (tokenProblem) throw new UserError("TOKEN_BLOCKED", tokenProblem);
+      throw e;
+    });
+    if (await activeAccountId() !== id) {
+      reviews.delete(review.reviewId);
+      throw changed();
+    }
+    const storedOp = reviews.get(review.reviewId);
+    if (storedOp) storedOp.tokenCheck = { address: inInfo.address, amount: rawIn, symbol: inInfo.symbol };
+    if (storedOp && tokenProblem) { storedOp.insufficient = true; storedOp.tokenProblem = tokenProblem; }
+
+    const swapReviewId = randomHex(16);
+    const insufficient = review.insufficient || tokenProblem !== null;
+    swapReviews.set(swapReviewId, {
+      accountId: id,
+      from,
+      opReviewId: review.reviewId,
+      needsApproval: approveNeeded,
+      tokenIn: inInfo,
+      tokenOut: outInfo,
+      amountIn: rawIn,
+      amountOut: q.amountOut,
+      minOut,
+      path: q.path,
+      expiresAt: review.expiresAt,
+      insufficient,
+      tokenProblem,
+      fundsProblem: review.fundsProblem,
+    });
+    const routeSymbols = q.path.map((addr) => findSwapToken(addr)?.symbol ?? "Token");
+    const rate = formatSwapRate(rawIn, inInfo.decimals, inInfo.symbol, q.amountOut, outInfo.decimals, outInfo.symbol);
+    // When 2 ops are needed (approve + swap), estimate combined fee conservatively (~2x approve op fee).
+    const estFeeWei = approveNeeded ? (BigInt(review.feeWei) * 2n).toString() : review.feeWei;
+    const estGasLimit = approveNeeded ? (BigInt(review.gasLimit) * 2n).toString() : review.gasLimit;
+    return {
+      swapReviewId,
+      fromLabel: review.fromLabel,
+      from,
+      router: QWAP_ROUTER_ADDRESS,
+      tokenIn: { address: inInfo.address, symbol: inInfo.symbol, decimals: inInfo.decimals, amountRaw: rawIn.toString(), balanceRaw: q.balanceIn?.toString() ?? null },
+      tokenOut: { address: outInfo.address, symbol: outInfo.symbol, decimals: outInfo.decimals, amountOutRaw: q.amountOut.toString(), minOutRaw: minOut.toString() },
+      slippageBps,
+      path: q.path,
+      routeSymbols,
+      routeKind: q.routeKind,
+      rate,
+      needsApproval: approveNeeded,
+      steps: approveNeeded ? 2 : 1,
+      feeWei: estFeeWei,
+      gasLimit: estGasLimit,
+      balanceWei: review.balanceWei,
+      insufficient,
+      fundsProblem: review.fundsProblem,
+      tokenProblem,
+      ...(tokenCapWarning ? { tokenCapWarning } : {}),
+      nextLeaf: review.nextLeaf,
+      expiresAt: review.expiresAt,
+      deploysAccount: review.deploysAccount,
+    };
+  },
+
+  async executeSwap({ swapReviewId }) {
+    const id = await activeAccountId();
+    if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first swap.");
+    const sr = swapReviews.get(swapReviewId);
+    swapReviews.delete(swapReviewId);
+    if (!sr || Date.now() > sr.expiresAt) throw new UserError("REVIEW_EXPIRED", "This swap review expired. Review the swap again.");
+    if (sr.accountId !== id) throw new UserError("ACCOUNT_CHANGED", "The active account changed. Review the swap again.");
+    if (sr.insufficient) {
+      if (sr.tokenProblem) throw new UserError("TOKEN_BLOCKED", sr.tokenProblem);
+      if (sr.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
+      throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the network fee.");
+    }
+
+    const swapLabel = formatSwapActivityLabel(
+      sr.amountIn,
+      sr.tokenIn.decimals,
+      sr.tokenIn.symbol,
+      sr.amountOut,
+      sr.tokenOut.decimals,
+      sr.tokenOut.symbol,
+    );
+
+    const recordSwapLabel = async (txHash: string | null, userOpHash: string, leaf: number, status: "included" | "reverted" | "pending") => {
+      if (core.isLocked()) return;
+      const list = await readSealed<ActivityItem[]>("activity:" + id, []);
+      const idx = list.findIndex((it) => it.userOpHash === userOpHash);
+      const swapItem: ActivityItem = {
+        kind: "swap",
+        method: swapLabel,
+        classified: true,
+        status,
+        txHash,
+        userOpHash,
+        to: QWAP_ROUTER_ADDRESS,
+        valueWei: "0",
+        leaf,
+        at: Date.now(),
+        symbol: sr.tokenIn.symbol,
+        decimals: sr.tokenIn.decimals,
+        tokenAmount: sr.amountIn.toString(),
+      };
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...swapItem };
+        await core.putAppData("activity:" + id, JSON.stringify(list.slice(0, 200))).catch(() => undefined);
+      } else {
+        await recordActivity(id, swapItem).catch(() => undefined);
+      }
+    };
+
+    if (!sr.needsApproval) {
+      const sent = await handlers.send({ type: "send", reviewId: sr.opReviewId });
+      await recordSwapLabel(sent.txHash, sent.userOpHash, sent.leaf, sent.status);
+      balanceCache.invalidate(id);
+      return sent;
+    }
+
+    // Step 1: exact ERC-20 approve(QWAP_ROUTER, amountIn)
+    const approveSent = await handlers.send({ type: "send", reviewId: sr.opReviewId });
+    if (approveSent.status !== "included") {
+      balanceCache.invalidate(id);
+      return {
+        ...approveSent,
+        approveTxHash: approveSent.txHash,
+        approveLeaf: approveSent.leaf,
+        step1Failed: true,
+      };
+    }
+
+    // Step 2: swapExactTokensForTokens(amountIn, minOut, path, from, deadline)
+    if (await activeAccountId() !== id) {
+      throw new UserError("ACCOUNT_CHANGED", "Approval confirmed, but the active account changed before the swap ran.");
+    }
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
+    const swapData = encodeSwapExactTokensForTokens({
+      amountIn: sr.amountIn,
+      amountOutMin: sr.minOut,
+      path: sr.path,
+      to: sr.from,
+      deadline,
+    });
+    const step2Review = await reviewCall(QWAP_ROUTER_ADDRESS, 0n, swapData, QWAP_ROUTER_ADDRESS);
+    const swapSent = await handlers.send({ type: "send", reviewId: step2Review.reviewId });
+    await recordSwapLabel(swapSent.txHash, swapSent.userOpHash, swapSent.leaf, swapSent.status);
+    balanceCache.invalidate(id);
+    return {
+      ...swapSent,
+      approveTxHash: approveSent.txHash,
+      approveLeaf: approveSent.leaf,
+    };
+  },
+
   async switchAccount({ id }) {
     requireUnlocked();
     if (!core.listAccounts().some((a) => a.id === id)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
     reviews.clear();
+    swapReviews.clear();
     await patchMeta({ activeAccountId: id });
     prewarm();
     return null;

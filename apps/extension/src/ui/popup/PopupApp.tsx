@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountView, ReviewView, SecurityAlertView, SentView, StateView } from "../../shared/messages";
+import type { AccountView, ReviewView, SecurityAlertView, SentView, StateView, SwapReviewView, SwapSentView } from "../../shared/messages";
+import type { SlippageBps } from "../../shared/swap";
 import { api, errorText } from "../api";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
@@ -14,6 +15,7 @@ import { Receive } from "./screens/Receive";
 import { Rotation } from "./screens/Rotation";
 import { ForeignSigner } from "./screens/ForeignSigner";
 import { Review, SendForm, Sent } from "./screens/Send";
+import { SwapForm, SwapReview, SwapSent } from "./screens/Swap";
 import { Settings } from "./screens/Settings";
 import { TokenPolicy } from "./screens/TokenPolicy";
 import { Unlock } from "./screens/Unlock";
@@ -24,7 +26,7 @@ import { collectNotifications, NotificationCenter } from "../components/Notifica
 
 export type Route =
   | { name: "home" } | { name: "send"; to?: string; amount?: string; token?: string } | { name: "review"; review: ReviewView; to: string; amount: string; token?: string }
-  | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
+  | { name: "sent"; sent: SentView; review: ReviewView } | { name: "swap"; tokenIn?: string; tokenOut?: string; amount?: string; slippageBps?: SlippageBps } | { name: "swapReview"; review: SwapReviewView; tokenIn: string; tokenOut: string; amount: string; slippageBps: SlippageBps } | { name: "swapSent"; sent: SwapSentView; review: SwapReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
   | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "tokenPolicy" } | { name: "connect" } | { name: "notifications" };
 export type Nav = (r: Route) => void;
 
@@ -230,6 +232,9 @@ export function PopupApp() {
         {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} initialToken={route.token} />}
         {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} token={route.token} />}
         {route.name === "sent" && <Sent sent={route.sent} review={route.review} nav={nav} />}
+        {route.name === "swap" && <SwapForm view={view} state={state} nav={nav} initialTokenIn={route.tokenIn} initialTokenOut={route.tokenOut} initialAmount={route.amount} initialSlippageBps={route.slippageBps} />}
+        {route.name === "swapReview" && <SwapReview review={route.review} nav={nav} tokenIn={route.tokenIn} tokenOut={route.tokenOut} amount={route.amount} slippageBps={route.slippageBps} />}
+        {route.name === "swapSent" && <SwapSent sent={route.sent} review={route.review} nav={nav} />}
         {route.name === "receive" && <Receive view={view} nav={nav} />}
         {route.name === "activity" && <Activity />}
         {route.name === "accounts" && <Accounts onChange={() => { void refresh(); void loadView(); }} />}

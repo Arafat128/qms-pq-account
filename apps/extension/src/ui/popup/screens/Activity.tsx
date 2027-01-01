@@ -40,6 +40,7 @@ const SUBTITLES: Partial<Record<ActivityKind, string>> = {
 
 function title(it: ActivityItem): string {
   if (it.kind === "receive" && it.via === "swap") return "Swap Received";
+  if (it.kind === "swap" && it.method && it.method.startsWith("Swap ")) return it.method;
   return ACTIVITY_LABELS[it.kind] ?? "Transaction";
 }
 

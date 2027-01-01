@@ -1,5 +1,16 @@
 import type { ChainReader, CoreNetwork, Hex } from "./types";
 import { cleanTokenText } from "../shared/tokens";
+import {
+  buildSwapPath,
+  decodeAddressWord,
+  decodeGetAmountsOut,
+  encodeAllowance,
+  encodeGetAmountsOut,
+  encodeGetPair,
+  QWAP_FACTORY_ADDRESS,
+  QWAP_ROUTER_ADDRESS,
+  WQMS_ADDRESS,
+} from "../shared/swap";
 
 export interface RetryOptions {
   attempts?: number;
@@ -270,4 +281,77 @@ export async function fetchAccountBalances(
       : null;
   });
   return { balanceWei, tokens: tokenMap };
+}
+
+export interface OnChainSwapQuote {
+  path: string[];
+  routeKind: "direct" | "via-wqms";
+  amountOut: bigint | null;
+  allowance: bigint | null;
+  balanceIn: bigint | null;
+}
+
+/**
+ * Reads pair existence (for non-WQMS pairs), tokenIn allowance for QWAP router, tokenIn balance,
+ * and router.getAmountsOut in minimal batched RPC calls.
+ */
+export async function fetchSwapQuote(
+  rpcUrl: string,
+  account: string,
+  tokenIn: string,
+  tokenOut: string,
+  amountIn: bigint,
+  fallbackUrls?: readonly string[],
+  retryOpts?: RetryOptions,
+): Promise<OnChainSwapQuote> {
+  const urls = rpcUrlsOf(rpcUrl, fallbackUrls);
+  const wqmsLow = WQMS_ADDRESS.toLowerCase();
+  const eitherWqms = tokenIn.toLowerCase() === wqmsLow || tokenOut.toLowerCase() === wqmsLow;
+  const balData = "0x70a08231" + "0".repeat(24) + account.slice(2).toLowerCase();
+  const allowData = encodeAllowance(account, QWAP_ROUTER_ADDRESS);
+
+  const prepCalls: { method: string; params: unknown[] }[] = [
+    { method: "eth_call", params: [{ to: tokenIn, data: balData }, "latest"] },
+    { method: "eth_call", params: [{ to: tokenIn, data: allowData }, "latest"] },
+  ];
+  if (!eitherWqms) {
+    prepCalls.push({ method: "eth_call", params: [{ to: QWAP_FACTORY_ADDRESS, data: encodeGetPair(tokenIn, tokenOut) }, "latest"] });
+  }
+  const prep = await rpcBatchWithRetry(urls, prepCalls, retryOpts);
+  const parseWord = (v: unknown): bigint | null =>
+    typeof v === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(v) ? BigInt(v) : null;
+  const balanceIn = parseWord(prep[0]);
+  const allowance = parseWord(prep[1]);
+  const directPair = eitherWqms ? true : decodeAddressWord(prep[2]) !== null;
+
+  const tryQuote = async (path: string[]): Promise<bigint | null> => {
+    const res = await rpcBatchWithRetry(
+      urls,
+      [{ method: "eth_call", params: [{ to: QWAP_ROUTER_ADDRESS, data: encodeGetAmountsOut(amountIn, path) }, "latest"] }],
+      retryOpts,
+    );
+    const amounts = decodeGetAmountsOut(res[0]);
+    if (!amounts || amounts.length !== path.length) return null;
+    const out = amounts[amounts.length - 1]!;
+    return out > 0n ? out : null;
+  };
+
+  let path = buildSwapPath(tokenIn, tokenOut, directPair);
+  let amountOut = await tryQuote(path);
+  if (amountOut === null && !eitherWqms && directPair) {
+    const fallbackPath = buildSwapPath(tokenIn, tokenOut, false);
+    const fallbackOut = await tryQuote(fallbackPath);
+    if (fallbackOut !== null) {
+      path = fallbackPath;
+      amountOut = fallbackOut;
+    }
+  }
+
+  return {
+    path,
+    routeKind: path.length === 2 ? "direct" : "via-wqms",
+    amountOut,
+    allowance,
+    balanceIn,
+  };
 }

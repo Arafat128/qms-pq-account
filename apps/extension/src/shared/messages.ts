@@ -1,6 +1,7 @@
 import { AUTO_LOCK_OPTIONS } from "./constants";
 import { normalizeOrigin } from "./dapp";
 import type { ActivityKind } from "./txClassify";
+import { isAllowedSlippageBps } from "./swap";
 
 export type Request =
   | { type: "getState" }
@@ -25,6 +26,9 @@ export type Request =
   | { type: "getAccountView" }
   | { type: "reviewSend"; to: string; amount: string }
   | { type: "reviewTokenSend"; token: string; to: string; amount: string }
+  | { type: "getSwapQuote"; tokenIn: string; tokenOut: string; amount: string; slippageBps: number }
+  | { type: "reviewSwap"; tokenIn: string; tokenOut: string; amount: string; slippageBps: number }
+  | { type: "executeSwap"; swapReviewId: string }
   | { type: "send"; reviewId: string }
   | { type: "getActivity" }
   | { type: "exportBackup" }
@@ -91,6 +95,55 @@ export interface AllowlistStatusView { allowed: boolean; pendingAfter: number | 
 export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean; detected?: boolean }
 /** Token transfer only: what leaves the account, and the account's balance of it before the send. */
 export interface ReviewTokenView { address: string; symbol: string; decimals: number; amountRaw: string; balanceRaw: string | null }
+export interface SwapQuoteView {
+  tokenIn: { address: string; symbol: string; decimals: number; amountRaw: string; balanceRaw: string | null };
+  tokenOut: { address: string; symbol: string; decimals: number; amountOutRaw: string | null; minOutRaw: string | null };
+  slippageBps: number;
+  path: string[];
+  routeSymbols: string[];
+  routeKind: "direct" | "via-wqms";
+  rate: string;
+  needsApproval: boolean;
+  allowanceRaw: string | null;
+  noLiquidity: boolean;
+  problem: string | null;
+}
+export interface SwapReviewView {
+  swapReviewId: string;
+  fromLabel: string;
+  from: string;
+  router: string;
+  tokenIn: { address: string; symbol: string; decimals: number; amountRaw: string; balanceRaw: string | null };
+  tokenOut: { address: string; symbol: string; decimals: number; amountOutRaw: string; minOutRaw: string };
+  slippageBps: number;
+  path: string[];
+  routeSymbols: string[];
+  routeKind: "direct" | "via-wqms";
+  rate: string;
+  needsApproval: boolean;
+  steps: 1 | 2;
+  feeWei: string;
+  gasLimit: string;
+  balanceWei: string | null;
+  insufficient: boolean;
+  fundsProblem: "insufficient" | "unavailable" | null;
+  tokenProblem: string | null;
+  tokenCapWarning?: string;
+  nextLeaf: number;
+  expiresAt: number;
+  deploysAccount: boolean;
+}
+export interface SwapSentView {
+  txHash: string | null;
+  userOpHash: string;
+  leaf: number;
+  status: SendStatus;
+  deployedAccount: boolean;
+  warning?: string | null;
+  approveTxHash?: string | null;
+  approveLeaf?: number | null;
+  step1Failed?: boolean;
+}
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
   pendingDailyLimit?: { valueWei: string; executeAfter: number } | null;
@@ -228,7 +281,7 @@ export interface ResponseMap {
   getTokenPolicy: TokenPolicyView; setTokenDailyLimit: SentView; cancelTokenDailyLimitIncrease: SentView;
   getAllowlistStatus: AllowlistStatusView; setAllowlisted: SentView;
   listTokenBalances: TokenBalanceView[]; addToken: TokenBalanceView; removeToken: TokenBalanceView[];
-  getAccountView: AccountView; reviewSend: ReviewView; reviewTokenSend: ReviewView; send: SentView; getActivity: ActivityItem[];
+  getAccountView: AccountView; reviewSend: ReviewView; reviewTokenSend: ReviewView; getSwapQuote: SwapQuoteView; reviewSwap: SwapReviewView; executeSwap: SwapSentView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; newRecoveryPhrase: RecoveryPhraseView; revealRecoveryPhrase: RecoveryPhraseView; confirmBackup: StateView; importBackup: StateView;
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView; recoverPendingLedger: { rebuilt: boolean; held: number; cleared: number };
   getSettings: SettingsView; updateSettings: SettingsView;
@@ -304,6 +357,9 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
   reviewTokenSend: { token: { check: address }, to: { check: address }, amount: { check: str(1, 74, /^[0-9]+(\.[0-9]+)?$/) } },
+  getSwapQuote: { tokenIn: { check: address }, tokenOut: { check: address }, amount: { check: tokenAmount }, slippageBps: { check: isAllowedSlippageBps } },
+  reviewSwap: { tokenIn: { check: address }, tokenOut: { check: address }, amount: { check: tokenAmount }, slippageBps: { check: isAllowedSlippageBps } },
+  executeSwap: { swapReviewId: { check: reviewId } },
   send: { reviewId: { check: reviewId } },
   exportBackup: {},
   newRecoveryPhrase: {},
