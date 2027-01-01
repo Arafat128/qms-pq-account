@@ -1,5 +1,5 @@
 export const GITHUB = "https://github.com/Arafat128/qms-pq-account";
-export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.1.1";
+export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.1.2";
 export const LICENSE = "https://github.com/Arafat128/qms-pq-account/blob/main/LICENSE";
 export const ISSUES = "https://github.com/Arafat128/qms-pq-account/issues";
 export const BUNDLER = "https://qms-pq-bundler.onrender.com";
