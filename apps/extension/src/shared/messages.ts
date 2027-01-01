@@ -24,6 +24,7 @@ export type Request =
   | { type: "switchAccount"; id: string }
   | { type: "getAccountView" }
   | { type: "reviewSend"; to: string; amount: string }
+  | { type: "reviewTokenSend"; token: string; to: string; amount: string }
   | { type: "send"; reviewId: string }
   | { type: "getActivity" }
   | { type: "exportBackup" }
@@ -87,7 +88,9 @@ export interface TokenPolicyView {
 }
 export interface AllowlistStatusView { allowed: boolean; pendingAfter: number | null; chainTime: number | null }
 
-export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean }
+export interface TokenBalanceView { address: string; symbol: string; name: string; decimals: number; balanceRaw: string | null; custom?: boolean; detected?: boolean }
+/** Token transfer only: what leaves the account, and the account's balance of it before the send. */
+export interface ReviewTokenView { address: string; symbol: string; decimals: number; amountRaw: string; balanceRaw: string | null }
 export interface StatusView {
   deployed: boolean; dailyLimitWei: string; remainingTodayWei: string; keyHeld: boolean;
   pendingDailyLimit?: { valueWei: string; executeAfter: number } | null;
@@ -102,6 +105,10 @@ export interface ReviewView {
   /** Prefund plus value of this account's earlier sends that may still land, held against its balance (wei). */
   pendingHeldWei: string;
   remainingTodayWei: string | null;
+  /** Set for an ERC-20 transfer; absent for a native QMS send. to is the recipient in both cases. */
+  token?: ReviewTokenView;
+  /** Token transfer only: why the token itself can't be sent (not enough of it, or the account's per-token daily cap). */
+  tokenProblem?: string | null;
   /** lookalike: not a known address, but its first and last characters match one this wallet sent to or owns (address poisoning). */
   warnings: { newRecipient: boolean; contract: boolean; self: boolean; lookalike: boolean };
 }
@@ -219,7 +226,7 @@ export interface ResponseMap {
   getTokenPolicy: TokenPolicyView; setTokenDailyLimit: SentView; cancelTokenDailyLimitIncrease: SentView;
   getAllowlistStatus: AllowlistStatusView; setAllowlisted: SentView;
   listTokenBalances: TokenBalanceView[]; addToken: TokenBalanceView; removeToken: TokenBalanceView[];
-  getAccountView: AccountView; reviewSend: ReviewView; send: SentView; getActivity: ActivityItem[];
+  getAccountView: AccountView; reviewSend: ReviewView; reviewTokenSend: ReviewView; send: SentView; getActivity: ActivityItem[];
   exportBackup: BackupView; newRecoveryPhrase: RecoveryPhraseView; revealRecoveryPhrase: RecoveryPhraseView; confirmBackup: StateView; importBackup: StateView;
   getRotation: RotationView; executeRotation: RotationStepView; cancelRotation: RotationStepView; recoverLeafState: RecoveryResultView; recoverPendingLedger: { rebuilt: boolean; held: number; cleared: number };
   getSettings: SettingsView; updateSettings: SettingsView;
@@ -293,6 +300,7 @@ const SCHEMA: Record<RequestType, Record<string, Field>> = {
   removeToken: { address: { check: address } },
   switchAccount: { id: { check: id } },
   reviewSend: { to: { check: address }, amount: { check: amount } },
+  reviewTokenSend: { token: { check: address }, to: { check: address }, amount: { check: amount } },
   send: { reviewId: { check: reviewId } },
   exportBackup: {},
   newRecoveryPhrase: {},

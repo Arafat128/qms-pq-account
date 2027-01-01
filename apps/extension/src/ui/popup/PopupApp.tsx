@@ -23,7 +23,7 @@ import { SecurityAlerts } from "../components/SecurityAlerts";
 import { collectNotifications, NotificationCenter } from "../components/NotificationCenter";
 
 export type Route =
-  | { name: "home" } | { name: "send"; to?: string; amount?: string } | { name: "review"; review: ReviewView; to: string; amount: string }
+  | { name: "home" } | { name: "send"; to?: string; amount?: string; token?: string } | { name: "review"; review: ReviewView; to: string; amount: string; token?: string }
   | { name: "sent"; sent: SentView; review: ReviewView } | { name: "receive" } | { name: "activity" } | { name: "accounts" }
   | { name: "backup" } | { name: "settings" } | { name: "rotation" } | { name: "security"; accountId: string; cancel: boolean } | { name: "foreign" } | { name: "sites" } | { name: "tokenPolicy" } | { name: "connect" } | { name: "notifications" };
 export type Nav = (r: Route) => void;
@@ -159,8 +159,8 @@ export function PopupApp() {
       </header>
       <main className="content" key={route.name}>
         {route.name === "home" && <Home view={view} state={state} nav={nav} />}
-        {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} />}
-        {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} />}
+        {route.name === "send" && <SendForm view={view} state={state} nav={nav} initialTo={route.to} initialAmount={route.amount} initialToken={route.token} />}
+        {route.name === "review" && <Review review={route.review} nav={nav} to={route.to} amount={route.amount} token={route.token} />}
         {route.name === "sent" && <Sent sent={route.sent} review={route.review} nav={nav} />}
         {route.name === "receive" && <Receive view={view} nav={nav} />}
         {route.name === "activity" && <Activity />}

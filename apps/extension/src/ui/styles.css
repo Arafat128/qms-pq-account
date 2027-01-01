@@ -483,3 +483,14 @@ body.page { min-height: 100vh; }
     max-height: calc(100vh - 32px);
   }
 }
+
+.asset-btn { width: 100%; text-align: left; cursor: pointer; color: inherit; font: inherit; }
+.asset-btn .from-meta { flex: 1; }
+.asset-change { font: 500 12px var(--mono); color: var(--lime, var(--text)); flex: none; }
+.asset-list { margin-top: 6px; }
+.asset-row { width: 100%; text-align: left; cursor: pointer; color: inherit; font: inherit; border-left: 0; border-right: 0; border-top: 0; }
+.asset-row:hover, .token-row-send:hover { filter: brightness(1.15); }
+.asset-note { padding: 8px 12px; }
+.asset-add { padding: 10px 12px; }
+.token-row-send { cursor: pointer; }
+.max-btn { align-self: flex-end; font-size: 12px; }

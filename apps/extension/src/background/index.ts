@@ -1,16 +1,16 @@
 import { CoreError, createChainReader, createWalletCore, type AccountStatus, type Hex, type LeafStatus, type WalletCore } from "../core";
 import type { PendingReconcileReport } from "@qms-pq/wallet-core";
 import { checkBundler, fetchChainId, fetchTokenBalances, fetchTokenMeta } from "../core/chain";
-import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, type TokenInfo } from "../shared/tokens";
+import { DEFAULT_TOKENS, MAX_CUSTOM_TOKENS, decodeErc20Call, encodeTransfer, parseTokenAmount, type TokenInfo } from "../shared/tokens";
 import { classifyCalldata, classifyFromLogs, type ReceiptLogLike } from "../shared/txClassify";
 import { ENTRYPOINT_V07, attributeLeaves, isNothingSigned, type LandedUserOp } from "@qms-pq/wallet-core";
-import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
+import { AUTO_LOCK_OPTIONS, CHAIN_ID, DEFAULT_AUTO_LOCK_MINUTES, EXPLORER_URL, DEFAULT_BUNDLER_URL, DEFAULT_RPC_URL, KDF_PORT, MAX_ACCOUNTS, MAX_DAILY_LIMIT_WEI, REVIEW_TTL_MS } from "../shared/constants";
 import { describeCoreError } from "../shared/coreErrors";
 import {
-  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView,
+  MAX_EXTRA_URLS, parseRequest, urgencyOf, type ActivityItem, type GasCapsView, type RecoveryView, type PendingCheckView, type LeafView, type Request, type RotationStepView, type Response, type ResponseMap, type SettingsView, type StateView, type StatusView, type ReviewView, type TokenBalanceView,
 } from "../shared/messages";
 import { isAcceptablePassword } from "../shared/passphrase";
-import { isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
+import { formatUnits, isLookalike, parseAmount, validateAddress, validateServiceUrl } from "../shared/validate";
 import { classifyPrefund } from "./funds";
 import { badgeFor, fromPersisted, relabel, toPersisted, type WatchSnapshot } from "./watchPersist";
 import { ChromeStorageAdapter } from "./storageAdapter";
@@ -41,7 +41,7 @@ class UserError extends Error {
 interface Meta { backupDone: boolean; backupAt: number | null; activeAccountId: string | null; restoredAt: number | null }
 interface Guard { fails: number; retryAt: number }
 interface SendParams { accountId: string; to: Hex; valueWei: bigint; data: Hex }
-interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null }
+interface PendingReview { params: SendParams; expiresAt: number; insufficient: boolean; fundsProblem: "insufficient" | "unavailable" | null; recipient?: string; tokenProblem?: string | null }
 
 const DEFAULT_SETTINGS: SettingsView = { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, rpcUrl: DEFAULT_RPC_URL, bundlerUrl: DEFAULT_BUNDLER_URL, watchAfterRestart: true, rpcFallbackUrls: [], bundlerUrls: [] };
 const EMPTY_META: Meta = { backupDone: false, backupAt: null, activeAccountId: null, restoredAt: null };
@@ -216,6 +216,107 @@ async function tokenList(): Promise<TokenInfo[]> {
   const custom = (await readSealed<TokenInfo[]>("tokens", [])).filter((t) => !seen.has(t.address.toLowerCase()));
   return [...DEFAULT_TOKENS, ...custom];
 }
+
+const detectedMeta = new Map<string, TokenInfo>();
+
+const explorerTokens = new Map<string, { at: number; addresses: string[] }>();
+
+/** The explorer only suggests token contracts; metadata and balances are read from chain. */
+async function fetchExplorerTokens(account: string): Promise<string[]> {
+  const key = account.toLowerCase();
+  const prev = explorerTokens.get(key);
+  if (prev && Date.now() - prev.at < 30_000) return prev.addresses;
+  try {
+    const r = await fetch(EXPLORER_URL + "/api/v2/addresses/" + account + "/token-balances", {
+      credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(5_000),
+    });
+    if (!r.ok) throw new Error("explorer HTTP " + r.status);
+    const body: unknown = await r.json();
+    if (!Array.isArray(body)) throw new Error("unexpected explorer response");
+    const addresses: string[] = [];
+    for (const row of body as { token?: { address_hash?: unknown; address?: unknown; type?: unknown }; value?: unknown }[]) {
+      const t = row?.token;
+      if (!t || t.type !== "ERC-20" || typeof row.value !== "string" || !/^[0-9]+$/.test(row.value) || BigInt(row.value) === 0n) continue;
+      const a = typeof t.address_hash === "string" ? t.address_hash : t.address;
+      if (typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a)) addresses.push(a.toLowerCase());
+    }
+    explorerTokens.set(key, { at: Date.now(), addresses });
+    return addresses;
+  } catch {
+    const addresses = prev?.addresses ?? [];
+    explorerTokens.set(key, { at: Date.now(), addresses });
+    return addresses;
+  }
+}
+
+/** ERC-20s found from the explorer's token balances and from incoming transfers recorded by the wallet. */
+async function detectedTokens(accountId: string, listed: readonly TokenInfo[]): Promise<TokenInfo[]> {
+  const [incoming, indexed] = await Promise.all([
+    readSealed<IncomingState>(incomingKey(accountId), emptyIncoming()),
+    fetchExplorerTokens(core.getAddress(accountId)),
+  ]);
+  const seen = new Set(listed.map((t) => t.address.toLowerCase()));
+  const candidates: string[] = [];
+  for (const token of [...indexed, ...(incoming.items ?? []).map((it) => it.token)]) {
+    if (!token) continue;
+    const low = token.toLowerCase();
+    if (seen.has(low) || !/^0x[0-9a-f]{40}$/.test(low)) continue;
+    seen.add(low);
+    candidates.push(low);
+    if (candidates.length >= 50) break;
+  }
+  const result = await Promise.all(candidates.map(async (low): Promise<TokenInfo | null> => {
+    const cached = detectedMeta.get(low);
+    if (cached) return cached;
+    try {
+      const meta = { address: low, ...(await fetchTokenMeta(settings.rpcUrl, low)) };
+      detectedMeta.set(low, meta);
+      return meta;
+    } catch { return null; }
+  }));
+  return result.filter((t): t is TokenInfo => t !== null);
+}
+
+/** Every token the wallet can show or send: built-in, custom-added and detected. */
+async function walletTokens(accountId: string): Promise<(TokenInfo & { custom?: boolean; detected?: boolean })[]> {
+  const custom = new Set((await readSealed<TokenInfo[]>("tokens", [])).map((t) => t.address.toLowerCase()));
+  const listed = await tokenList();
+  const detected = await detectedTokens(accountId, listed);
+  return [
+    ...listed.map((t) => (custom.has(t.address.toLowerCase()) ? { ...t, custom: true } : t)),
+    ...detected.map((t) => ({ ...t, detected: true })),
+  ];
+}
+
+async function listTokensWithBalances(accountId: string): Promise<TokenBalanceView[]> {
+  const all = await walletTokens(accountId);
+  const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(accountId), all.map((t) => t.address));
+  return all
+    .map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }))
+    .filter((t) => !t.detected || (t.balanceRaw !== null && BigInt(t.balanceRaw) > 0n));
+}
+
+/**
+ * PQAccountV2.4 charges ERC-20 transfers against a per-token daily cap (default 0). Older accounts (V2.2) have no
+ * such cap. Returns a user-facing reason when the cap would refuse this transfer, else null.
+ */
+async function tokenCapProblem(account: string, token: string, recipient: string, amount: bigint, symbol: string, decimals: number): Promise<string | null> {
+  const [versionHex, limitHex, remainingHex, allowHex] = await Promise.all([
+    policyCall(account, POLICY_SELECTORS.version),
+    policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenDailyLimit, token)),
+    policyCall(account, policyAddressArg(POLICY_SELECTORS.tokenRemainingToday, token)),
+    policyCall(account, policyAddressArg(POLICY_SELECTORS.allowlistStatus, recipient)),
+  ]);
+  const version = decodeVersionString(versionHex);
+  if (!limitHex || limitHex === "0x" || (version !== null && Number.parseFloat(version) < 2.4)) return null;
+  if (allowHex && policyWord(allowHex, 0) === 1n) return null;
+  const limit = policyWord(limitHex, 0) ?? 0n;
+  const remaining = remainingHex && remainingHex !== "0x" ? policyWord(remainingHex, 0) ?? limit : limit;
+  if (amount <= remaining) return null;
+  if (limit === 0n) return "This account's daily limit for " + symbol + " is 0, so token sends are blocked. Set a token limit in Settings, under Token limits & allowlist.";
+  return "This send is over the account's daily limit for " + symbol + " (" + formatUnits(remaining, Math.min(6, decimals), decimals) + " " + symbol + " left today).";
+}
+
 
 function refreshIncoming(id: string, address: string): Promise<void> {
   const running = incomingRuns.get(id);
@@ -469,7 +570,7 @@ async function checkedExtraUrls(raw: string[], main: string, kind: "rpc" | "bund
 type Handlers = { [K in Request["type"]]: (req: Extract<Request, { type: K }>) => Promise<ResponseMap[K]> };
 
 /** The review step behind the Send screen and site requests: same checks, quote and warnings. data "0x": a plain transfer. */
-async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promise<ReviewView> {
+async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipient?: string): Promise<ReviewView> {
   await adoptLandedRotations();
   const id = await activeAccountId();
   if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before your first send");
@@ -481,13 +582,16 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
   if (leaf.mustRotate) throw new CoreError("KEYS_EXHAUSTED", "ordinary leaves used up");
   if (status.rotation.phase === "foreign-pending" || status.rotation.phase === "foreign-half-pending") throw new CoreError("ROTATION_PENDING_FOREIGN", "foreign rotation pending");
   if (!status.keyHeld) throw new CoreError("KEY_MISMATCH", "chain key not held");
+  // For a token transfer, tx.to is the token contract; the warnings are about the recipient inside the calldata.
+  const party = recipient ? validateAddress(recipient) : check;
+  const partyAddr = party.ok ? party.address : check.address;
   const params: SendParams = { accountId: id, to: check.address, valueWei, data };
   const [balance, quote, contract] = await Promise.all([
     chain.getBalance(from).catch(() => null),
     exclusive(() => core.estimate(params)),
-    chain.isContract(check.address).catch(() => false),
+    chain.isContract(partyAddr).catch(() => false),
   ]);
-  const lower = check.address.toLowerCase();
+  const lower = partyAddr.toLowerCase();
   const own = core.listAccounts().map((a) => a.address.toLowerCase());
   const self = lower === from.toLowerCase();
   const total = valueWei + quote.maxCostWei;
@@ -507,7 +611,7 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex): Promi
   const spenderLookalike = !!spender && !known.includes(spender) && !own.includes(spender) && isLookalike(spender, [...known, ...own]);
   const reviewId = randomHex(16);
   const expiresAt = Date.now() + REVIEW_TTL_MS;
-  reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem });
+  reviews.set(reviewId, { params, expiresAt, insufficient, fundsProblem, ...(recipient ? { recipient: partyAddr } : {}) });
   return {
     reviewId, from, fromLabel: labelOf(id), to: check.address,
     valueWei: valueWei.toString(), feeWei: quote.maxCostWei.toString(), gasLimit: quote.totalGas.toString(), maxFeePerGasWei: quote.maxFeePerGas.toString(),
@@ -736,13 +840,7 @@ const handlers: Handlers = {
   },
 
   async listTokenBalances() {
-    const id = await activeAccountId();
-    const address = core.getAddress(id);
-    const custom = (await readSealed<TokenInfo[]>("tokens", [])).map((t) => ({ ...t, custom: true }));
-    const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
-    const all: TokenInfo[] = [...DEFAULT_TOKENS, ...custom.filter((t) => !seen.has(t.address.toLowerCase()))];
-    const bals = await fetchTokenBalances(settings.rpcUrl, address, all.map((t) => t.address));
-    return all.map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }));
+    return listTokensWithBalances(await activeAccountId());
   },
 
   async addToken({ address }) {
@@ -768,10 +866,42 @@ const handlers: Handlers = {
     const low = address.toLowerCase();
     const custom = (await readSealed<TokenInfo[]>("tokens", [])).filter((t) => t.address.toLowerCase() !== low);
     await core.putAppData("tokens", JSON.stringify(custom));
-    const seen = new Set(DEFAULT_TOKENS.map((t) => t.address.toLowerCase()));
-    const all: TokenInfo[] = [...DEFAULT_TOKENS, ...custom.map((t) => ({ ...t, custom: true })).filter((t) => !seen.has(t.address.toLowerCase()))];
-    const bals = await fetchTokenBalances(settings.rpcUrl, core.getAddress(id), all.map((t) => t.address));
-    return all.map((t) => ({ ...t, balanceRaw: bals[t.address.toLowerCase()] ?? null }));
+    return listTokensWithBalances(id);
+  },
+
+  /** ERC-20 transfer from the Send screen: execute(token, 0, transfer(recipient, amount)) through the same review and send path. */
+  async reviewTokenSend({ token, to, amount }) {
+    const id = await activeAccountId();
+    const tokenCheck = validateAddress(token);
+    if (!tokenCheck.ok) throw new UserError("BAD_TOKEN", tokenCheck.error);
+    const info = (await walletTokens(id)).find((t) => t.address.toLowerCase() === tokenCheck.address.toLowerCase());
+    if (!info) throw new UserError("UNKNOWN_TOKEN", "This token isn't in your wallet's token list. Add it by address first.");
+    const recipient = validateAddress(to);
+    if (!recipient.ok) throw new UserError("BAD_ADDRESS", recipient.error);
+    if (recipient.address.toLowerCase() === tokenCheck.address.toLowerCase()) throw new UserError("BAD_ADDRESS", "The recipient is the token contract itself. Tokens sent there can't be recovered.");
+    const raw = parseTokenAmount(amount, info.decimals);
+    if (raw === null || raw <= 0n) throw new UserError("BAD_AMOUNT", "Enter an amount greater than zero, with no more decimals than " + info.symbol + " uses");
+    const from = core.getAddress(id);
+    const data = encodeTransfer(recipient.address, raw) as Hex;
+    const [review, bals] = await Promise.all([
+      reviewCall(tokenCheck.address, 0n, data, recipient.address),
+      fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]),
+    ]);
+    let balStr = bals[tokenCheck.address.toLowerCase()] ?? null;
+    let tokenProblem: string | null = null;
+    if (balStr === null) balStr = (await fetchTokenBalances(settings.rpcUrl, from, [tokenCheck.address]))[tokenCheck.address.toLowerCase()] ?? null;
+    if (balStr === null) tokenProblem = "Couldn't read this account's " + info.symbol + " balance from the network, so nothing was signed. Try again.";
+    else if (BigInt(balStr) < raw) tokenProblem = "Not enough " + info.symbol + " in this account for this amount.";
+    if (!tokenProblem) tokenProblem = await tokenCapProblem(from, tokenCheck.address, recipient.address, raw, info.symbol, info.decimals);
+    const stored = reviews.get(review.reviewId);
+    if (stored && tokenProblem) { stored.insufficient = true; stored.tokenProblem = tokenProblem; }
+    return {
+      ...review,
+      to: recipient.address,
+      insufficient: review.insufficient || tokenProblem !== null,
+      token: { address: tokenCheck.address, symbol: info.symbol, decimals: info.decimals, amountRaw: raw.toString(), balanceRaw: balStr },
+      tokenProblem,
+    };
   },
 
   async switchAccount({ id }) {
@@ -808,6 +938,7 @@ const handlers: Handlers = {
     if (!review || Date.now() > review.expiresAt) throw new UserError("REVIEW_EXPIRED", "This review expired. Review the transaction again.");
     if (review.params.accountId !== id) throw new UserError("ACCOUNT_CHANGED", "The active account changed. Review the transaction again.");
     if (review.insufficient) {
+      if (review.tokenProblem) throw new UserError("TOKEN_BLOCKED", review.tokenProblem);
       if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
@@ -827,7 +958,7 @@ const handlers: Handlers = {
     }
     let recipientSaved = res.status !== "included";
     let recorded = false;
-    const to = review.params.to.toLowerCase();
+    const to = (review.recipient ?? review.params.to).toLowerCase();
     if (!core.isLocked()) {
       touch();
       if (res.status === "included") {
@@ -837,7 +968,7 @@ const handlers: Handlers = {
         } else if (known && known.includes(to)) recipientSaved = true;
       }
     }
-    const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: core.isLocked() ? [...DEFAULT_TOKENS] : await tokenList().catch(() => [...DEFAULT_TOKENS]) });
+    const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: [...detectedMeta.values(), ...(core.isLocked() ? [...DEFAULT_TOKENS] : await tokenList().catch(() => [...DEFAULT_TOKENS]))] });
     const item: ActivityItem = { ...cls, classified: true, status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: res.leaf, at: Date.now() };
     if (!core.isLocked()) recorded = await recordActivity(id, item).then(() => true, () => false);
     if ((!recorded || !recipientSaved) && deferredKey) {

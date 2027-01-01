@@ -69,15 +69,20 @@ export async function fetchTokenBalances(rpcUrl: string, account: string, tokens
   const out: Record<string, string | null> = {};
   if (!tokens.length) return out;
   const data = "0x70a08231" + "0".repeat(24) + account.slice(2).toLowerCase();
+  const calls = tokens.map((t) => ({ method: "eth_call", params: [{ to: t, data }, "latest"] }));
+  let res: (unknown | null)[] = [];
   try {
-    const res = await rpcBatch(rpcUrl, tokens.map((t) => ({ method: "eth_call", params: [{ to: t, data }, "latest"] })));
-    tokens.forEach((t, i) => {
-      const r = res[i];
-      out[t.toLowerCase()] = typeof r === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(r) ? BigInt(r).toString() : null;
-    });
+    res = await rpcBatch(rpcUrl, calls);
   } catch {
-    for (const t of tokens) out[t.toLowerCase()] = null;
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      res = await rpcBatch(rpcUrl, calls);
+    } catch { res = []; }
   }
+  tokens.forEach((t, i) => {
+    const r = res[i];
+    out[t.toLowerCase()] = typeof r === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(r) ? BigInt(r).toString() : null;
+  });
   return out;
 }
 

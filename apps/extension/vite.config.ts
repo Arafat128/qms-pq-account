@@ -108,5 +108,5 @@ export default defineConfig({
       },
     },
   },
-  test: { environment: "node", include: ["src/**/*.test.ts", "test/**/*.test.ts"] },
+  test: { environment: "node", setupFiles: ["./test/offlineExplorer.ts"], include: ["src/**/*.test.ts", "test/**/*.test.ts"] },
 });

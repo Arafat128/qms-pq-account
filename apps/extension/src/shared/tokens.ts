@@ -46,3 +46,21 @@ export function decodeErc20Call(data: string): DecodedErc20Call | null {
   const amount = BigInt("0x" + data.slice(74, 138));
   return { kind, target: addr.address, amount, unlimited: kind === "approve" && amount >= UNLIMITED_THRESHOLD };
 }
+
+export const TRANSFER_SELECTOR = "0xa9059cbb";
+
+/** Parses a token amount with up to the token's decimals (0-36). Unlike parseAmount, decimals above 18 are allowed. */
+export function parseTokenAmount(input: string, decimals: number): bigint | null {
+  const s = input.trim();
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) return null;
+  if (!/^(0|[1-9][0-9]{0,36})(\.[0-9]{1,36})?$/.test(s)) return null;
+  const [whole, frac = ""] = s.split(".");
+  if (frac.length > decimals) return null;
+  return BigInt(whole!) * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, "0") || "0");
+}
+
+/** ERC-20 transfer(address,uint256) calldata. */
+export function encodeTransfer(to: string, amount: bigint): string {
+  if (amount < 0n || amount >= 1n << 256n) throw new Error("amount out of range");
+  return TRANSFER_SELECTOR + to.slice(2).toLowerCase().padStart(64, "0") + amount.toString(16).padStart(64, "0");
+}

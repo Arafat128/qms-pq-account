@@ -148,7 +148,7 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
         )}
         <div className="token-list">
           {(tokens ? [...tokens].sort((a, b) => (BigInt(b.balanceRaw ?? "0") > 0n ? 1 : 0) - (BigInt(a.balanceRaw ?? "0") > 0n ? 1 : 0)) : []).map((t) => (
-            <div className="token-row" key={t.address} data-testid="token-row">
+            <div className="token-row token-row-send" key={t.address} data-testid="token-row" role="button" tabIndex={0} title={"Send " + t.symbol} onClick={() => nav({ name: "send", token: t.address })} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); nav({ name: "send", token: t.address }); } }}>
               <span className="token-left">
                 <TokenIcon symbol={t.symbol} size={34} />
                 <span className="token-meta">
@@ -159,7 +159,8 @@ export function Home({ view, state, nav }: { view: AccountView | null; state: St
               <span className="token-right">
                 <span className="mono token-bal" data-testid={"token-bal-" + t.symbol}>{t.balanceRaw === null ? "—" : formatUnits(BigInt(t.balanceRaw), Math.min(6, t.decimals), t.decimals)}</span>
                 {t.custom && (
-                  <button type="button" className="icon-btn sm-btn" title="Remove token" aria-label={"Remove " + t.symbol} data-testid="token-remove" onClick={async () => {
+                  <button type="button" className="icon-btn sm-btn" title="Remove token" aria-label={"Remove " + t.symbol} data-testid="token-remove" onClick={async (e) => {
+                    e.stopPropagation();
                     try { setTokens(await api({ type: "removeToken", address: t.address })); toast("Removed " + t.symbol); } catch (err) { toast(errorText(err)); }
                   }}><Icon name="x" size={14} /></button>
                 )}
