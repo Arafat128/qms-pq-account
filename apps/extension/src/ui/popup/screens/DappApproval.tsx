@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import type { DappRequestView, ReviewView, SentView, WcInfoView } from "../../../shared/messages";
+import type { DappRequestView, ReviewView, SentView, TokenCallView, WcInfoView } from "../../../shared/messages";
+import { TOKEN_CALL_SELECTORS, decodeErc20Call, findKnownToken, isUnverifiedToken } from "../../../shared/tokens";
 import { CHAIN_ID, txUrl } from "../../../shared/constants";
 import { formatUnits, shortAddress, shortHash } from "../../../shared/validate";
 import { api, ApiError, errorText } from "../../api";
@@ -176,7 +177,9 @@ function TxApproval({ req }: { req: DappRequestView }) {
   const preview = tx.data.slice(0, 2 + DATA_PREVIEW_BYTES * 2);
   // E-01: the window shows what the background decoded from the calldata and read from the token contract. A call the
   // wallet cannot decode is shown as unknown, never with a friendly title taken from its selector alone.
-  const tc = review?.tokenCall ?? null;
+  // The calldata is also decoded here, so the amount and the addresses stay visible while the fee is checked and when
+  // that check fails (for example when the account cannot pay the fee). The background's view, with balances, replaces it.
+  const tc = review?.tokenCall ?? previewTokenCall(tx, req.account?.address ?? null);
   const known = tc && tc.kind !== "unknown" ? tc : null;
   const unknownCall = isCall && (!tc || tc.kind === "unknown");
   const nativeExact = formatUnits(BigInt(tx.valueWei), 18);
@@ -202,7 +205,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
               <div className="big-amt" data-testid="dapp-tx-value">{headline}<span className="unit">{known.kind === "setApprovalForAll" ? (known.symbol ?? "tokens") : sym}</span></div>
               <span className="micro" data-testid="dapp-tx-native">{nativeExact} QMS native value</span>
             </>
-          ) : unknownCall && review ? (
+          ) : unknownCall ? (
             <>
               <div className="review-token-head"><TokenIcon symbol="QMS" size={24} /><span className="eyebrow">Contract call</span></div>
               <div className="big-amt" data-testid="dapp-tx-value" data-unknown="true">Unknown<span className="unit">effect</span></div>
@@ -210,7 +213,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
             </>
           ) : (
             <>
-              <div className="review-token-head"><TokenIcon symbol={known?.symbol ?? "QMS"} size={24} unverified={!!known && !known.verified} /><span className="eyebrow">{known ? eyebrow : isCall ? (review ? "Contract call" : "Checking…") : "Send"}</span></div>
+              <div className="review-token-head"><TokenIcon symbol={known?.symbol ?? "QMS"} size={24} unverified={!!known && !known.verified} /><span className="eyebrow">{known ? eyebrow : isCall ? (loading ? "Checking…" : "Contract call") : "Send"}</span></div>
               <div className="big-amt" data-testid="dapp-tx-value">{nativeExact}<span className="unit">QMS</span></div>
               {known && <span className="micro" data-testid="dapp-tx-token">{eyebrow}: {headline} {sym}</span>}
             </>
@@ -266,7 +269,7 @@ function TxApproval({ req }: { req: DappRequestView }) {
         {known && !known.verified && (
           <Notice tone="warn" title="Unverified token" icon="alert">This token contract is not one of the wallet's built-in tokens. Its name and symbol can be copied by anyone. Check the contract address.</Notice>
         )}
-        {unknownCall && review && (
+        {unknownCall && (
           <Notice tone="danger" title="This wallet can't tell what this call does" icon="alert">
             <span data-testid="dapp-unknown-call">{tc && tc.kind === "unknown" && tc.tokenCallShaped ? "The call looks like a token approval or transfer, but its data is malformed, so the wallet can't show the amount or the address it affects. " : ""}It may move tokens or QMS, or give someone permission to move them. Read the data under Details, and continue only if you trust this site and know what the call does.</span>
           </Notice>
@@ -303,6 +306,23 @@ function TxApproval({ req }: { req: DappRequestView }) {
       </div>
     </div>
   );
+}
+
+/** Calldata-only view of a token call, used until the background returns balances and allowances. */
+function previewTokenCall(tx: { to: string; data: string }, account: string | null): TokenCallView | null {
+  if (!tx.data || tx.data === "0x" || tx.data.length < 10) return null;
+  const selector = tx.data.slice(0, 10).toLowerCase();
+  const d = decodeErc20Call(tx.data);
+  if (!d) return { kind: "unknown", selector, tokenCallShaped: TOKEN_CALL_SELECTORS.has(selector) };
+  const token = findKnownToken(tx.to);
+  return {
+    kind: d.kind, selector, token: tx.to, symbol: token?.symbol ?? null, decimals: token?.decimals ?? null,
+    verified: !!token && !isUnverifiedToken(tx.to), party: d.target, ...(d.from ? { from: d.from } : {}),
+    fromThisAccount: d.kind !== "transferFrom" || (!!account && d.from!.toLowerCase() === account.toLowerCase()),
+    amountRaw: d.kind === "setApprovalForAll" ? null : d.amount.toString(), unlimited: d.unlimited,
+    ...(d.approved !== undefined ? { approved: d.approved } : {}),
+    balanceRaw: null, allowanceRaw: null,
+  };
 }
 
 function WcProposalApproval({ req }: { req: DappRequestView }) {
