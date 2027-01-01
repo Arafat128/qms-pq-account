@@ -257,7 +257,7 @@ describe("D-02 / A-04: the prefund check fails closed and also guards cancels", 
   it("refuses an underfunded cancel (tight limits) before signing, and sends it once funded", async () => {
     const { net, w, a, acct } = await setup();
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
-    const tight = (480_000n + 60_000n + 90_000n) * net.maxFee;
+    const tight = (480_000n + 60_000n + 90_005n) * net.maxFee;
     let funds = { balance: 0n, deposit: tight - 1n };
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length, next = (await w.getLeafStatus(a.id)).used;

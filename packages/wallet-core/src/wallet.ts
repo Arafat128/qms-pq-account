@@ -29,6 +29,12 @@ function rawDefaultGas(kind: GasKind) {
   return { verificationGasLimit: BigInt(d.verificationGas), callGasLimit: BigInt(d.callGas), preVerificationGas: BigInt(d.preVerificationGas) };
 }
 
+/** Measured gas for this operation kind, from the shared config. */
+function measuredFloor(kind: GasKind) {
+  const m = USEROP_GAS.measured[kind];
+  return { verificationGasLimit: BigInt(m.verificationGas), callGasLimit: BigInt(m.callGas), preVerificationGas: BigInt(m.preVerificationGas) };
+}
+
 function below(name: string, got: bigint, need: bigint): string | null {
   return got < need ? name + " " + got + " is below " + need : null;
 }
@@ -1749,16 +1755,38 @@ export class WalletCore {
       draft.callGasLimit = chosen.callGasLimit;
       draft.preVerificationGas = chosen.preVerificationGas;
       draft.verificationGasLimit = chosen.verificationGasLimit;
+      // K7-01: a successful but tiny estimate is not a safe limit. Raise each field to the measured need for this
+      // operation kind. The shared minimums alone sit below those measurements.
+      if (gasKind !== "sendDeploy") {
+        const floor = measuredFloor(gasKind);
+        if (draft.verificationGasLimit < floor.verificationGasLimit) draft.verificationGasLimit = floor.verificationGasLimit;
+        if (draft.callGasLimit < floor.callGasLimit) draft.callGasLimit = floor.callGasLimit;
+        if (draft.preVerificationGas < floor.preVerificationGas) draft.preVerificationGas = floor.preVerificationGas;
+      }
+      if (mode === "propose" || mode === "cancel" || mode === "finalize") {
+        const over = (name: string, got: bigint, max: bigint) => got > max ? name + " " + got + " is above the ceiling " + max : null;
+        const bad = [over("verificationGasLimit", draft.verificationGasLimit, ROTATION_MAX_VERIFICATION_GAS), over("callGasLimit", draft.callGasLimit, ROTATION_MAX_CALL_GAS),
+          over("preVerificationGas", draft.preVerificationGas, ROTATION_MAX_PREVERIFICATION_GAS)].filter(Boolean);
+        if (bad.length) fail("GAS_LIMIT", "a " + mode + " would exceed the rotation gas ceilings (" + bad.join("; ") + "); nothing was signed, so no one-time key was used.");
+      }
       if (mode === "propose" || mode === "cancel") {
+        // R-09 / K7-01: compare against the measured floor, and also against a higher estimate or fallback, so a
+        // ceiling cannot cut the signed gas below what this operation needs.
+        const floor = measuredFloor(gasKind);
+        const need = {
+          verificationGasLimit: required.verificationGasLimit > floor.verificationGasLimit ? required.verificationGasLimit : floor.verificationGasLimit,
+          callGasLimit: required.callGasLimit > floor.callGasLimit ? required.callGasLimit : floor.callGasLimit,
+          preVerificationGas: required.preVerificationGas > floor.preVerificationGas ? required.preVerificationGas : floor.preVerificationGas,
+        };
         const short = [
-          below("verificationGasLimit", draft.verificationGasLimit, required.verificationGasLimit),
-          below("callGasLimit", draft.callGasLimit, required.callGasLimit),
-          below("preVerificationGas", draft.preVerificationGas, required.preVerificationGas),
+          below("verificationGasLimit", draft.verificationGasLimit, need.verificationGasLimit),
+          below("callGasLimit", draft.callGasLimit, need.callGasLimit),
+          below("preVerificationGas", draft.preVerificationGas, need.preVerificationGas),
         ].filter((s): s is string => s !== null);
         if (short.length) {
           const source = est ? "the bundler's estimate" : "the measured fallback";
           const what = mode === "propose" ? "a proposal" : "a cancel";
-          fail("GAS_LIMIT", what + " would be signed below " + source + " (" + short.join("; ") + "). Nothing was signed, so no one-time key was used.");
+          fail("GAS_LIMIT", what + " would be signed below " + source + " or the measured gas it needs (" + short.join("; ") + "). Nothing was signed, so no one-time key was used.");
         }
       }
       if (mode === "finalize" && est) {

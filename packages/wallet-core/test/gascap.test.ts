@@ -90,6 +90,6 @@ describe("cancel gas comes from the bundler estimate", () => {
     const last = net.sent.at(-1)!;
     expect(estimates).toBeGreaterThan(0);
     expect((res as any).status ?? (res as any).code).toBe("included");
-    expect([last.verificationGasLimit, last.callGasLimit, last.preVerificationGas]).toEqual([480_000n, 60_000n, 90_000n]);
+    expect([last.verificationGasLimit, last.callGasLimit, last.preVerificationGas]).toEqual([480_000n, 60_000n, 90_005n]);
   });
 });

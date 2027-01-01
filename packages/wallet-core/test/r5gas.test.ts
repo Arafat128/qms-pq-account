@@ -16,6 +16,7 @@ const FLOOR_CAP = 10n ** 15n; // 0.001 QMS, the lowest gasCostCapGwei PQAccountV
 const ROT_CAP = 5n * 10n ** 16n; // 0.05 QMS, PQAccountV2.3 ROTATION_GAS_COST_CAP_GWEI
 // FakeNet estimates 400k / 50k / 60k. The wallet adds 20% and clamps preVerificationGas to the 90k minimum.
 const SIGNED_GAS = 630_000n;
+const SIGNED_CANCEL_GAS = 630_005n;
 // getGasCaps reports the shared fallback defaults, which is what a rotation op uses when estimation fails.
 const CANCEL_GAS = 100_000n + 21_000n + 90_005n, PROPOSE_GAS = 480_000n + 21_000n + 90_000n;
 const FOREIGN = { I: ("0x" + "11".repeat(16)) as Hex, root: ("0x" + "22".repeat(32)) as Hex };
@@ -129,7 +130,7 @@ describe("R5 gas: rotation-safety ops have their own, higher cap", () => {
     acct.rotationFloorWei = ROT_CAP;
     acct.pending = { ...FOREIGN, executeAfter: net.now + 3600 };
     net.maxFee = 70n * GWEI;
-    const need = SIGNED_GAS * net.maxFee;
+    const need = SIGNED_CANCEL_GAS * net.maxFee;
     let funds = { balance: 0n, deposit: need - 1n };
     (net as any).accountFunds = async () => funds;
     const before = net.sent.length;
@@ -167,7 +168,7 @@ describe("R5 EIP-7623 (active on QMS Testnet 2)", () => {
       expect(f.floor7623 <= f.altoLower).toBe(true);
       expect(fitEip7623Floor(op, DEFAULT_BUNDLER_GAS_LIMITS.executorGasMultiplier).verificationGasLimit).toBe(op.verificationGasLimit);
     }
-    expect(canc.verificationGasLimit + canc.callGasLimit + canc.preVerificationGas).toBe(SIGNED_GAS);
+    expect(canc.verificationGasLimit + canc.callGasLimit + canc.preVerificationGas).toBe(SIGNED_CANCEL_GAS);
     expect(prop.verificationGasLimit + prop.callGasLimit + prop.preVerificationGas).toBe(SIGNED_GAS);
   });
 });

@@ -288,7 +288,7 @@ describe("PQAccountV2.2 cancel under a low gas cost cap (N-02)", () => {
     const { net, w, a, acct, root } = await capped(1_500_000_000n);
     expect(await w.cancelRotation(a.id)).toMatchObject({ status: "included", leaf: 6 });
     const op = net.sent.at(-1)!;
-    expect([op.verificationGasLimit, op.callGasLimit, op.preVerificationGas]).toEqual([480_000n, 60_000n, 90_000n]);
+    expect([op.verificationGasLimit, op.callGasLimit, op.preVerificationGas]).toEqual([480_000n, 60_000n, 90_005n]);
     expect(acct.pending).toBeNull();
     expect(await nextOf(w, root)).toBe(7);
   });
