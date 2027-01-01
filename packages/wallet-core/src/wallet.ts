@@ -2459,7 +2459,14 @@ export class WalletCore {
       try { return lmsVerify(pk, hexToBytes(o.hash.slice(2)), hexToBytes(o.op.signature.slice(2))); } catch { return false; }
     });
     if (!usable.length) return withNote({ result: null });
-    usable.sort((x, y) => x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1);
+    usable.sort((x, y) => {
+      if (mode === "propose" || mode === "cancel") {
+        const min = BigInt(USEROP_GAS.minimums.preVerificationGas);
+        const xLow = x.op.preVerificationGas < min, yLow = y.op.preVerificationGas < min;
+        if (xLow !== yLow) return xLow ? 1 : -1;
+      }
+      return x.op.maxFeePerGas === y.op.maxFeePerGas ? x.leaf - y.leaf : x.op.maxFeePerGas > y.op.maxFeePerGas ? -1 : 1;
+    });
     const o = usable[0];
     // R5: with several bundlers the lowest quote counts, so one bundler quoting high cannot force a new signature.
     const price = this.bundler.lowestGasPrice ? await this.bundler.lowestGasPrice() : await this.bundler.gasPrice();
@@ -2480,7 +2487,13 @@ export class WalletCore {
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
         // A stored op from an older wallet is resent unchanged and can be rejected. Do not retry it into a new leaf.
-        if (rotationUpdateReject(why) || why.includes(UPDATE_WALLET)) updateRotationError(why);
+        if (rotationUpdateReject(why) || why.includes(UPDATE_WALLET)) {
+          // Explicit confirmation signs one replacement. The earlier signed operation remains stored and bound.
+          if (allowNewLeaf && (mode === "propose" || mode === "cancel")) {
+            return withNote({ result: null, note: "the earlier signed " + mode + " on leaf " + o.leaf + " was rejected; a replacement was signed as you allowed." });
+          }
+          updateRotationError(why);
+        }
         const retry = mode === "cancel" && attempt < 3 && !!(await this.chain.accountState(a.address)).pending
           && !(await this.chain.leafUsage(a.address, BigInt(key.epoch), [o.leaf]))[0];
         if (!retry) {

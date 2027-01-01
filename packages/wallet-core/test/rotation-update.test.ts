@@ -72,9 +72,12 @@ describe("rotation update refusal", () => {
     const leaves = rejectRotation(net, UPDATE);
     await expect(w.executeRotation(a.id)).rejects.toMatchObject({ message: expect.stringMatching(/Update PQ Wallet to v1\.2\.1/) });
     const storedLeaf = leaves[0];
-    await expect(w.executeRotation(a.id, { allowNewLeaf: true })).rejects.toMatchObject({ message: expect.stringMatching(/Update PQ Wallet to v1\.2\.1/) });
+    const before = await signedCount(w, root);
+    await expect(w.executeRotation(a.id)).rejects.toMatchObject({ message: expect.stringMatching(/Update PQ Wallet to v1\.2\.1/) });
     expect(leaves.every((q) => q === storedLeaf)).toBe(true);
-    expect(leaves.length).toBe(2);
+    expect(await signedCount(w, root)).toBe(before);
+    await expect(w.executeRotation(a.id, { allowNewLeaf: true })).rejects.toMatchObject({ message: expect.stringMatching(/Update PQ Wallet to v1\.2\.1/) });
+    expect(await signedCount(w, root)).toBe(before + 1);
   });
 });
 
