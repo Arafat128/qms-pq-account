@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "npm --prefix ../../packages/wallet-core run types && tsc --noEmit",
     "build": "npm run typecheck && vite build",
-    "test": "vitest run",
+    "test": "vitest run && npm run build",
     "e2e": "node e2e/run.mjs"
   },
   "dependencies": {
