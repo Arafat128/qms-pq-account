@@ -2,20 +2,23 @@
 
 LMS-only ERC-4337 account (EntryPoint v0.7) for QMS Testnet 2 (chain 19480). It is V1 plus delayed key rotation,
 a spending policy and hardening. Source version is 2.4 (per-token ERC-20 daily caps). The live factory on QMS
-Testnet 2 is still `v2_2` until a new deployment. There is no ECDSA owner, no guardian, no social recovery, no
+Testnet 2 is `v2_2`. There is no ECDSA owner, no guardian, no social recovery, no
 proxy and no initializer. Recovery is the encrypted off-chain backup of the LMS key.
+
+| Account version | Status | Factory |
+|---|---|---|
+| v2.2 | Live | [0xc0e3F6e65979466694C74e10A09019a3279ded21](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| v2.4 | Next | Ships with the next factory |
 
 | | Address |
 |---|---|
-| PQAccountV2Factory (`v2_2`) | [0xc0e3F6e65979466694C74e10A09019a3279ded21](https://testnet.qmsscan.io/address/0xc0e3F6e65979466694C74e10A09019a3279ded21) |
+| EntryPoint v0.7 | [0x0000000071727De22E5E9d8BAf0edAc6f37da032](https://testnet.qmsscan.io/address/0x0000000071727De22E5E9d8BAf0edAc6f37da032) |
 | PQAccountV2 (test account, daily limit 0.05 QMS) | [0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E](https://testnet.qmsscan.io/address/0x0D54BCfD9f6e6871c88368A1ecA64aac93617D8E) |
 
-Both are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_2`; the account creation
-code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.json`.
+Existing accounts keep their addresses and history. v2.4 ships with the next factory plus a guided move. Funds stay safe because every transfer needs the owner's post-quantum signature.
 
-**Deprecated, do not use:** `v2_1` (factory `0xE20D…5D8a`, QMS-01 R-01 leaf-exhaustion takeover and R-02) and `v2`
-(factory `0xC376…5B3b`, QMS-01 emergency-rotation takeover). Both still exist on chain; their test accounts hold
-only testnet dust.
+The live factory and its test account are verified on the explorer. Full record: `deployments/qms-testnet.json` under `v2_2`; the account creation
+code the factory embeds is pinned in `deployments/v2_2-pqaccount-creation-code.json`. New accounts today use the live v2.2 factory.
 
 ## Design
 
@@ -103,7 +106,7 @@ only testnet dust.
 * The EntryPoint is not a call target, so the deposit can only leave through `withdrawDepositTo`, which counts
   against the limit.
 
-PQ Wallet extension v1.2.0 uses the live PQAccountV2.2 accounts for QWAP swaps. Those accounts cap native QMS only, so the per-token ERC-20 caps above do not apply to their swaps. When approval is needed, a swap sends an exact approval and then a separate swap transaction. See [Using PQ Wallet v1.2.0](using-pq-wallet.md).
+PQ Wallet extension v1.2.1 uses the live PQAccountV2.2 accounts for QWAP swaps. Those accounts cap native QMS only, so the per-token ERC-20 caps above do not apply to their swaps. When approval is needed, a swap sends an exact approval and then a separate swap transaction. See [Using PQ Wallet v1.2.1](using-pq-wallet.md). Update to v1.2.1 before rotating keys.
 
 ### Validation and ERC-7562
 

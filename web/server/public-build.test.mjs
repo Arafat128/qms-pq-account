@@ -19,12 +19,13 @@ describe("public website source and build", () => {
     assert.match(main, /import\("\.\/demo\/DemoApp"\)/);
   });
 
-  it("states that the software is unaudited and keeps the v1.2.0 download links", () => {
+  it("states that the software is unaudited and keeps the v1.2.1 download links", () => {
     const app = readFileSync(join(src, "App.tsx"), "utf8");
     const content = readFileSync(join(src, "content.ts"), "utf8");
     assert.match(app, /Testnet software, not externally audited/);
-    assert.match(content, /releases\/tag\/v1\.2\.0/);
-    assert.match(app, /Download Extension v1\.2\.0/);
+    assert.match(content, /releases\/tag\/v1\.2\.1/);
+    assert.match(app, /Download Extension v1\.2\.1/);
+    assert.match(app, /Update to v1\.2\.1 before rotating keys/);
     assert.equal(app.includes("135,834"), false);
     assert.equal(content.includes("135,834"), false);
     assert.equal(app.includes("SHA-256(UserOperation)"), false);
