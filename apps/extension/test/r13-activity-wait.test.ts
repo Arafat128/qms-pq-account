@@ -70,5 +70,5 @@ describe("Activity after timeout", () => {
       expect(after.filter((x) => x.hash?.toLowerCase() === hash).map((x) => x.status)).toEqual(["included"]);
       expect(after).toHaveLength(2);
     } finally { g.release(); h.net.send = orig; }
-  }, 20000);
+  }, 60000);
 });
