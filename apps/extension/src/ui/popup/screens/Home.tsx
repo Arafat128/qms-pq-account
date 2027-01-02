@@ -99,7 +99,7 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
         </Notice>
       )}
       {status && !status.keyHeld && (
-        <Notice tone="danger" title="Signing blocked" icon="alert">The account's on-chain key isn't one this wallet holds. Restore your newest backup.</Notice>
+        <Notice tone="danger" title="Signing blocked" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "backup" })} data-testid="missing-key-restore">Restore your newest backup →</button>}>The account's on-chain key isn't one this wallet holds. Restore your newest backup.</Notice>
       )}
       {urgentRotation && leaf && urgency && (
         <Notice tone="danger" title={urgency.title + ": signing keys running low"} icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>

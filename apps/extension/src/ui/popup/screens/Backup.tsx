@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import type { StateView } from "../../../shared/messages";
+import type { AccountView, StateView } from "../../../shared/messages";
 import { api, errorText, openFullPage } from "../../api";
 import { Icon } from "../../components/Icon";
 import { RecoveryWordsCard } from "../../components/RecoveryPhrase";
@@ -7,7 +7,7 @@ import { Button, KdfBar, Notice, PassInput } from "../../components/ui";
 import type { Nav } from "../PopupApp";
 import { ScreenHead } from "./Send";
 
-export function Backup({ state, nav }: { state: StateView; nav: Nav }) {
+export function Backup({ state, nav, view }: { state: StateView; nav: Nav; view?: AccountView | null }) {
   const [asking, setAsking] = useState(false);
   const [pass, setPass] = useState("");
   const [words, setWords] = useState<string[] | null>(null);
@@ -54,6 +54,9 @@ export function Backup({ state, nav }: { state: StateView; nav: Nav }) {
           <RecoveryWordsCard words={words} />
           <Button variant="ghost" icon="eyeOff" onClick={() => setWords(null)} data-testid="hide-phrase">Hide recovery phrase</Button>
         </>
+      )}
+      {state.hasVault && !state.locked && view && view.id === state.activeAccountId && view.status && !view.status.keyHeld && (
+        <Button variant="ghost" icon="upload" onClick={() => openFullPage("#restore")} data-testid="backup-missing-key-restore">Restore from a backup file</Button>
       )}
       <p className="micro">Backups open in a full tab so nothing closes while the file saves. After a key rotation, make a fresh backup.</p>
     </div>

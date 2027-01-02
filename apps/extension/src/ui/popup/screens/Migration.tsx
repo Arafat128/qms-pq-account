@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { MigrationView } from "../../../shared/messages";
-import { shortAddress } from "../../../shared/validate";
+import { formatUnits, shortAddress } from "../../../shared/validate";
 import { api, errorText } from "../../api";
 import { Button } from "../../components/ui";
 import type { Nav } from "../PopupApp";
@@ -61,9 +61,9 @@ export function Migration({ nav }: { nav: Nav }) {
             {view.assets.map((a) => (
               <li key={a.id} className="card tight">
                 <strong>{a.symbol}</strong>
-                <span className="mono muted">{a.kind === "deploy" ? "deploy" : a.kind === "seed" && !a.done && a.amountWei === "0" ? "Needs 0.04 QMS" : a.amountWei}</span>
-                {a.kind === "seed" && !a.done && a.amountWei === "0" && (
-                  <span className="micro" data-testid="migration-seed-needed">This account needs 0.04 QMS to start the move: 0.02 QMS to seed the v2.4 deploy, plus 0.02 QMS kept as the reserve.</span>
+                <span className="mono muted">{a.kind === "deploy" ? "deploy" : a.kind === "seed" && !a.done && a.seedShortfall ? "Needs " + formatUnits(BigInt(a.seedShortfall.requiredWei), 18) + " QMS" : a.amountWei}</span>
+                {a.kind === "seed" && !a.done && a.seedShortfall && (
+                  <span className="micro" data-testid="migration-seed-needed">This account needs {formatUnits(BigInt(a.seedShortfall.requiredWei), 18)} QMS to start the move: {formatUnits(BigInt(a.seedShortfall.seedWei), 18)} QMS to seed the v2.4 deploy, plus {formatUnits(BigInt(a.seedShortfall.reserveWei), 18)} QMS kept as the reserve. Network fees can make the amount needed higher.</span>
                 )}
                 {a.done ? <span className="micro">Done</span> : view.toId && view.factoryReady && (
                   confirm === a.id ? (

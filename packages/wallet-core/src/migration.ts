@@ -19,6 +19,7 @@ export interface MigrationAsset {
   token?: Address;
   amountWei: string;
   done: boolean;
+  seedShortfall?: { requiredWei: string; seedWei: string; reserveWei: string };
 }
 
 export interface MigrationRecord {
