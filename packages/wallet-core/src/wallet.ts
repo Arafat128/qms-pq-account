@@ -157,6 +157,8 @@ export interface MigrationPlan {
   steps: string[];
   /** Set when start would reuse a free v2.4 account whose label is not the usual "<label> v2.4". */
   reuseCandidate: { id: string; label: string; address: Address } | null;
+  /** Present on migrateStep when that call signed or resent a UserOp, so the extension can record Activity. */
+  lastSend?: SendResult;
 }
 
 export interface LeafStatus {
@@ -2955,12 +2957,14 @@ export class WalletCore {
           const after = await this.planMigration(fromId);
           rec.status = after.remaining.length ? "partial" : "done";
           await this.persistVault();
-          return this.planMigration(fromId);
+          const resentPlan = await this.planMigration(fromId);
+          const resentSend = resent.find((r) => r.userOpHash === match.hash) ?? resent[0];
+          return resentSend ? { ...resentPlan, lastSend: resentSend } : resentPlan;
         }
       }
     }
+    let sent: SendResult | null = null;
     try {
-      let sent: SendResult | null = null;
       if (asset!.kind === "seed") {
         const amount = BigInt(asset!.amountWei);
         if (amount === 0n) fail("INSUFFICIENT_FUNDS", "the v2.2 account needs QMS to fund the v2.4 deploy; nothing was signed");
@@ -2982,12 +2986,14 @@ export class WalletCore {
       rec.status = "failed";
       rec.lastError = e instanceof Error ? e.message : String(e);
       await this.persistVault();
+      if (sent && e !== null && typeof e === "object") (e as { lastSend?: SendResult }).lastSend = sent;
       throw e;
     }
     const next = await this.planMigration(fromId);
     rec.status = next.remaining.length ? "partial" : "done";
     await this.persistVault();
-    return this.planMigration(fromId);
+    const donePlan = await this.planMigration(fromId);
+    return sent ? { ...donePlan, lastSend: sent } : donePlan;
   }
 
   /** Free v2.4 account this move can reuse when no migration record exists. */

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type DragEvent, type FormEvent, type React
 import type { StateView } from "../../shared/messages";
 import { isAcceptablePassword } from "../../shared/passphrase";
 import { MIN_PASSWORD_LENGTH } from "../../shared/constants";
-import { api, errorText } from "../api";
+import { api, errorText, ApiError } from "../api";
+import { restoreFailureFollowup } from "../restoreFailure";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { Logo } from "../components/Logo";
@@ -354,8 +355,7 @@ function Restore({ state, onBack, onRestored, onState }: { state: StateView; onB
       try {
         const s = await api({ type: "getState" });
         onState(s);
-        if (s.locked) text += " The wallet is locked. Unlock it and try again.";
-        else text += " Check the account list: the backup may already have been added.";
+        text += restoreFailureFollowup(err instanceof ApiError ? err.code : undefined, s.locked);
       } catch { /* background still unreachable: keep the original error */ }
       setError(text);
       setBusy(false);
