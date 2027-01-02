@@ -59,6 +59,7 @@ export async function boot(opts: { jitter?: boolean; restart?: { net: FakeNet; l
       createDocument: async () => { offscreenDoc.open = true; offscreenDoc.created += 1; },
     },
     runtime: {
+      getPlatformInfo: async () => ({ os: "linux", arch: "x86-64", nacl_arch: "x86-64" }),
       sendMessage: async (m: any) => {
         offscreenDoc.cmds.push(structuredClone(m));
         if (m?.target !== "qms-offscreen" || !offscreenDoc.open) return undefined;

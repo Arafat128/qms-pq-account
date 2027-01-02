@@ -51,13 +51,18 @@ export class FakeNet implements ChainReader, BundlerClient {
   tokens = new Map<string, bigint>();
   rejectSends = false;
   failNextExecute = false;
+  /** When set, chain reads wait on this promise (restore-deadline tests). */
+  hangReads: Promise<void> | null = null;
+  /** When set, bundler send waits on this promise (exclusive-queue stall tests). */
+  hangSend: Promise<void> | null = null;
 
   private up() { if (this.offline) throw new CoreError("CHAIN", "network down"); }
 
-  async chainId() { this.up(); return 19480; }
+  async chainId() { this.up(); if (this.hangReads) await this.hangReads; return 19480; }
 
   async accountState(a: Address): Promise<AccountChainState> {
     this.up();
+    if (this.hangReads) await this.hangReads;
     const x = this.accounts.get(getAddress(a));
     return x ? { deployed: true, epoch: x.epoch, root: x.root, I: x.I, leavesUsed: x.leavesUsed, pending: x.pending ? { ...x.pending } : null, gasCostCapWei: x.gasCapWei,
       rotationGasCostCapWei: x.rotationFloorWei === undefined ? null : (x.rotationFloorWei > x.gasCapWei ? x.rotationFloorWei : x.gasCapWei),
@@ -67,6 +72,7 @@ export class FakeNet implements ChainReader, BundlerClient {
 
   async leafUsage(a: Address, epoch: bigint, leaves: number[]) {
     this.up();
+    if (this.hangReads) await this.hangReads;
     return leaves.map((q) => (this.nonces.get(getAddress(a) + ":" + nonceKey(epoch, q)) ?? 0n) > 0n);
   }
 
@@ -121,6 +127,7 @@ export class FakeNet implements ChainReader, BundlerClient {
 
   async send(op: UserOperationV07): Promise<Hex> {
     this.up();
+    if (this.hangSend) await this.hangSend;
     const sender = getAddress(op.sender);
     const hash = userOpHash({ ...op, signature: "0x" }, 19480);
     const sig = hexToBytes(op.signature);

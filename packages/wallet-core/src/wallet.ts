@@ -157,6 +157,8 @@ export interface MigrationPlan {
   steps: string[];
   /** Set when start would reuse a free v2.4 account whose label is not the usual "<label> v2.4". */
   reuseCandidate: { id: string; label: string; address: Address } | null;
+  /** Present on migrateStep when that call signed or resent a UserOp, so the extension can record Activity. */
+  lastSend?: SendResult;
 }
 
 export interface LeafStatus {
@@ -507,7 +509,12 @@ function setStatuses(keys: KeyRecord[], active: KeyRecord): void {
 /** C-03: what the wallet saw when it retired a key, kept in the encrypted vault until the seed is erased. */
 interface RetirementHold { epoch: number; root: Hex; block: string | null; at: number }
 
+export interface SubmissionRecord { address: string; userOpHash: Hex; leaf: number }
+export interface SubmissionTracker { items: SubmissionRecord[]; listeners: ((s: SubmissionRecord) => Promise<void>)[] }
+
 export class WalletCore {
+  private submissionTracker: SubmissionTracker = { items: [], listeners: [] };
+  private activityAddresses = new Map<string, string>();
   private readonly storage: StorageAdapter;
   private readonly chain: ChainReader;
   private readonly bundler: BundlerClient;
@@ -2059,6 +2066,29 @@ export class WalletCore {
     return { prefund: own, value, balance: f.balance, deposit: f.deposit, neededFromBalance: needed, pendingPrefund: pend.prefund, pendingValue: pend.value };
   }
 
+  beginSubmissionTracking(): SubmissionTracker {
+    this.submissionTracker = { items: [], listeners: [] };
+    return this.submissionTracker;
+  }
+  activityAddress(accountId: string): string | null {
+    if (!this.isLocked()) {
+      try {
+        const address = this.getAddress(accountId).toLowerCase();
+        this.activityAddresses.set(accountId, address);
+        return address;
+      } catch { return null; }
+    }
+    return this.activityAddresses.get(accountId) ?? null;
+  }
+  /** Receipt wait used by submitAndWait. Activity uses the same bound before a never-landed op is shown as failed. */
+  get receiptWaitMs(): number { return this.receiptTimeoutMs; }
+
+  /** Reads the saved pending ledger without waiting for the account lock or changing it. */
+  async storedPendingSends(accountId: string): Promise<PendingSend[]> {
+    const a = this.acct(accountId);
+    return (await this.readPending(a.address)).map((p) => ({ userOpHash: p.hash, leaf: p.leaf, epoch: Number(p.epoch), prefundWei: p.prefund, valueWei: p.value, since: p.at }));
+  }
+
   /** Sends of this account that may still land and are held against its funds. Refreshes the list against the chain first. */
   async pendingSends(accountId: string): Promise<PendingSend[]> {
     const a = this.acct(accountId);
@@ -2312,6 +2342,13 @@ export class WalletCore {
     const held = await this.readPending(a.address);
     const added = !held.some((p) => p.hash === signed.hash);
     if (added) await this.writePending(a.address, [...held, { hash: signed.hash, epoch, leaf: signed.q, ...charge, at: Date.now() }]);
+    if (!this.isLocked()) {
+      for (const account of this.listAccounts()) this.activityAddress(account.id);
+    }
+    const tracker = this.submissionTracker;
+    const submission: SubmissionRecord = { address: a.address.toLowerCase(), userOpHash: signed.hash, leaf: signed.q };
+    tracker.items.push(submission);
+    for (const listener of tracker.listeners) await listener(submission).catch(() => undefined);
     const settled = async () => { if (this.isLocked()) return; const l = await this.readPending(a.address); if (this.isLocked()) return; await this.writePending(a.address, l.filter((p) => p.hash !== signed.hash)); };
     let submitError: unknown;
     let unprovenReject = false;
@@ -2955,12 +2992,14 @@ export class WalletCore {
           const after = await this.planMigration(fromId);
           rec.status = after.remaining.length ? "partial" : "done";
           await this.persistVault();
-          return this.planMigration(fromId);
+          const resentPlan = await this.planMigration(fromId);
+          const resentSend = resent.find((r) => r.userOpHash === match.hash) ?? resent[0];
+          return resentSend ? { ...resentPlan, lastSend: resentSend } : resentPlan;
         }
       }
     }
+    let sent: SendResult | null = null;
     try {
-      let sent: SendResult | null = null;
       if (asset!.kind === "seed") {
         const amount = BigInt(asset!.amountWei);
         if (amount === 0n) fail("INSUFFICIENT_FUNDS", "the v2.2 account needs QMS to fund the v2.4 deploy; nothing was signed");
@@ -2982,12 +3021,14 @@ export class WalletCore {
       rec.status = "failed";
       rec.lastError = e instanceof Error ? e.message : String(e);
       await this.persistVault();
+      if (sent && e !== null && typeof e === "object") (e as { lastSend?: SendResult }).lastSend = sent;
       throw e;
     }
     const next = await this.planMigration(fromId);
     rec.status = next.remaining.length ? "partial" : "done";
     await this.persistVault();
-    return this.planMigration(fromId);
+    const donePlan = await this.planMigration(fromId);
+    return sent ? { ...donePlan, lastSend: sent } : donePlan;
   }
 
   /** Free v2.4 account this move can reuse when no migration record exists. */

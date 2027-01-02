@@ -105,6 +105,8 @@ export interface ChainReaderOptions {
   logRetries?: number;
   /** Deadline of one eth_getLogs request, rate-limit backoff included. Default 20 000 ms. */
   logDeadlineMs?: number;
+  /** Overall deadline of one landed-log scan (all chunks and fallbacks). Default 60 000 ms. */
+  scanDeadlineMs?: number;
 }
 
 /** One included UserOp, from the EntryPoint's UserOperationEvent(userOpHash, sender, paymaster, nonce, success, ...). */
@@ -129,7 +131,7 @@ export interface BundlerClient {
   lowestGasPrice?(): Promise<GasPrice>;
 }
 
-type FetchFn = (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+type FetchFn = (input: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 /** Tuning for RPC retries. Defaults suit the public QMS Testnet RPC. */
 export interface RpcRetryOptions {
@@ -173,13 +175,13 @@ export class JsonRpc {
   private maxBatch: number;
   constructor(url: string, fetchFn?: FetchFn, kind: "CHAIN" | "BUNDLER" = "CHAIN", retry: RpcRetryOptions = {}) {
     this.url = url;
-    this.fetchFn = fetchFn ?? ((i, init) => (globalThis.fetch as unknown as FetchFn)(i, init));
     this.kind = kind;
     const pos = (v: number | undefined, d: number) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : d);
     this.o = {
       batchSize: Math.max(1, Math.floor(pos(retry.batchSize, 100))), deadlineMs: pos(retry.deadlineMs, 90_000), requestTimeoutMs: pos(retry.requestTimeoutMs, 30_000),
       baseDelayMs: pos(retry.baseDelayMs, 500), sleep: retry.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), now: retry.now ?? (() => Date.now()),
     };
+    this.fetchFn = fetchFn ?? ((i, init) => (globalThis.fetch as unknown as FetchFn)(i, { ...init, signal: init.signal ?? AbortSignal.timeout(this.o.requestTimeoutMs) }));
     this.maxBatch = this.o.batchSize;
   }
 
@@ -205,7 +207,7 @@ export class JsonRpc {
       return await Promise.race([
         (async () => {
           let res: Awaited<ReturnType<FetchFn>>;
-          try { res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body }); }
+          try { res = await this.fetchFn(this.url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(Math.max(1, ms)) }); }
           // A refused connection or offline network rejects fetch itself; report it as this endpoint failing, not a raw TypeError.
           catch { throw new WalletError(this.kind, what + ": could not reach the endpoint"); }
           if (res.status === 429) return { ok: res.ok, status: res.status, json: undefined };
@@ -364,6 +366,7 @@ export class RpcChainReader implements ChainReader {
   private readonly fallbacks: { url: string; rpc: JsonRpc; ok?: boolean }[];
   private readonly expectedChainId?: number;
   private readonly logRetries: number;
+  private readonly scanDeadlineMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly entryPoint: Address;
   /** R4-03: per account, logs up to a scanned block, so later calls only read newer blocks. Memory only. */
@@ -383,6 +386,7 @@ export class RpcChainReader implements ChainReader {
       .map((u) => ({ url: u, rpc: new JsonRpc(u, fetchFn, "CHAIN", logRetry) }));
     this.expectedChainId = opts.expectedChainId;
     this.logRetries = Math.max(1, Math.floor(opts.logRetries ?? 3));
+    this.scanDeadlineMs = typeof opts.scanDeadlineMs === "number" && opts.scanDeadlineMs > 0 ? opts.scanDeadlineMs : 60_000;
     this.sleep = retry.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.entryPoint = entryPoint;
     this.factory = factory;
@@ -422,11 +426,14 @@ export class RpcChainReader implements ChainReader {
    * other failure is retried with backoff on a halved chunk (down to MIN_RETRY_SPAN) up to logRetries times. Throws
    * LogScanError with the blocks read so far when the endpoint keeps failing.
    */
-  private async scanWith(rpc: JsonRpc, account: Address, from: bigint, to: bigint): Promise<LandedUserOp[]> {
+  private scanExpired(deadline: number): boolean { return Date.now() >= deadline; }
+
+  private async scanWith(rpc: JsonRpc, account: Address, from: bigint, to: bigint, deadline = Date.now() + this.scanDeadlineMs): Promise<LandedUserOp[]> {
     const out: LandedUserOp[] = [];
     let cap = this.maxLogSpan;
     let span = cap, failures = 0;
     for (let start = from; start <= to; ) {
+      if (this.scanExpired(deadline)) throw new LogScanError("eth_getLogs scan timed out before block " + start, start - 1n, out);
       const end = start + span - 1n < to ? start + span - 1n : to;
       try {
         out.push(...await this.getLogs(rpc, account, start, end));
@@ -516,12 +523,13 @@ export class RpcChainReader implements ChainReader {
   }
 
   /** R5: from..to across the main endpoint and the fallbacks; each resumes where the previous one stopped. */
-  private async logsIn(account: Address, from: bigint, to: bigint): Promise<LandedUserOp[]> {
+  private async logsIn(account: Address, from: bigint, to: bigint, deadline = Date.now() + this.scanDeadlineMs): Promise<LandedUserOp[]> {
     const out: LandedUserOp[] = [];
     const endpoints: JsonRpc[] = [this.logRpc];
     let fallbacksAdded = false, next = from, idle = 0, i = 0;
     const why: string[] = [];
     while (next <= to) {
+      if (this.scanExpired(deadline)) throw new LogScanError("transaction log scan timed out from block " + next, next - 1n, out);
       if (i >= endpoints.length) {
         if (!fallbacksAdded) {
           fallbacksAdded = true;
@@ -535,7 +543,7 @@ export class RpcChainReader implements ChainReader {
         }
       }
       try {
-        out.push(...await this.scanWith(endpoints[i], account, next, to));
+        out.push(...await this.scanWith(endpoints[i]!, account, next, to, deadline));
         return out;
       } catch (e) {
         if (!(e instanceof LogScanError)) throw e;
@@ -573,7 +581,7 @@ export class RpcChainReader implements ChainReader {
       const floor = await this.findDeployFloor(account, latest);
       from = floor === null ? latest + 1n : floor;
     }
-    if (from <= latest) logs.push(...await this.logsIn(account, from, latest));
+    if (from <= latest) logs.push(...await this.logsIn(account, from, latest, Date.now() + this.scanDeadlineMs));
     // R5: the scanned head must still be canonical, or the logs may mix two forks.
     const at = await this.callAny<{ hash: Hex } | null>("eth_getBlockByNumber", ["0x" + latest.toString(16), false]);
     if (!at || String(at.hash).toLowerCase() !== String(head.hash).toLowerCase()) {
@@ -604,7 +612,7 @@ export class RpcChainReader implements ChainReader {
     const latest = await rpc.call<{ number: Hex; hash?: Hex } | null>("eth_getBlockByNumber", ["latest", false]);
     if (!latest || typeof latest.number !== "string") throw new LogScanError("the RPC returned no latest block", -1n);
     const head = BigInt(latest.number);
-    const logs = head >= 0n ? await this.scanWith(rpc, account, 0n, head) : [];
+    const logs = head >= 0n ? await this.scanWith(rpc, account, 0n, head, Date.now() + this.scanDeadlineMs) : [];
     if (typeof latest.hash === "string") {
       const at = await rpc.call<{ hash?: Hex } | null>("eth_getBlockByNumber", ["0x" + head.toString(16), false]);
       if (!at || typeof at.hash !== "string" || at.hash.toLowerCase() !== latest.hash.toLowerCase()) {

@@ -197,9 +197,12 @@ export interface SentView {
   warning?: string | null;
 }
 export interface ActivityItem {
+  lateId?: string;
   swapOut?: { amountRaw: string; symbol: string; decimals: number };
   kind: ActivityKind; txHash: string | null; userOpHash: string | null; to: string | null;
   valueWei: string; leaf: number | null; at: number; status?: SendStatus;
+  /** Why a failed or not-sent row ended that way. Shown under the Activity title. */
+  reason?: string;
   method?: string;
   tokenAmount?: string;
   unlimited?: boolean;

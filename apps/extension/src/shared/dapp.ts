@@ -147,7 +147,7 @@ export async function routeDappRequest(ctx: DappContext, origin: string, method:
   switch (method) {
     case "eth_chainId": return CHAIN_ID_HEX;
     case "net_version": return String(CHAIN_ID);
-    case "web3_clientVersion": return "QMSWallet/1.3.0";
+    case "web3_clientVersion": return "QMSWallet/1.3.1";
     case "eth_accounts": return ctx.accounts(origin);
     case "eth_coinbase": return (await ctx.accounts(origin))[0] ?? null;
     case "eth_requestAccounts": return ctx.requestAccounts(origin);

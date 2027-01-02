@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type DragEvent, type FormEvent, type React
 import type { StateView } from "../../shared/messages";
 import { isAcceptablePassword } from "../../shared/passphrase";
 import { MIN_PASSWORD_LENGTH } from "../../shared/constants";
-import { api, errorText } from "../api";
+import { api, errorText, ApiError } from "../api";
+import { restoreFailureFollowup } from "../restoreFailure";
 import { useActivityPing } from "../hooks";
 import { Icon, type IconName } from "../components/Icon";
 import { Logo } from "../components/Logo";
@@ -49,7 +50,7 @@ export function OnboardingApp() {
           {step === "create" && <Create onBack={() => setStep("welcome")} onCreated={(s) => { setState(s); setStep("backup"); }} />}
           {step === "backup" && <BackupStep state={state} onState={setState} onDone={(s) => { setState(s); setStep("done"); }} />}
           {step === "done" && <Done minutes={state.autoLockMinutes} />}
-          {step === "restore" && <Restore state={state} onBack={() => setStep(state.hasVault ? "done" : "welcome")} onRestored={(s) => { setState(s); setStep("done"); }} />}
+          {step === "restore" && <Restore state={state} onBack={() => setStep(state.hasVault ? "done" : "welcome")} onRestored={(s) => { setState(s); setStep("done"); }} onState={setState} />}
         </div>
       </main>
       <footer className="page-foot">Testnet software. Signatures are verified on-chain by your own smart account.</footer>
@@ -314,7 +315,7 @@ function Done({ minutes }: { minutes: number }) {
   );
 }
 
-function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () => void; onRestored: (s: StateView) => void }) {
+function Restore({ state, onBack, onRestored, onState }: { state: StateView; onBack: () => void; onRestored: (s: StateView) => void; onState: (s: StateView) => void }) {
   const [blob, setBlob] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [phrase, setPhrase] = useState("");
@@ -350,7 +351,13 @@ function Restore({ state, onBack, onRestored }: { state: StateView; onBack: () =
       setPhrase(""); setPass(""); setConfirm("");
       onRestored(s);
     } catch (err) {
-      setError(errorText(err));
+      let text = errorText(err);
+      try {
+        const s = await api({ type: "getState" });
+        onState(s);
+        text += restoreFailureFollowup(err instanceof ApiError ? err.code : undefined, s.locked);
+      } catch { /* background still unreachable: keep the original error */ }
+      setError(text);
       setBusy(false);
     }
   };

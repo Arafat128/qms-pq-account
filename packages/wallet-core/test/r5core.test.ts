@@ -142,7 +142,10 @@ describe("R5-1: two installs holding one key are detected and stopped before the
     await code(w.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }));
     await w.acknowledgeForeignLeaves(a.id);
     const key = STORAGE_KEYS.app("_foreign:" + a.address.slice(2).toLowerCase() + ":0");
-    await storage.set(key, (await storage.get(key))!.replace(/"ct":"./, '"ct":"A'));
+    const raw = (await storage.get(key))!;
+    const cur = raw.match(/"ct":"(.)/)?.[1] ?? "";
+    const flip = cur === "A" ? "B" : "A";
+    await storage.set(key, raw.replace(/"ct":"./, '"ct":"' + flip));
     const w2 = newWallet(storage, net, { reconcileOnUnlock: false });
     await w2.unlock(PASS);
     expect(await code(w2.buildAndSend({ accountId: a.id, to: RECIPIENT, valueWei: v() }))).toBe("FOREIGN_SIGNER");
