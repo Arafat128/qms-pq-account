@@ -542,8 +542,13 @@ async function flushDeferredActivity(): Promise<void> {
         const d = await openDeferred<DeferredActivity>(keys.privateKey, sealed);
         await withActivityWrites(async () => {
           const list = await readSealed<ActivityItem[]>(activityKey(d.id), []);
-          const exists = d.item.userOpHash && list.some((a) => a.userOpHash === d.item.userOpHash);
-          if (!exists) await core.putAppData(activityKey(d.id), JSON.stringify([d.item, ...list].slice(0, ACTIVITY_LIMIT)));
+          const idx = d.item.userOpHash ? list.findIndex((a) => a.userOpHash === d.item.userOpHash) : -1;
+          if (idx < 0) await core.putAppData(activityKey(d.id), JSON.stringify([d.item, ...list].slice(0, ACTIVITY_LIMIT)));
+          else if (list[idx]!.status === "pending" && d.item.status && d.item.status !== "pending") {
+            const next = [...list];
+            next[idx] = { ...list[idx]!, status: d.item.status, txHash: d.item.txHash ?? list[idx]!.txHash };
+            await core.putAppData(activityKey(d.id), JSON.stringify(next));
+          }
         });
         if (d.recipient) {
           const known = await knownRecipients();
@@ -571,43 +576,156 @@ async function deferActivity(publicKey: JsonWebKey, d: DeferredActivity): Promis
 async function recordActivity(accountId: string, item: ActivityItem) {
   await withActivityWrites(async () => {
     const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
-    const exists = !!(item.userOpHash && list.some((a) => a.userOpHash === item.userOpHash));
-    if (!exists) await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
+    const idx = item.userOpHash ? list.findIndex((a) => a.userOpHash === item.userOpHash) : -1;
+    if (idx < 0) await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
+    else if (list[idx]!.status === "pending" && item.status && item.status !== "pending") {
+      const next = [...list];
+      next[idx] = { ...list[idx]!, status: item.status, txHash: item.txHash ?? list[idx]!.txHash };
+      await core.putAppData(activityKey(accountId), JSON.stringify(next));
+    }
   });
 }
 
-/** Write Activity now, or seal it for the next unlock if the wallet is locked. Never drop a late landed result. */
-async function writeActivityOrDefer(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
-  if (!core.isLocked()) {
-    try { await recordActivity(accountId, item); return; } catch { /* vault may have locked during the write */ }
-  }
-  if (deferredKey) {
-    await deferActivity(deferredKey, { id: accountId, recipient, item }).catch(() => undefined);
-    return;
-  }
-  const bag = await chrome.storage.session.get("qms-late-activity") as { "qms-late-activity"?: { id: string; recipient: string | null; item: ActivityItem }[] };
-  const pending = bag["qms-late-activity"];
-  await chrome.storage.session.set({ "qms-late-activity": [...(pending ?? []), { id: accountId, recipient, item }] });
+/** Timed-out signed ops: encrypted pending Activity that survives a service-worker restart. Same scheme as deferred Activity. */
+const LATE_STORAGE = "lateActivity";
+interface LateActivity { id: string; recipient: string | null; item: ActivityItem }
+
+async function persistLateActivity(publicKey: JsonWebKey, d: LateActivity): Promise<void> {
+  const sealed = await sealDeferred(publicKey, d);
+  await withDeferred(async () => {
+    const pending = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
+    await ext.set(LATE_STORAGE, [...pending, sealed]);
+  });
 }
 
-async function flushSessionLateActivity(): Promise<void> {
+async function dropLateActivity(accountId: string, userOpHash: string | null): Promise<void> {
   if (core.isLocked()) return;
-  const bag = await chrome.storage.session.get("qms-late-activity") as { "qms-late-activity"?: { id: string; recipient: string | null; item: ActivityItem }[] };
-  const pending = bag["qms-late-activity"];
-  if (!pending?.length) return;
-  const remaining: typeof pending = [];
-  for (const row of pending) {
-    if (core.isLocked()) { remaining.push(row); continue; }
-    try {
-      await recordActivity(row.id, row.item);
-      if (row.recipient) {
-        const known = await knownRecipients();
-        if (!known.includes(row.recipient)) await core.putAppData("recipients", JSON.stringify([...known, row.recipient].slice(-500)));
+  await withDeferred(async () => {
+    if (core.isLocked()) return;
+    const pending = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
+    if (pending.length === 0) return;
+    const keys = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
+    if (!keys) return;
+    const remaining: SealedDeferred[] = [];
+    for (const sealed of pending) {
+      try {
+        const d = await openDeferred<LateActivity>(keys.privateKey, sealed);
+        const sameAccount = d.id === accountId;
+        const sameHash = !!(userOpHash && d.item.userOpHash && d.item.userOpHash.toLowerCase() === userOpHash.toLowerCase());
+        const unmatchedStub = sameAccount && !d.item.userOpHash;
+        if (sameHash || unmatchedStub) continue;
+        remaining.push(sealed);
+      } catch {
+        remaining.push(sealed);
       }
-    } catch { remaining.push(row); }
+    }
+    if (remaining.length) await ext.set(LATE_STORAGE, remaining);
+    else await ext.remove(LATE_STORAGE);
+  });
+}
+
+function leafOfNonce(nonce: bigint): number {
+  return Number((nonce >> 64n) & 0xffffffffn);
+}
+
+/** On unlock and worker start (when unlocked): match persisted late entries to pending sends and chain logs. */
+async function reconcileLateActivity(): Promise<void> {
+  if (core.isLocked()) return;
+  await withDeferred(async () => {
+    if (core.isLocked()) return;
+    const pending = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
+    if (pending.length === 0) return;
+    const keys = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
+    if (!keys) return;
+    const remaining: SealedDeferred[] = [];
+    for (const sealed of pending) {
+      if (core.isLocked()) { remaining.push(sealed); continue; }
+      try {
+        const d = await openDeferred<LateActivity>(keys.privateKey, sealed);
+        const resolved = await resolveLateActivity(d);
+        if (!resolved) { remaining.push(sealed); continue; }
+        await recordActivity(d.id, resolved.item);
+        if (resolved.item.status && resolved.item.status !== "pending") {
+          if (d.recipient && resolved.item.status === "included") {
+            const known = await knownRecipients();
+            if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
+          }
+          continue;
+        }
+        const updated = await sealDeferred(keys.publicKey, { ...d, item: resolved.item });
+        remaining.push(updated);
+      } catch {
+        remaining.push(sealed);
+      }
+    }
+    if (remaining.length) await ext.set(LATE_STORAGE, remaining);
+    else await ext.remove(LATE_STORAGE);
+  });
+}
+
+async function resolveLateActivity(d: LateActivity): Promise<{ item: ActivityItem } | null> {
+  if (core.isLocked()) return null;
+  const address = core.getAddress(d.id);
+  let sendsFailed = false;
+  const sends = await core.pendingSends(d.id).catch(() => { sendsFailed = true; return []; });
+  let landedFailed = false;
+  const landed = await watchChain.readLandedUserOps(address).catch(() => { landedFailed = true; return [] as LandedUserOp[]; });
+  const list = await readSealed<ActivityItem[]>(activityKey(d.id), []);
+  const knownHashes = new Set(list.map((a) => a.userOpHash?.toLowerCase()).filter((h): h is string => !!h));
+
+  let item = { ...d.item };
+  if (!item.userOpHash) {
+    const unmatchedSend = sends.find((p) => !knownHashes.has(p.userOpHash.toLowerCase()));
+    if (unmatchedSend) item = { ...item, userOpHash: unmatchedSend.userOpHash, leaf: unmatchedSend.leaf, status: "pending" };
+    else {
+      const unmatchedLanded = landed.find((l) => !knownHashes.has(l.userOpHash.toLowerCase()));
+      if (unmatchedLanded) item = { ...item, userOpHash: unmatchedLanded.userOpHash, leaf: leafOfNonce(unmatchedLanded.nonce), status: unmatchedLanded.success ? "included" : "reverted" };
+      else {
+        const already = list.find((a) => a.kind === item.kind && a.userOpHash && a.at >= item.at - 5_000 && (item.to == null || a.to === item.to) && a.valueWei === item.valueWei);
+        if (already) item = { ...item, ...already };
+      }
+    }
   }
-  if (remaining.length) await chrome.storage.session.set({ "qms-late-activity": remaining });
-  else await chrome.storage.session.remove("qms-late-activity");
+
+  const hash = item.userOpHash?.toLowerCase() ?? null;
+  if (hash) {
+    const still = sends.find((p) => p.userOpHash.toLowerCase() === hash);
+    if (still) return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "pending" } };
+    const hit = landed.find((l) => l.userOpHash.toLowerCase() === hash);
+    if (hit) return { item: { ...item, userOpHash: hit.userOpHash, leaf: item.leaf ?? leafOfNonce(hit.nonce), status: hit.success ? "included" : "reverted" } };
+    if (item.leaf != null) {
+      const byLeaf = landed.find((l) => leafOfNonce(l.nonce) === item.leaf);
+      if (byLeaf) return { item: { ...item, userOpHash: byLeaf.userOpHash, leaf: item.leaf, status: byLeaf.success ? "included" : "reverted" } };
+    }
+    const existing = list.find((a) => a.userOpHash?.toLowerCase() === hash);
+    if (existing?.status && existing.status !== "pending") return { item: { ...item, ...existing } };
+    if (sendsFailed || landedFailed) return { item: { ...item, status: "pending" } };
+    return { item: { ...item, status: "reverted" } };
+  }
+  return { item: { ...item, status: item.status ?? "pending" } };
+}
+
+/** Write Activity now, or seal it for the next unlock if the wallet is locked. Never store transaction details in plaintext. */
+async function writeActivityOrDefer(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
+  if (!core.isLocked()) {
+    try {
+      await recordActivity(accountId, item);
+      await dropLateActivity(accountId, item.userOpHash).catch(() => undefined);
+      return;
+    } catch { /* vault may have locked during the write */ }
+  }
+  let key = deferredKey;
+  if (!key && !core.isLocked()) key = await deferredPublicKey().catch(() => null);
+  if (!key) return;
+  await deferActivity(key, { id: accountId, recipient, item }).catch(() => undefined);
+}
+
+async function persistTimeoutActivity(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
+  let key = deferredKey;
+  if (!key && !core.isLocked()) key = await deferredPublicKey().catch(() => null);
+  if (!key) return;
+  const pendingItem: ActivityItem = { ...item, status: "pending", userOpHash: item.userOpHash ?? null, txHash: item.txHash ?? null };
+  await persistLateActivity(key, { id: accountId, recipient, item: pendingItem }).catch(() => undefined);
 }
 
 function watchLateResult(e: unknown, write: (lateRes: any) => Promise<void>): void {
@@ -620,6 +738,11 @@ function watchLateResult(e: unknown, write: (lateRes: any) => Promise<void>): vo
       if (lastSend) return write({ lastSend });
     },
   ).catch(() => undefined);
+}
+
+async function watchTimedOut(e: unknown, persist: () => Promise<void>, write: (lateRes: any) => Promise<void>): Promise<void> {
+  if (e instanceof UserError && e.code === "TIMEOUT") await persist().catch(() => undefined);
+  watchLateResult(e, write);
 }
 
 function rotationActivityItem(r: { phase: string; txHash?: string | null; userOpHash?: string | null; send?: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number } }): ActivityItem | null {
@@ -975,7 +1098,7 @@ const handlers: Handlers = {
       }
       await ext.remove("unlockGuard");
       await flushDeferredActivity().catch(() => undefined);
-      await flushSessionLateActivity().catch(() => undefined);
+      await reconcileLateActivity().catch(() => undefined);
     }, "unlocking the wallet");
     touch();
     lastReconcile = null;
@@ -1024,18 +1147,40 @@ const handlers: Handlers = {
   async migrateStep({ assetId }) {
     requireUnlocked();
     const id = await activeAccountId();
-    const deferredKey = await deferredPublicKey().catch(() => null);
-    const recordMigration = async (plan: { lastSend?: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number }; fromAddress?: string }) => {
+    const deferredKey = await deferredPublicKey();
+    const planHint = await core.planMigration(id).catch(() => null);
+    const recordMigration = async (plan: { lastSend?: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number }; fromAddress?: string; toAddress?: string | null; toId?: string | null; assets?: { id: string; kind: string; amountWei: string; token?: string; symbol: string }[] }) => {
       const sent = plan?.lastSend;
       if (!sent) return;
-      await writeActivityOrDefer(id, { kind: "send", method: "Move to v2.4", classified: true, status: sent.status, txHash: sent.txHash ?? null, userOpHash: sent.userOpHash, to: plan.fromAddress ?? null, valueWei: "0", leaf: sent.leaf, at: Date.now() }, deferredKey);
+      const asset = plan.assets?.find((a) => a.id === assetId);
+      const deploy = asset?.kind === "deploy" && !!plan.toId;
+      const token = asset?.kind === "token";
+      await writeActivityOrDefer(deploy ? plan.toId! : id, {
+        kind: token ? "transfer" : "send", method: "Move to v2.4", classified: true, status: sent.status,
+        txHash: sent.txHash ?? null, userOpHash: sent.userOpHash,
+        to: (deploy ? plan.fromAddress : plan.toAddress) ?? null,
+        valueWei: asset && (asset.kind === "seed" || asset.kind === "native") ? asset.amountWei : "0",
+        ...(token ? {
+          token: asset!.token ?? null, tokenAmount: asset!.amountWei, symbol: asset!.symbol,
+          decimals: [...DEFAULT_TOKENS, ...detectedMeta.values()].find((t: any) => !!asset!.token && String(t.address).toLowerCase() === asset!.token!.toLowerCase())?.decimals ?? null
+        } : {}),
+        leaf: sent.leaf, at: Date.now()
+      }, deferredKey);
     };
     try {
       const plan = await exclusive(() => core.migrateStep(id, assetId, { confirm: true }), "a migration step");
       await recordMigration(plan).catch(() => undefined);
       return plan;
     } catch (e) {
-      watchLateResult(e, recordMigration);
+      const asset = planHint?.assets.find((a) => a.id === assetId);
+      const deploy = asset?.kind === "deploy" && !!planHint?.toId;
+      const pendingItem: ActivityItem = {
+        kind: asset?.kind === "token" ? "transfer" : "send", method: "Move to v2.4", classified: true, status: "pending",
+        txHash: null, userOpHash: null, to: (deploy ? planHint?.fromAddress : planHint?.toAddress) ?? null,
+        valueWei: asset && (asset.kind === "seed" || asset.kind === "native") ? asset.amountWei : "0",
+        leaf: null, at: Date.now(),
+      };
+      await watchTimedOut(e, () => persistTimeoutActivity(deploy ? planHint!.toId! : id, pendingItem, deferredKey), recordMigration);
       throw e;
     }
   },
@@ -1051,7 +1196,7 @@ const handlers: Handlers = {
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
     const wei = parseDailyLimit(dailyLimit)!;
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { txHash?: string | null; userOpHash: string; leaf: number; status: ActivityItem["status"] }): ActivityItem =>
       ({ kind: "daily-limit", method: "Update daily limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.isLocked() ? null : core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     try {
@@ -1059,7 +1204,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "daily-limit", method: "Update daily limit", classified: true, txHash: null, userOpHash: null, to: core.isLocked() ? null : core.getAddress(id), valueWei: "0", leaf: null, at: Date.now(), status: "pending" }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1068,7 +1213,7 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { txHash?: string | null; userOpHash: string; leaf: number; status: ActivityItem["status"] }): ActivityItem =>
       ({ kind: "daily-limit", method: "Cancel limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.isLocked() ? null : core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     try {
@@ -1076,7 +1221,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "daily-limit", method: "Cancel limit increase", classified: true, txHash: null, userOpHash: null, to: core.isLocked() ? null : core.getAddress(id), valueWei: "0", leaf: null, at: Date.now(), status: "pending" }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1117,7 +1262,7 @@ const handlers: Handlers = {
     await requireTokenCaps(core.getAddress(id));
     const raw = parseTokenAmount(limit, await tokenDecimals(token));
     if (raw === null) throw new UserError("BAD_LIMIT", "Enter a token limit of 0 or more, with no more decimals than the token uses");
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { txHash?: string | null; userOpHash: string; leaf: number; status: ActivityItem["status"] }): ActivityItem =>
       ({ kind: "daily-limit", method: "Update token limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     try {
@@ -1125,7 +1270,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return sentView(res);
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "daily-limit", method: "Update token limit", classified: true, txHash: null, userOpHash: null, to: token, valueWei: "0", leaf: null, at: Date.now(), status: "pending" }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1134,7 +1279,7 @@ const handlers: Handlers = {
     const token = await policyToken(requestedToken);
     const id = await activeAccountId();
     await requireTokenCaps(core.getAddress(id));
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { txHash?: string | null; userOpHash: string; leaf: number; status: ActivityItem["status"] }): ActivityItem =>
       ({ kind: "daily-limit", method: "Cancel token limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     try {
@@ -1142,7 +1287,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return sentView(res);
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "daily-limit", method: "Cancel token limit increase", classified: true, txHash: null, userOpHash: null, to: token, valueWei: "0", leaf: null, at: Date.now(), status: "pending" }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1161,7 +1306,7 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the allowlist");
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { txHash?: string | null; userOpHash: string; leaf: number; status: ActivityItem["status"] }): ActivityItem =>
       ({ kind: "daily-limit", method: allowed ? "Add to allowlist" : "Remove from allowlist", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: target, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     try {
@@ -1169,7 +1314,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return sentView(res);
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "daily-limit", method: allowed ? "Add to allowlist" : "Remove from allowlist", classified: true, txHash: null, userOpHash: null, to: target, valueWei: "0", leaf: null, at: Date.now(), status: "pending" }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1587,7 +1732,7 @@ const handlers: Handlers = {
       if (review.fundsProblem === "unavailable") throw new UserError("FUNDS_UNAVAILABLE", "Balance unavailable. Couldn't read this account's balance from the network, so nothing was signed. Try again.");
       throw new UserError("INSUFFICIENT_FUNDS", "Not enough QMS to cover the amount, the maximum network fee and any sends still pending");
     }
-    let deferredKey: JsonWebKey | null = null;
+    let deferredKey: JsonWebKey | null = await deferredPublicKey();
     let res;
     try { touch(); res = await exclusive(async () => {
       if (review.tokenCheck) {
@@ -1597,16 +1742,17 @@ const handlers: Handlers = {
         if (balance === null) throw new UserError("TOKEN_BLOCKED", "Couldn't read this account's " + tc.symbol + " balance from the network, so nothing was signed. Try again.");
         if (BigInt(balance) < tc.amount) throw new UserError("TOKEN_BLOCKED", "Not enough " + tc.symbol + " in this account for this amount. Nothing was signed. Review the transaction again.");
       }
-      deferredKey = await deferredPublicKey().catch(() => null);
+      deferredKey = await deferredPublicKey();
       // E-05: sign only at or below the fee the user reviewed; a higher price refuses with FEE_CHANGED.
       return core.buildAndSend({ ...review.params, maxFeePerGasWei: review.maxFeePerGasWei, maxPriorityFeePerGasWei: review.maxPriorityFeePerGasWei });
     }, "sending a transaction"); }
     catch (e) {
-      watchLateResult(e, async (lateRes) => {
+      const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: [...DEFAULT_TOKENS] });
+      const pendingItem: ActivityItem = { ...cls, classified: true, status: "pending", txHash: null, userOpHash: null, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: null, at: Date.now() };
+      const to = (review.recipient ?? review.params.to).toLowerCase();
+      await watchTimedOut(e, () => persistTimeoutActivity(id, pendingItem, deferredKey, to), async (lateRes) => {
         if (!lateRes?.userOpHash) return;
-        const cls = classifyCalldata({ to: review.params.to, valueWei: review.params.valueWei, data: review.params.data, tokens: [...DEFAULT_TOKENS] });
         const item: ActivityItem = { ...cls, classified: true, status: lateRes.status, txHash: lateRes.txHash ?? null, userOpHash: lateRes.userOpHash, to: review.params.to, valueWei: review.params.valueWei.toString(), leaf: lateRes.leaf, at: Date.now() };
-        const to = (review.recipient ?? review.params.to).toLowerCase();
         await writeActivityOrDefer(id, item, deferredKey, lateRes.status === "included" ? to : null);
       });
       if (e instanceof UserError && e.code === "TIMEOUT") {
@@ -1644,6 +1790,7 @@ const handlers: Handlers = {
 
   async getActivity() {
     const id = await activeAccountId();
+    await reconcileLateActivity().catch(() => undefined);
     const own = await readSealed<ActivityItem[]>(activityKey(id), []);
     const incoming = await readSealed<IncomingState>(incomingKey(id), emptyIncoming());
     // Scan in the background; this reply returns what is already saved, so opening Activity never waits on the RPC.
@@ -1777,7 +1924,7 @@ const handlers: Handlers = {
     if (!(await getMeta()).backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before rotating keys");
     const status = await core.getAccountStatus(id);
     if (!status.deployed) throw new UserError("NOT_DEPLOYED", "Make your first send to deploy this account, then rotate its key.");
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     let r;
     try {
       r = await exclusive(async () => {
@@ -1785,7 +1932,7 @@ const handlers: Handlers = {
         return core.executeRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {});
       }, "rotating a key");
     } catch (e) {
-      watchLateResult(e, async (lateR) => { const item = lateR ? rotationActivityItem(lateR) : null; if (item) await writeActivityOrDefer(id, item, deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "rotation-proposed", status: "pending", txHash: null, userOpHash: null, to: null, valueWei: "0", leaf: null, at: Date.now() }, deferredKey), async (lateR) => { const item = lateR ? rotationActivityItem(lateR) : null; if (item) await writeActivityOrDefer(id, item, deferredKey); });
       // B-08: with nothing pending, the only key slots a proposal can use are the 8 proposal slots.
       if (e instanceof CoreError && e.code === "KEYS_EXHAUSTED" && status.rotation.phase === "not-proposed") throw new UserError("PROPOSE_BLOCKED", PROPOSE_BLOCKED_TEXT);
       throw e;
@@ -1827,7 +1974,7 @@ const handlers: Handlers = {
 
   async cancelRotation({ allowNewLeaf }: { allowNewLeaf?: true } = {}) {
     const id = await activeAccountId();
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number }): ActivityItem =>
       ({ kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     try {
@@ -1836,7 +1983,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(id, itemOf(res), deferredKey);
       return cancelOutcome(id, res);
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(id, { kind: "rotation-cancelled", status: "pending", txHash: null, userOpHash: null, to: null, valueWei: "0", leaf: null, at: Date.now() }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(id, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -1869,7 +2016,7 @@ const handlers: Handlers = {
   async cancelRotationFor({ accountId }) {
     requireUnlocked();
     if (!core.listAccounts().some((a) => a.id === accountId)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
-    const deferredKey = await deferredPublicKey().catch(() => null);
+    const deferredKey = await deferredPublicKey();
     const itemOf = (res: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number }): ActivityItem =>
       ({ kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     try {
@@ -1878,7 +2025,7 @@ const handlers: Handlers = {
       await writeActivityOrDefer(accountId, itemOf(res), deferredKey);
       return cancelOutcome(accountId, res);
     } catch (e) {
-      watchLateResult(e, async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(accountId, itemOf(lateRes), deferredKey); });
+      await watchTimedOut(e, () => persistTimeoutActivity(accountId, { kind: "rotation-cancelled", status: "pending", txHash: null, userOpHash: null, to: null, valueWei: "0", leaf: null, at: Date.now() }, deferredKey), async (lateRes) => { if (lateRes?.userOpHash) await writeActivityOrDefer(accountId, itemOf(lateRes), deferredKey); });
       throw e;
     }
   },
@@ -2322,11 +2469,12 @@ async function onWake() {
   void wc.keepAlive();
   const snap = await readSnapshot().catch(() => null);
   if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
+  if (!core.isLocked()) await reconcileLateActivity().catch(() => undefined);
 }
 void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
 // Browser start: alarms may not survive a restart, so re-arm, and check right away from the restart copy (locked).
-chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); });
+chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); if (!core.isLocked()) void reconcileLateActivity(); });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === WATCH_ALARM) void runWatch();
   // Runs only while unlocked; never counts as activity for the auto-lock.
