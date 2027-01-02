@@ -734,20 +734,23 @@ async function reconcileLateActivity(): Promise<void> {
   const { keys, entries } = snapshot;
   const links = entries.flatMap((e) => e.d?.linkOnly ? [e.d] : []);
   const remaining: SealedDeferred[] = [];
+  const owners = new Map<SealedDeferred, (typeof entries)[number]>();
+  const completed = new Set<(typeof entries)[number]>();
   for (const entry of entries) {
+    const keep = (sealed: SealedDeferred) => { keep(sealed); owners.set(sealed, entry); };
     const d = entry.d;
-    if (!d) { remaining.push(entry.sealed); continue; }
+    if (!d) { keep(entry.sealed); continue; }
     if (d.linkOnly) continue;
     const link = links.filter((l) => l.id === d.id && l.item.lateId && l.item.lateId === d.item.lateId).at(-1);
     const current: LateActivity = link ? { ...d, item: { ...d.item, userOpHash: link.item.userOpHash, leaf: link.item.leaf } } : d;
     if (core.isLocked()) {
-      remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+      keep(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
       continue;
     }
     try {
       const resolved = await resolveLateActivity(current);
       if (!resolved) {
-        remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+        keep(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
         continue;
       }
       await recordActivity(d.id, resolved.item);
@@ -756,18 +759,39 @@ async function reconcileLateActivity(): Promise<void> {
           const known = await knownRecipients();
           if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
         }
+        completed.add(entry);
         continue;
       }
-      remaining.push(await sealDeferred(keys.publicKey, { ...current, item: resolved.item }));
+      keep(await sealDeferred(keys.publicKey, { ...current, item: resolved.item }));
     } catch {
-      remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+      keep(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
     }
   }
   if (entries.some((e) => !e.d)) {
-    for (const e of entries) if (e.d?.linkOnly) remaining.push(e.sealed);
+    for (const e of entries) if (e.d?.linkOnly) { remaining.push(e.sealed); owners.set(e.sealed, e); }
   }
   await withDeferred(async () => {
-    if (remaining.length) await ext.set(LATE_STORAGE, remaining);
+    // Reconciliation awaits chain reads. Keep writes made meanwhile, and do not restore entries removed meanwhile.
+    const id = (sealed: SealedDeferred) => JSON.stringify(sealed.iv) + ":" + JSON.stringify(sealed.data);
+    const latest = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
+    const original = new Set(entries.map((e) => id(e.sealed)));
+    const present = new Set(latest.map(id));
+    const next = remaining.filter((sealed) => {
+      const owner = owners.get(sealed);
+      return !owner || present.has(id(owner.sealed));
+    });
+    for (const sealed of latest) {
+      if (original.has(id(sealed))) continue;
+      if (completed.size) {
+        try {
+          const added = await openDeferred<LateActivity>(keys.privateKey, sealed);
+          const done = [...completed].some((e) => e.d && added.linkOnly && added.id === e.d.id && !!added.item.lateId && added.item.lateId === e.d.item.lateId);
+          if (done) continue;
+        } catch { /* keep a record this vault cannot open */ }
+      }
+      next.push(sealed);
+    }
+    if (next.length) await ext.set(LATE_STORAGE, next);
     else await ext.remove(LATE_STORAGE);
   });
 }
