@@ -37,6 +37,7 @@ import { createWcAnswerStore } from "./wcAnswers";
 import { WC_ALARM } from "../shared/wcPolicy";
 import { DAPP_PORT, type SiteGrant } from "../shared/dapp";
 import { createWatchChain, withLeaves } from "../core/watchChain";
+import { DeadlineError, deadlines, withDeadline } from "./deadlines";
 import { readSignedLeaves } from "./signedLeaves";
 import {
   acknowledgeBurn, alertKey, chainKeyIdMissing, evaluateAccount, isForeignPending, isHalfPending, evaluateLocked, formatDuration, noteFailure, timeLeft,
@@ -155,11 +156,73 @@ const ready = (async () => {
 })();
 
 // Serialises every state-changing core call (the core also locks per account and per key).
+// Waiting and running are both bounded: a stalled send, watch, lock or RPC cannot pin restore forever.
 let queue: Promise<unknown> = Promise.resolve();
-function exclusive<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => undefined);
-  return run;
+let busyLabel: string | null = null;
+
+function busyMessage(): string {
+  return "The wallet is busy with " + (busyLabel ?? "another wallet operation") + ". Nothing was changed. Try again when that finishes.";
+}
+
+function exclusive<T>(fn: () => Promise<T>, label = "another wallet operation", opts: { waitMs?: number; runMs?: number } = {}): Promise<T> {
+  const runMs = opts.runMs ?? deadlines.exclusiveOpMs;
+  let started = false;
+  let cancelled = false;
+  let releaseHold: () => void = () => undefined;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+
+  const mine = queue.then(async () => {
+    if (cancelled) {
+      releaseHold();
+      throw new UserError("BUSY", busyMessage());
+    }
+    started = true;
+    busyLabel = label;
+    const work = Promise.resolve().then(fn);
+    try {
+      return await withDeadline(work, runMs, label);
+    } catch (e) {
+      if (e instanceof DeadlineError) throw new UserError("TIMEOUT", label + " timed out. Check the wallet state before retrying.");
+      throw e;
+    } finally {
+      void work.then(() => { if (busyLabel === label) busyLabel = null; releaseHold(); }, () => { if (busyLabel === label) busyLabel = null; releaseHold(); });
+    }
+  }, async () => {
+    if (cancelled) {
+      releaseHold();
+      throw new UserError("BUSY", busyMessage());
+    }
+    started = true;
+    busyLabel = label;
+    const work = Promise.resolve().then(fn);
+    try {
+      return await withDeadline(work, runMs, label);
+    } catch (e) {
+      if (e instanceof DeadlineError) throw new UserError("TIMEOUT", label + " timed out. Check the wallet state before retrying.");
+      throw e;
+    } finally {
+      void work.then(() => { if (busyLabel === label) busyLabel = null; releaseHold(); }, () => { if (busyLabel === label) busyLabel = null; releaseHold(); });
+    }
+  });
+
+  // Next waiter starts only after this op's work settles, even if the caller already got a timeout.
+  queue = mine.then(() => hold, () => hold);
+
+  if (opts.waitMs == null) return mine;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!started && !settled) {
+        cancelled = true;
+        settled = true;
+        reject(new UserError("BUSY", busyMessage()));
+      }
+    }, opts.waitMs);
+    mine.then(
+      (v) => { clearTimeout(timer); if (!settled) { settled = true; resolve(v); } },
+      (e) => { clearTimeout(timer); if (!settled) { settled = true; reject(e); } },
+    );
+  });
 }
 
 // ---- auto-lock ---------------------------------------------------------------
@@ -663,7 +726,7 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipi
   }
   const [balance, quote, contract] = await Promise.all([
     chain.getBalance(from).catch(() => null),
-    exclusive(() => core.estimate(params)).catch((e: unknown) => {
+    exclusive(() => core.estimate(params), "estimating a send").catch((e: unknown) => {
       if (onBundlerEstimateError && e instanceof CoreError && e.code === "BUNDLER") return onBundlerEstimateError(e);
       throw e;
     }),
@@ -681,7 +744,7 @@ async function reviewCall(to: string, valueWei: bigint | null, data: Hex, recipi
   const pendingHeldWei = quote.prefund.ok
     ? quote.prefund.pendingPrefundWei + quote.prefund.pendingValueWei
     : fundsProblem === "insufficient"
-      ? await exclusive(() => core.pendingSends(id)).then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
+      ? await exclusive(() => core.pendingSends(id), "reading pending sends").then((l) => l.reduce((s, p) => s + p.prefundWei + p.valueWei, 0n), () => 0n)
       : 0n;
   // The ERC-20 spender / recipient inside approve/transfer calldata gets the same look-alike check as tx.to.
   // E-01: every party in a decoded token call (spender, recipient, and the holder in transferFrom) gets the look-alike check.
@@ -816,7 +879,7 @@ const handlers: Handlers = {
       await core.createVault(password);
       touch();
       await core.createAccount(FIRST_ACCOUNT_LABEL);
-    });
+    }, "creating a wallet");
     await afterVaultReady({});
     return stateView();
   },
@@ -840,7 +903,7 @@ const handlers: Handlers = {
       }
       await ext.remove("unlockGuard");
       await flushDeferredActivity().catch(() => undefined);
-    });
+    }, "unlocking the wallet");
     touch();
     lastReconcile = null;
     prewarm();
@@ -866,7 +929,7 @@ const handlers: Handlers = {
     requireUnlocked();
     if (core.listAccounts().length >= MAX_ACCOUNTS) throw new UserError("TOO_MANY_ACCOUNTS", `You can have up to ${MAX_ACCOUNTS} accounts`);
     const limit = parseDailyLimit(dailyLimit);
-    const a = await exclusive(() => core.createAccount(label.trim(), limit === undefined ? {} : { dailyLimitWei: limit }));
+    const a = await exclusive(() => core.createAccount(label.trim(), limit === undefined ? {} : { dailyLimitWei: limit }), "creating an account");
     await patchMeta({ activeAccountId: a.id });
     return { id: a.id, label: a.label, address: a.address, active: true };
   },
@@ -882,18 +945,18 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const plan = await core.planMigration(id);
     if (!plan.toId && !plan.reuseCandidate && core.listAccounts().length >= MAX_ACCOUNTS) throw new UserError("TOO_MANY_ACCOUNTS", `You can have up to ${MAX_ACCOUNTS} accounts`);
-    return exclusive(() => core.startMigration(id, { confirm: true, confirmReuse: req.confirmReuse === true }));
+    return exclusive(() => core.startMigration(id, { confirm: true, confirmReuse: req.confirmReuse === true }), "starting a migration");
   },
 
   async migrateStep({ assetId }) {
     requireUnlocked();
     const id = await activeAccountId();
-    return exclusive(() => core.migrateStep(id, assetId, { confirm: true }));
+    return exclusive(() => core.migrateStep(id, assetId, { confirm: true }), "a migration step");
   },
 
   async renameAccount({ id, label }) {
     requireUnlocked();
-    await exclusive(() => core.renameAccount(id, label.trim()));
+    await exclusive(() => core.renameAccount(id, label.trim()), "renaming an account");
     return null;
   },
 
@@ -902,7 +965,7 @@ const handlers: Handlers = {
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
     const wei = parseDailyLimit(dailyLimit)!;
-    const res = await exclusive(() => core.setDailyLimit(id, wei));
+    const res = await exclusive(() => core.setDailyLimit(id, wei), "updating the daily limit");
     await recordActivity(id, { kind: "daily-limit", method: "Update daily limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
@@ -911,7 +974,7 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the daily limit");
-    const res = await exclusive(() => core.cancelDailyLimitIncrease(id));
+    const res = await exclusive(() => core.cancelDailyLimitIncrease(id), "cancelling a daily-limit increase");
     await recordActivity(id, { kind: "daily-limit", method: "Cancel limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: core.getAddress(id), valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return { txHash: res.txHash ?? null, userOpHash: res.userOpHash, leaf: res.leaf, deployedAccount: res.deployedAccount, status: res.status, warning: res.warning };
   },
@@ -952,7 +1015,7 @@ const handlers: Handlers = {
     await requireTokenCaps(core.getAddress(id));
     const raw = parseTokenAmount(limit, await tokenDecimals(token));
     if (raw === null) throw new UserError("BAD_LIMIT", "Enter a token limit of 0 or more, with no more decimals than the token uses");
-    const res = await exclusive(() => core.setTokenDailyLimit(id, token, raw));
+    const res = await exclusive(() => core.setTokenDailyLimit(id, token, raw), "updating a token limit");
     await recordActivity(id, { kind: "daily-limit", method: "Update token limit", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return sentView(res);
   },
@@ -961,7 +1024,7 @@ const handlers: Handlers = {
     const token = await policyToken(requestedToken);
     const id = await activeAccountId();
     await requireTokenCaps(core.getAddress(id));
-    const res = await exclusive(() => core.cancelTokenDailyLimitIncrease(id, token));
+    const res = await exclusive(() => core.cancelTokenDailyLimitIncrease(id, token), "cancelling a token-limit increase");
     await recordActivity(id, { kind: "daily-limit", method: "Cancel token limit increase", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: token, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return sentView(res);
   },
@@ -980,7 +1043,7 @@ const handlers: Handlers = {
     const id = await activeAccountId();
     const meta = await getMeta();
     if (!meta.backupDone) throw new UserError("BACKUP_REQUIRED", "Back up your wallet before changing the allowlist");
-    const res = await exclusive(() => core.setAllowlisted(id, target, allowed));
+    const res = await exclusive(() => core.setAllowlisted(id, target, allowed), "updating the allowlist");
     await recordActivity(id, { kind: "daily-limit", method: allowed ? "Add to allowlist" : "Remove from allowlist", classified: true, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: target, valueWei: "0", leaf: res.leaf, at: Date.now(), status: res.status });
     return sentView(res);
   },
@@ -1411,7 +1474,7 @@ const handlers: Handlers = {
       deferredKey = await deferredPublicKey().catch(() => null);
       // E-05: sign only at or below the fee the user reviewed; a higher price refuses with FEE_CHANGED.
       return core.buildAndSend({ ...review.params, maxFeePerGasWei: review.maxFeePerGasWei, maxPriorityFeePerGasWei: review.maxPriorityFeePerGasWei });
-    }); }
+    }, "sending a transaction"); }
     catch (e) {
       // The send failed before anything was signed: the same review can be sent again while it is still valid.
       if (!core.isLocked() && isNothingSigned(e) && Date.now() <= review.expiresAt && !reviews.has(reviewId)) {
@@ -1457,7 +1520,7 @@ const handlers: Handlers = {
   async exportBackup() {
     requireUnlocked();
     if (!(await core.hasRecoveryPhrase())) throw new UserError("NO_RECOVERY_PHRASE", "Create your 12-word recovery phrase first");
-    const blob = await exclusive(() => core.exportBackup());
+    const blob = await exclusive(() => core.exportBackup(), "exporting a backup");
     touch();
     const stamp = new Date().toISOString().slice(0, 10);
     return { blob, filename: `pq-wallet-backup-${stamp}.json` };
@@ -1491,7 +1554,7 @@ const handlers: Handlers = {
       }
       await ext.remove("unlockGuard");
       return w;
-    });
+    }, "revealing the recovery phrase");
     touch();
     return { words: words.split(" ") };
   },
@@ -1515,9 +1578,10 @@ const handlers: Handlers = {
     let res: Awaited<ReturnType<WalletCore["importBackup"]>>;
     try {
       if (!hasVault && (password === undefined || !isAcceptablePassword(password))) throw new UserError("WEAK_PASSPHRASE", "Choose a stronger password for this device");
-      res = await exclusive(() => core.importBackup(blob, phrase, hasVault ? {} : { password }));
+      res = await exclusive(() => core.importBackup(blob, phrase, hasVault ? {} : { password }), "adding a backup", { waitMs: deadlines.importQueueWaitMs, runMs: deadlines.restoreMs });
     } catch (e) {
       if (e instanceof CoreError && (e.code === "BAD_BACKUP" || e.code === "BAD_PASSPHRASE")) throw new UserError("BAD_BACKUP", "Wrong recovery phrase, or this isn't a valid wallet backup");
+      if (e instanceof UserError && e.code === "TIMEOUT") throw new UserError("TIMEOUT", "Adding a backup timed out. Check the account list: the backup may already have been added. If the wallet is locked, unlock it and try again.");
       throw e;
     }
     reviews.clear();
@@ -1540,7 +1604,7 @@ const handlers: Handlers = {
   async recoverPendingLedger() {
     requireUnlocked();
     const id = await activeAccountId();
-    const r = await exclusive(() => core.recoverPendingLedger(id));
+    const r = await exclusive(() => core.recoverPendingLedger(id), "recovering pending sends");
     touch();
     return { rebuilt: r.rebuilt, held: r.held, cleared: r.cleared };
   },
@@ -1548,7 +1612,7 @@ const handlers: Handlers = {
   async recoverLeafState() {
     requireUnlocked();
     const id = await activeAccountId();
-    const r = await exclusive(() => core.recoverLeafState(id));
+    const r = await exclusive(() => core.recoverLeafState(id), "recovering key records");
     const out = {
       skippedLeaves: r.keys.reduce((n, k) => n + k.skippedLeaves, 0),
       blockedProposeLeaves: [...new Set(r.keys.flatMap((k) => k.blockedProposeLeaves))].sort((a, b) => a - b),
@@ -1580,7 +1644,7 @@ const handlers: Handlers = {
     const r = await exclusive(async () => {
       await core.planRotation(id);
       return core.executeRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {});
-    }).catch((e) => {
+    }, "rotating a key").catch((e) => {
       // B-08: with nothing pending, the only key slots a proposal can use are the 8 proposal slots.
       if (e instanceof CoreError && e.code === "KEYS_EXHAUSTED" && status.rotation.phase === "not-proposed") throw new UserError("PROPOSE_BLOCKED", PROPOSE_BLOCKED_TEXT);
       throw e;
@@ -1622,7 +1686,7 @@ const handlers: Handlers = {
 
   async cancelRotation({ allowNewLeaf }: { allowNewLeaf?: true } = {}) {
     const id = await activeAccountId();
-    const res = await exclusive(() => core.cancelRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {}));
+    const res = await exclusive(() => core.cancelRotation(id, allowNewLeaf ? { allowNewLeaf: true } : {}), "cancelling a rotation");
     touch();
     await recordActivity(id, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     return cancelOutcome(id, res);
@@ -1647,7 +1711,7 @@ const handlers: Handlers = {
       await core.putAppData("watch", JSON.stringify(drop(await readSealed<WatchState>("watch", {}))));
       const snap = await readSnapshot();
       if (snap) { drop(snap.state); await writeSnapshot(snap); }
-    });
+    }, "dismissing a security alert");
     await clearWatchNotification(accountId, kind);
     return securityAlertsView();
   },
@@ -1656,7 +1720,7 @@ const handlers: Handlers = {
   async cancelRotationFor({ accountId }) {
     requireUnlocked();
     if (!core.listAccounts().some((a) => a.id === accountId)) throw new UserError("UNKNOWN_ACCOUNT", "Account not found");
-    const res = await exclusive(() => core.cancelRotation(accountId));
+    const res = await exclusive(() => core.cancelRotation(accountId), "cancelling a rotation");
     touch();
     await recordActivity(accountId, { kind: "rotation-cancelled", status: res.status, txHash: res.txHash ?? null, userOpHash: res.userOpHash, to: null, valueWei: "0", leaf: res.leaf, at: Date.now() });
     return cancelOutcome(accountId, res);
@@ -1669,7 +1733,7 @@ const handlers: Handlers = {
   async getPendingSends() {
     requireUnlocked();
     const id = await activeAccountId();
-    const list = await exclusive(() => core.pendingSends(id));
+    const list = await exclusive(() => core.pendingSends(id), "reading pending sends");
     return { items: list.map((p) => ({ userOpHash: p.userOpHash, leaf: p.leaf, prefundWei: p.prefundWei.toString(), valueWei: p.valueWei.toString(), since: p.since })), lastCheck: pendingCheckView(id) };
   },
 
@@ -1693,7 +1757,7 @@ const handlers: Handlers = {
       const want = [...leaves].sort((x, y) => x - y);
       if (now.length !== want.length || now.some((q, i) => q !== want[i])) throw new UserError("ALERT_CHANGED", "The list of unexplained key uses changed. Review it again before confirming.");
       return core.acknowledgeForeignLeaves(id, want);
-    });
+    }, "acknowledging foreign key uses");
     touch();
     void runWatch([id]);
     return { cleared };
@@ -1703,7 +1767,7 @@ const handlers: Handlers = {
   async releasePendingSends() {
     requireUnlocked();
     const id = await activeAccountId();
-    const released = await exclusive(() => core.releasePendingSends(id));
+    const released = await exclusive(() => core.releasePendingSends(id), "releasing pending sends");
     touch();
     return { released };
   },
@@ -1734,7 +1798,7 @@ const handlers: Handlers = {
     if (persistChanged) await exclusive(async () => {
       if (!next.watchAfterRestart) await ext.remove(PERSIST_KEY);
       else { const snap = await readSnapshot(); if (snap) await writeSnapshot(snap); }
-    });
+    }, "updating watch settings");
     touch();
     return { ...settings };
   },
@@ -1807,7 +1871,7 @@ async function adoptLandedRotations() {
   for (const a of core.listAccounts()) {
     try {
       const [leaf, status] = await Promise.all([core.getLeafStatus(a.id), core.getAccountStatus(a.id)]);
-      if (status.deployed && status.keyHeld && status.epoch > leaf.epoch) await exclusive(() => core.syncRotation(a.id));
+      if (status.deployed && status.keyHeld && status.epoch > leaf.epoch) await exclusive(() => core.syncRotation(a.id), "syncing a landed rotation");
     } catch { /* chain unreachable: the watch reports it */ }
   }
 }
@@ -2013,7 +2077,7 @@ function runWatch(_signedIds: string[] = []): Promise<void> {
       const prevNotified = (snap?.notified ?? []).filter((k) => !renotify.some((id) => k.startsWith(id + ":foreign-rotation:")));
       const notified = await notifyNew(alerts, prevNotified);
       const checkedAt = allOk ? Date.now() : snap?.checkedAt ?? 0;
-      await exclusive(() => saveWatch(state, accounts, notified, checkedAt));
+      await exclusive(() => saveWatch(state, accounts, notified, checkedAt), "saving the security watch");
       return;
     }
     const snap = await readSnapshot();
@@ -2138,14 +2202,40 @@ const PASSIVE = new Set<Request["type"]>(["dappGetRequest", "listConnections", "
 /** After these, connected sites get accountsChanged (the active account changed, or the wallet locked or unlocked). */
 const ACCOUNT_EVENTS = new Set<Request["type"]>(["unlock", "lock", "switchAccount", "createAccount", "createVault", "importBackup"]);
 
+let inFlightRequests = 0;
+let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+function pingKeepAlive() {
+  try { void chrome.runtime.getPlatformInfo(); } catch { /* tests or a torn-down worker */ }
+  try { void chrome.storage.session.get("qms-keepalive"); } catch { /* same */ }
+}
+function beginRequest() {
+  inFlightRequests += 1;
+  if (inFlightRequests === 1) {
+    pingKeepAlive();
+    keepAliveTimer = setInterval(pingKeepAlive, deadlines.keepAliveMs);
+  }
+}
+function endRequest() {
+  inFlightRequests = Math.max(0, inFlightRequests - 1);
+  if (inFlightRequests === 0 && keepAliveTimer !== undefined) {
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = undefined;
+  }
+}
+
 async function handle(req: Request): Promise<unknown> {
-  await ready;
-  await enforceIdle();
-  if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
-  const result = await (handlers[req.type] as (r: Request) => Promise<unknown>)(req);
-  if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
-  if (ACCOUNT_EVENTS.has(req.type)) { void dapp.notifyAccounts(); void wc.onAccountsChanged(); }
-  return result;
+  beginRequest();
+  try {
+    await ready;
+    await enforceIdle();
+    if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
+    const result = await (handlers[req.type] as (r: Request) => Promise<unknown>)(req);
+    if (!PASSIVE.has(req.type) && req.type !== "lock" && !core.isLocked()) touch();
+    if (ACCOUNT_EVENTS.has(req.type)) { void dapp.notifyAccounts(); void wc.onAccountsChanged(); }
+    return result;
+  } finally {
+    endRequest();
+  }
 }
 
 /** Errors after which the background put the consumed review back, so the UI may keep showing Sign & send. */
