@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PQ Wallet",
   "short_name": "PQ Wallet",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "PQ Wallet is a post-quantum (PQ) smart-account wallet for QMS Testnet 2. Every transaction is signed with LMS, a hash-based signature.",
   "minimum_chrome_version": "116",
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
