@@ -195,7 +195,7 @@ export function Settings({ nav, onSaved, onLock }: { nav: Nav; onSaved: () => vo
 
       {error && <p className="err" role="alert" data-testid="settings-error">{error}</p>}
       <Button variant="danger" icon="lock" onClick={onLock} data-testid="lock-now">Lock now</Button>
-      <p className="micro center-text">PQ Wallet · v1.3.1 · QMS Testnet 2</p>
+      <p className="micro center-text">PQ Wallet · v1.3.2 · QMS Testnet 2</p>
     </div>
   );
 }
