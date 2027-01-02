@@ -6,7 +6,7 @@ Built with Vite, React and TypeScript on top of the real `packages/wallet-core`:
 crash-safe one-time-key state, and ERC-4337 UserOperations sent through a bundler. Production builds fail if any mock
 core is reachable.
 
-Current version: **v1.3.0**, shown at the bottom of **Settings**. This version adds v2.4 accounts and the guided move from v2.2. Existing v2.2 accounts keep working. The v1.2.1 security fixes remain, see [Security fixes in v1.2.1](#security-fixes-in-v121). To install the published release, download [pq-wallet-extension-v1.3.0.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.0/pq-wallet-extension-v1.3.0.zip) and extract it. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder containing `manifest.json`. **Update to v1.2.1 before rotating keys.**
+Current version: **v1.3.1**, shown at the bottom of **Settings**. This version adds v2.4 accounts and the guided move from v2.2. Existing v2.2 accounts keep working. The v1.2.1 security fixes remain, see [Security fixes in v1.2.1](#security-fixes-in-v121). To install the published release, download [pq-wallet-extension-v1.3.1.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.1/pq-wallet-extension-v1.3.1.zip) and extract it. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder containing `manifest.json`. **Update to v1.2.1 before rotating keys.**
 
 ## Security fixes in v1.2.1
 
