@@ -242,7 +242,7 @@ export function PopupApp() {
         {route.name === "receive" && <Receive view={view} nav={nav} />}
         {route.name === "activity" && <Activity />}
         {route.name === "accounts" && <Accounts onChange={() => { void refresh(); void loadView(); }} onMigrate={() => nav({ name: "migration" })} />}
-        {route.name === "backup" && <Backup state={state} nav={nav} />}
+        {route.name === "backup" && <Backup state={state} nav={nav} view={view} />}
         {route.name === "settings" && <Settings nav={nav} onSaved={refresh} onLock={lock} />}
         {route.name === "rotation" && <Rotation nav={nav} state={state} onDone={loadView} />}
         {route.name === "foreign" && <ForeignSigner nav={nav} />}

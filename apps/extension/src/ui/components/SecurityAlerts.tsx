@@ -14,7 +14,7 @@ const left = (a: SecurityAlertView, now: number) => {
  * R-01 critical security alerts: foreign key rotation, key use elsewhere, or unexpected key change.
  * Non-critical watch-degraded info is shown in NotificationCenter unless includeInfo is true.
  */
-export function SecurityAlerts({ locked, includeInfo = false, onCancelled }: { locked: boolean; includeInfo?: boolean; onCancelled?: () => void }) {
+export function SecurityAlerts({ locked, includeInfo = false, compact = false, onOpenNotifications, onCancelled }: { locked: boolean; includeInfo?: boolean; compact?: boolean; onOpenNotifications?: () => void; onCancelled?: () => void }) {
   const [view, setView] = useState<SecurityAlertsView | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -60,6 +60,13 @@ export function SecurityAlerts({ locked, includeInfo = false, onCancelled }: { l
                 </div>
               ) : <Button variant="danger" icon="x" onClick={() => setConfirm(key)} data-testid="alert-cancel">Cancel this rotation</Button>}
             </Notice>
+          );
+        }
+        if (a.kind === "leaf-unverified" && compact) {
+          return (
+            <button key={key} type="button" className="link strong" data-testid="alert-unverified-short" onClick={() => onOpenNotifications?.()}>
+              Couldn't verify recent key use. See notifications
+            </button>
           );
         }
         if (a.kind === "leaf-unverified") {

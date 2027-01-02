@@ -320,7 +320,7 @@ export interface ResponseMap {
   getMigration: MigrationView; startMigration: MigrationView; migrateStep: MigrationView;
 }
 
-export interface MigrationAssetView { id: string; kind: "seed" | "deploy" | "token" | "native"; symbol: string; amountWei: string; done: boolean }
+export interface MigrationAssetView { id: string; kind: "seed" | "deploy" | "token" | "native"; symbol: string; amountWei: string; done: boolean; seedShortfall?: { requiredWei: string; seedWei: string; reserveWei: string } }
 export interface MigrationView {
   fromId: string; fromAddress: string; fromVersion: string; toId: string | null; toAddress: string | null;
   factoryReady: boolean; status: string; assets: MigrationAssetView[]; remaining: MigrationAssetView[];

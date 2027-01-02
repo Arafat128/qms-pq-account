@@ -136,6 +136,18 @@ export function collectNotifications(
   }
 
   for (const a of securityAlerts) {
+    if (a.kind === "leaf-unverified") {
+      const uses = a.extraUses > 0
+        ? a.extraUses + " use(s) of this signing key on chain couldn't be matched to this wallet"
+        : "the key-use check was incomplete";
+      add({
+        id: "leaf-unverified:" + a.accountId,
+        tone: "warn",
+        icon: "alert",
+        title: "Couldn't verify recent key use",
+        body: a.label + ": " + uses + ", because the network's transaction history couldn't be read completely. This isn't proof of a problem, and it isn't confirmed safe either. The wallet checks again every few minutes; add a backup RPC in Settings → Advanced Settings if this continues.",
+      });
+    }
     if (a.kind === "watch-degraded") {
       add({
         id: "watch-degraded:" + a.accountId,

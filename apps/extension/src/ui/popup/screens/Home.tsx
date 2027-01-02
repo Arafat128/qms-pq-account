@@ -81,7 +81,7 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
   return (
     <div className="screen stack">
       {/* Critical security alerts always stay prominent */}
-      <SecurityAlerts locked={false} />
+      <SecurityAlerts locked={false} compact onOpenNotifications={() => nav({ name: "notifications" })} />
       {pausedOther && (
         <Notice tone="warn" title="Sends paused: key use not verified" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="unverified-cta-home">Open security review →</button>}>
           <span data-testid="unverified-home">The wallet couldn't confirm who used some of this key's one-time keys, or its network sources disagree. Ordinary sends are paused until that is resolved; key rotation still works.</span>
@@ -99,7 +99,7 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
         </Notice>
       )}
       {status && !status.keyHeld && (
-        <Notice tone="danger" title="Signing blocked" icon="alert">The account's on-chain key isn't one this wallet holds. Restore your newest backup.</Notice>
+        <Notice tone="danger" title="Signing blocked" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "backup" })} data-testid="missing-key-restore">Restore your newest backup →</button>}>The account's on-chain key isn't one this wallet holds. Restore your newest backup.</Notice>
       )}
       {urgentRotation && leaf && urgency && (
         <Notice tone="danger" title={urgency.title + ": signing keys running low"} icon="key" action={<button type="button" className="link strong" onClick={() => nav({ name: "rotation" })} data-testid="rotate-cta">Rotate key →</button>}>

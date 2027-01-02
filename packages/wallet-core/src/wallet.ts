@@ -3002,7 +3002,25 @@ export class WalletCore {
     try {
       if (asset!.kind === "seed") {
         const amount = BigInt(asset!.amountWei);
-        if (amount === 0n) fail("INSUFFICIENT_FUNDS", "the v2.2 account needs QMS to fund the v2.4 deploy; nothing was signed");
+        const from = this.acct(fromId);
+        const to = this.acct(plan.toId!);
+        const deployed = (await this.chain.accountState(to.address)).deployed;
+        let toBal = 0n;
+        try { toBal = this.chain.accountFunds ? (await this.chain.accountFunds(to.address)).balance : 0n; } catch { toBal = 0n; }
+        let fromBal = 0n;
+        try { fromBal = this.chain.accountFunds ? (await this.chain.accountFunds(from.address)).balance : 0n; } catch { fromBal = 0n; }
+        const seedNeed = !deployed && toBal < MIGRATION_DEPLOY_SEED_WEI ? MIGRATION_DEPLOY_SEED_WEI - toBal : 0n;
+        const seedAvail = fromBal > MIGRATION_GAS_RESERVE_WEI ? fromBal - MIGRATION_GAS_RESERVE_WEI : 0n;
+        const qms = (v: bigint) => {
+          const whole = v / 10n ** 18n;
+          const frac = (v % 10n ** 18n).toString().padStart(18, "0").replace(/0+$/, "");
+          return frac ? whole.toString() + "." + frac : whole.toString();
+        };
+        if (seedNeed > 0n && seedAvail < seedNeed) {
+          const need = seedNeed + MIGRATION_GAS_RESERVE_WEI;
+          fail("INSUFFICIENT_FUNDS", "this account needs " + qms(need) + " QMS to start the move: " + qms(seedNeed) + " QMS to seed the v2.4 deploy, plus " + qms(MIGRATION_GAS_RESERVE_WEI) + " QMS kept as the reserve. It has " + qms(fromBal) + " QMS. Network fees can make the amount needed higher. Nothing was signed");
+        }
+        if (amount === 0n) fail("INSUFFICIENT_FUNDS", "this account needs " + qms(MIGRATION_DEPLOY_SEED_WEI + MIGRATION_GAS_RESERVE_WEI) + " QMS to start the move: " + qms(MIGRATION_DEPLOY_SEED_WEI) + " QMS to seed the v2.4 deploy, plus " + qms(MIGRATION_GAS_RESERVE_WEI) + " QMS kept as the reserve. Network fees can make the amount needed higher. Nothing was signed");
         sent = await this.buildAndSend({ accountId: fromId, to: plan.toAddress!, valueWei: amount });
       } else if (asset!.kind === "deploy") {
         sent = await this.buildAndSend({ accountId: plan.toId!, to: plan.fromAddress, valueWei: 0n });
@@ -3070,7 +3088,8 @@ export class WalletCore {
       const seedAvail = fromBal > MIGRATION_GAS_RESERVE_WEI ? fromBal - MIGRATION_GAS_RESERVE_WEI : 0n;
       const seedAmt = seedNeed < seedAvail ? seedNeed : seedAvail;
       if (!deployed) {
-        assets.push({ id: "seed", kind: "seed", symbol: "QMS for deploy", amountWei: seedAmt.toString(), done: done.has("seed") || seedNeed === 0n });
+        const seedDone = done.has("seed") || seedNeed === 0n;
+        assets.push({ id: "seed", kind: "seed", symbol: "QMS for deploy", amountWei: seedAmt.toString(), done: seedDone, ...(!seedDone && seedAvail < seedNeed ? { seedShortfall: { requiredWei: (seedNeed + MIGRATION_GAS_RESERVE_WEI).toString(), seedWei: seedNeed.toString(), reserveWei: MIGRATION_GAS_RESERVE_WEI.toString() } } : {}) });
       }
       assets.push({ id: "deploy", kind: "deploy", symbol: "Deploy v2.4", amountWei: "0", done: deployed || done.has("deploy") });
     }
