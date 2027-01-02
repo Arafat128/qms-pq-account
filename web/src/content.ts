@@ -1,6 +1,6 @@
 export const GITHUB = "https://github.com/Arafat128/qms-pq-account";
-export const RELEASE_ZIP = "https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.0/pq-wallet-extension-v1.3.0.zip";
-export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.0";
+export const RELEASE_ZIP = "https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.1/pq-wallet-extension-v1.3.1.zip";
+export const RELEASE = "https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.1";
 export const LICENSE = "https://github.com/Arafat128/qms-pq-account/blob/main/LICENSE";
 export const ISSUES = "https://github.com/Arafat128/qms-pq-account/issues";
 export const BUNDLER = "https://qms-pq-bundler.onrender.com";
@@ -72,7 +72,7 @@ export const FAQS = [
   },
   {
     q: "How do I install PQ Wallet and open it in a browser tab?",
-    a: "Download pq-wallet-extension-v1.3.0.zip from GitHub Releases, extract it, and load the extracted folder with Developer Mode enabled in Chrome or Edge Extensions. Click Open in tab in the wallet popup header to open the wallet in a separate browser tab. Update to v1.2.1 before rotating keys.",
+    a: "Download pq-wallet-extension-v1.3.1.zip from GitHub Releases, extract it, and load the extracted folder with Developer Mode enabled in Chrome or Edge Extensions. Click Open in tab in the wallet popup header to open the wallet in a separate browser tab. Update to v1.2.1 before rotating keys.",
   },
   {
     q: "Why does PQ Wallet use LMS signatures instead of ECDSA?",
