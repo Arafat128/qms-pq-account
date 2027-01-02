@@ -638,7 +638,7 @@ const LATE_STORAGE = "lateActivity";
 interface LateActivity { id: string; recipient: string | null; item: ActivityItem; linkOnly?: boolean; receiptBy?: number }
 const LATE_RECONCILE_MS = 2_000;
 const NOT_SENT_REASON = "This operation was not sent.";
-const RECEIPT_TIMEOUT_REASON = "No receipt arrived before the timeout.";
+const LEAF_TAKEN_REASON = "Another transaction used this key slot, so this one can never land.";
 const REJECTED_REASON = "The bundler rejected this operation.";
 const FAILED_REASON = "This operation failed.";
 
@@ -652,9 +652,6 @@ function failureReason(err: unknown): string {
   return msg ? FAILED_REASON + " " + msg : FAILED_REASON;
 }
 
-function pendingLooksRejected(warning: string | undefined): boolean {
-  return !!warning && /refus|reject/i.test(warning);
-}
 
 async function persistLateActivity(publicKey: JsonWebKey, d: LateActivity): Promise<void> {
   const sealed = await sealDeferred(publicKey, d);
@@ -737,7 +734,7 @@ async function reconcileLateActivity(): Promise<void> {
   const owners = new Map<SealedDeferred, (typeof entries)[number]>();
   const completed = new Set<(typeof entries)[number]>();
   for (const entry of entries) {
-    const keep = (sealed: SealedDeferred) => { keep(sealed); owners.set(sealed, entry); };
+    const keep = (sealed: SealedDeferred) => { remaining.push(sealed); owners.set(sealed, entry); };
     const d = entry.d;
     if (!d) { keep(entry.sealed); continue; }
     if (d.linkOnly) continue;
@@ -785,7 +782,9 @@ async function reconcileLateActivity(): Promise<void> {
       if (completed.size) {
         try {
           const added = await openDeferred<LateActivity>(keys.privateKey, sealed);
-          const done = [...completed].some((e) => e.d && added.linkOnly && added.id === e.d.id && !!added.item.lateId && added.item.lateId === e.d.item.lateId);
+          const done = [...completed].some((e) => e.d && added.id === e.d.id && (
+            (!!added.item.lateId && added.item.lateId === e.d.item.lateId) ||
+            hashEq(added.item.userOpHash, e.d.item.userOpHash)));
           if (done) continue;
         } catch { /* keep a record this vault cannot open */ }
       }
@@ -813,23 +812,23 @@ async function resolveLateActivity(d: LateActivity): Promise<{ item: ActivityIte
   const hit = landed.find((l) => l.userOpHash.toLowerCase() === hash);
   if (hit) return { item: { ...item, userOpHash: hit.userOpHash, leaf: item.leaf ?? Number((hit.nonce >> 64n) & 0xffffffffn), status: hit.success ? "included" : "reverted", reason: hit.success ? undefined : "The transaction failed on chain." } };
   const still = sends.find((p) => p.userOpHash.toLowerCase() === hash);
-  const receiptBy = d.receiptBy ?? (item.at + receiptWaitMs());
   if (still) {
-    if (Date.now() >= receiptBy) return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "reverted", reason: RECEIPT_TIMEOUT_REASON } };
+    // Another UserOp used this leaf on chain, so this one can never land.
+    const taken = landed.some((l) => l.userOpHash.toLowerCase() !== hash && l.nonce >> 96n === BigInt(still.epoch) && Number((l.nonce >> 64n) & 0xffffffffn) === still.leaf);
+    if (taken) return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "reverted", reason: LEAF_TAKEN_REASON } };
     return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "pending" } };
   }
   const existing = list.find((a) => hashEq(a.userOpHash, hash));
   if (existing?.status && existing.status !== "pending") return { item: { ...item, ...existing } };
   if (sendsFailed || landedFailed) return { item: { ...item, status: "pending" } };
-  if (item.lateId && runningLate.has(item.lateId) && Date.now() < receiptBy) return { item: { ...item, status: "pending" } };
-  return { item: { ...item, status: "reverted", reason: Date.now() >= receiptBy ? RECEIPT_TIMEOUT_REASON : FAILED_REASON } };
+  if (item.lateId && runningLate.has(item.lateId)) return { item: { ...item, status: "pending" } };
+  return { item: { ...item, status: "reverted", reason: FAILED_REASON } };
 }
 
 /** Write Activity now, or seal it for the next unlock if the wallet is locked. Never store transaction details in plaintext. */
 async function writeActivityOrDefer(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
   const ctx = timeoutContext;
   if (ctx && !item.lateId) item = { ...item, lateId: ctx.id };
-  if (ctx && item.status === "pending") item = { ...item, status: "reverted", reason: item.reason ?? ctx.lastReason ?? RECEIPT_TIMEOUT_REASON };
   if (ctx && item.status === "reverted" && !item.reason) item = { ...item, reason: ctx.lastReason ?? FAILED_REASON };
   if (!core.isLocked()) {
     try {
@@ -882,28 +881,24 @@ async function persistTimeoutActivity(accountId: string, item: ActivityItem, def
   }
 }
 
-function settleLateSend(send: any, warning?: string): any {
+// A late result that is still pending stays pending: the signed op may still land.
+function settleLateSend(send: any): any {
   if (!send || typeof send !== "object") return send;
-  if (send.status === "included") return send;
   if (send.status === "reverted") return { ...send, reason: send.reason ?? "The transaction failed on chain." };
-  if (send.status === "pending" || send.userOpHash) {
-    if (pendingLooksRejected(warning) || pendingLooksRejected(send.warning)) return { ...send, status: "reverted", reason: REJECTED_REASON };
-    return { ...send, status: "reverted", reason: RECEIPT_TIMEOUT_REASON };
-  }
   return send;
 }
 
 function settleLateRes(lateRes: any): any {
   if (!lateRes || typeof lateRes !== "object") return lateRes;
   if (lateRes.lastSend) {
-    const lastSend = settleLateSend(lateRes.lastSend, lateRes.warning ?? lateRes.lastSend.warning);
+    const lastSend = settleLateSend(lateRes.lastSend);
     return { ...lateRes, lastSend, status: lastSend.status, userOpHash: lateRes.userOpHash ?? lastSend.userOpHash, reason: lastSend.reason };
   }
   if (lateRes.send) {
-    const send = settleLateSend(lateRes.send, lateRes.warning ?? lateRes.send.warning);
+    const send = settleLateSend(lateRes.send);
     return { ...lateRes, send, reason: send.reason };
   }
-  return settleLateSend(lateRes, lateRes.warning);
+  return settleLateSend(lateRes);
 }
 
 async function writeLateFailure(ctx: TimeoutContext | undefined, err: unknown): Promise<void> {
@@ -913,12 +908,19 @@ async function writeLateFailure(ctx: TimeoutContext | undefined, err: unknown): 
   const hash = (ctx.item.userOpHash ?? sent?.userOpHash ?? null) as ActivityItem["userOpHash"];
   const reason = hash ? failureReason(err) : NOT_SENT_REASON;
   ctx.lastReason = reason;
+  // A signed op that the core still holds as pending may still land, so a late error does not make it Failed.
+  let stillHeld = false;
+  if (hash && !core.isLocked()) {
+    try { stillHeld = (await core.storedPendingSends(ctx.accountId)).some((p) => hashEq(p.userOpHash, hash)); }
+    catch { stillHeld = true; }
+  }
+  const keepPending = !!hash && (core.isLocked() || stillHeld);
   const item: ActivityItem = {
     ...ctx.item,
     userOpHash: hash,
     leaf: ctx.item.leaf ?? sent?.leaf ?? null,
-    status: "reverted",
-    reason,
+    status: keepPending ? "pending" : "reverted",
+    ...(keepPending ? {} : { reason }),
     lateId: ctx.id,
   };
   await writeActivityOrDefer(ctx.accountId, item, ctx.deferredKey ?? null, ctx.recipient ?? null);

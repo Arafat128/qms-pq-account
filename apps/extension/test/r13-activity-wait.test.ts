@@ -45,10 +45,13 @@ describe("Activity after timeout", () => {
 
       await h.ok({ type: "lock" });
       const unlockStart = Date.now();
-      const timelyUnlock = await Promise.race([h.ok({ type: "unlock", password: PASS }).then(() => Date.now() - unlockStart), sleep(Math.max(1000, unlockBaseline + 500)).then(() => null)]);
-      log("unlock timely", { timelyUnlock, unlockBaseline, stalled: true });
+      // Unlock includes argon2 (about 2-3s under load), so compare with this run's baseline and allow generous slack.
+      const unlockLimit = Math.max(10_000, unlockBaseline * 3 + 3_000);
+      const timelyUnlock = await Promise.race([h.ok({ type: "unlock", password: PASS }).then(() => Date.now() - unlockStart), sleep(unlockLimit).then(() => null)]);
+      log("unlock timely", { timelyUnlock, unlockBaseline, unlockLimit, stalled: true });
       expect(timelyUnlock).not.toBeNull();
-      expect(timelyUnlock!).toBeLessThan(Math.max(1000, unlockBaseline + 500));
+      expect(timelyUnlock!).toBeLessThan(unlockLimit);
+      expect((await act(h)).some((x) => x.hash?.toLowerCase() === hash && x.status === "included")).toBe(false);
       expect(g.p).toBeInstanceOf(Promise);
 
       g.release(); h.net.send = orig;

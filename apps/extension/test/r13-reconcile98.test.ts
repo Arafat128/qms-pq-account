@@ -82,11 +82,12 @@ describe("98d5308 reconciliation",()=>{
   const second=await act(h2);
   h2.hooks.landedReadError=null;
   let third:any[]=[];
+  await sleep(400);
   for(let i=0;i<40;i++){
     third=await act(h2);
     const row=third.find(x=>x.leaf===1);
     if(row&&(mode==="released"?true:row.status==="reverted"||row.status==="pending")) {
-      if(mode==="released"||row.status==="reverted") break;
+      if(mode==="released"||i>=3) break;
     }
     await sleep(50);
   }
@@ -96,7 +97,8 @@ describe("98d5308 reconciliation",()=>{
   expect(row).toBeTruthy();
   expect(["pending","reverted"]).toContain(row.status);
   if(mode==="never lands"||mode==="rejected"){
-   expect(row.status).toBe("reverted");
+   expect(row.status).toBe("pending");
+   expect((await h2.ok<any>({type:"getPendingSends"})).items.map((x:any)=>x.leaf)).toContain(1);
   }
  },30000);
 
@@ -111,13 +113,13 @@ describe("98d5308 reconciliation",()=>{
   const a=await act(h);
   await relock(h);
   let b:any[]=[];
-  for(let i=0;i<40;i++){b=await act(h);if(b.some(x=>x.leaf===1&&x.status==="reverted"))break;await sleep(50);}
+  for(let i=0;i<40;i++){b=await act(h);if(b.some(x=>x.leaf===1&&x.status==="pending"))break;await sleep(50);}
   log("rejected callback",{a:brief(a),b:brief(b),late:late(h)});
   expect(b.filter(x=>x.leaf===1&&x.status==="included")).toHaveLength(0);
   const failed=b.filter(x=>x.leaf===1);
   expect(failed).toHaveLength(1);
-  expect(failed[0].status).toBe("reverted");
-  expect(String((await h.ok<any[]>({type:"getActivity"})).find((x:any)=>x.leaf===1)?.reason??failed[0].reason??"")).toMatch(/reject|refus|fail|receipt|timeout/i);
+  expect(failed[0].status).toBe("pending");
+  expect((await h.ok<any>({type:"getPendingSends"})).items.map((x:any)=>x.leaf)).toContain(1);
  },30000);
 
  it("reconciles account A only into A without signing",async()=>{

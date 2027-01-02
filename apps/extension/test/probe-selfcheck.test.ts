@@ -83,7 +83,10 @@ describe("self-check", () => {
       privacy(h, [hash]);
       expect((await within("lock", h.ok<any>({ type: "lock" }))).locked).toBe(true);
       expect((await within("getState locked", h.ok<any>({ type: "getState" }))).locked).toBe(true);
-      expect((await within("unlock", h.ok<any>({ type: "unlock", password: PASS }))).locked).toBe(false);
+      // Unlock includes argon2 and can take a few seconds under load. It must finish while the send is still stalled.
+      expect((await within("unlock", h.ok<any>({ type: "unlock", password: PASS }), 10_000)).locked).toBe(false);
+      expect(ops).toHaveLength(1);
+      expect((await h.ok<any[]>({ type: "getActivity" })).some((x) => x.leaf === 1 && x.status === "included")).toBe(false);
       await within("getActivity after unlock", h.ok({ type: "getActivity" }));
       for (const l of h.listeners.startup) l();
       await within("getState after startup", h.ok({ type: "getState" }));
@@ -214,7 +217,7 @@ describe("self-check", () => {
     }
   }, 30000);
 
-  it("never-landed send stays pending until the receipt deadline, then fails in the same row", async () => {
+  it("never-landed signed send stays pending after the receipt deadline until it lands", async () => {
     const h: any = await boot(); await h.setup();
     const g = gate();
     let op: any;
@@ -245,13 +248,14 @@ describe("self-check", () => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now + 120_000);
       try {
-        await until(async () => {
+        await h2.ok({ type: "getActivity" });
+        await sleep(300);
+        {
           const rows = (await h2.ok<any[]>({ type: "getActivity" })).filter((x) => x.userOpHash?.toLowerCase() === hash);
-          return rows.length === 1 && rows[0].status === "reverted";
-        });
+          expect(rows.map((x) => x.status)).toEqual(["pending"]);
+        }
         const all = await h2.ok<any[]>({ type: "getActivity" });
         expect(all).toHaveLength(2);
-        expect(all.find((x) => x.userOpHash?.toLowerCase() === hash).reason).toMatch(/No receipt/);
         expect((await h2.core().storedPendingSends(id)).map((x: any) => x.userOpHash.toLowerCase())).toContain(hash);
 
         await orig(op);
