@@ -1,14 +1,14 @@
-# Using PQ Wallet v1.3.1
+# Using PQ Wallet v1.3.2
 
-PQ Wallet v1.3.1 is for Chrome and Microsoft Edge on **QMS Testnet 2** (chain ID 19480). You can check the installed version at the bottom of **Settings**. New accounts use the live v2.4 factory. Existing v2.2 accounts keep working, and the guided move to v2.4 is available from Accounts.
+PQ Wallet v1.3.2 is for Chrome and Microsoft Edge on **QMS Testnet 2** (chain ID 19480). You can check the installed version at the bottom of **Settings**. New accounts use the live v2.4 factory. Existing v2.2 accounts keep working, and the guided move to v2.4 is available from Accounts.
 
 **Update to v1.2.1 before rotating keys.**
 
 ## Install
 
-PQ Wallet is distributed as a downloadable extension from [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.1).
+PQ Wallet is distributed as a downloadable extension from [GitHub Releases](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.2).
 
-1. Download [pq-wallet-extension-v1.3.1.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.1/pq-wallet-extension-v1.3.1.zip) from the [PQ Wallet v1.3.1 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.1) and extract it to a folder you will keep.
+1. Download [pq-wallet-extension-v1.3.2.zip](https://github.com/Arafat128/qms-pq-account/releases/download/v1.3.2/pq-wallet-extension-v1.3.2.zip) from the [PQ Wallet v1.3.2 release](https://github.com/Arafat128/qms-pq-account/releases/tag/v1.3.2) and extract it to a folder you will keep.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
