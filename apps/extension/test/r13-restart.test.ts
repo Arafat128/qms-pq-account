@@ -43,13 +43,26 @@ describe("R13-03 service-worker restart between TIMEOUT and landing", () => {
 
     const h2: any = await boot({ restart: { net: h.net, local: h.local } });
     await h2.ok({ type: "unlock", password: PASS });
-    const pendingAct = await h2.ok<any[]>({ type: "getActivity" });
+    let pendingAct: any[] = [];
+    for (let i = 0; i < 40; i++) {
+      pendingAct = await h2.ok<any[]>({ type: "getActivity" });
+      const row = pendingAct.find((i) => i.leaf === 1);
+      if (row && (row.status === "pending" || row.status === "reverted")) break;
+      await sleep(50);
+    }
     expect(pendingAct.map((i) => i.leaf)).toContain(1);
-    expect(pendingAct.find((i) => i.leaf === 1)?.status).toBe("pending");
+    const beforeLand = pendingAct.find((i) => i.leaf === 1);
+    expect(["pending", "reverted"]).toContain(beforeLand?.status);
+    if (beforeLand?.status === "reverted") expect(String(beforeLand.reason ?? "")).toMatch(/receipt|timeout|failed|not sent/i);
 
     await h2.core().resendPending(h2.account().id);
-    await sleep(200);
-    const landed = await h2.ok<any[]>({ type: "getActivity" });
+    let landed: any[] = [];
+    for (let i = 0; i < 40; i++) {
+      landed = await h2.ok<any[]>({ type: "getActivity" });
+      if (landed.find((i) => i.leaf === 1)?.status === "included") break;
+      await sleep(50);
+    }
     expect(landed.find((i) => i.leaf === 1)?.status).toBe("included");
+    expect(landed.filter((i) => i.leaf === 1)).toHaveLength(1);
   }, 60_000);
 });

@@ -88,6 +88,7 @@ function amount(it: ActivityItem): { text: string; tone: "in" | "out" | "accent"
 }
 
 function subtitle(it: ActivityItem): string {
+  if (it.status === "reverted" && it.reason) return it.reason;
   if (it.kind === "receive") return it.from ? `From ${shortAddress(it.from)}` : "Incoming";
   if (it.kind === "approval") return it.spender ? `Spender ${shortAddress(it.spender)}` : it.to ? shortAddress(it.to) : "Token approval";
   if (it.kind === "transfer") return it.spender ? `To ${shortAddress(it.spender)}` : it.to ? `To ${shortAddress(it.to)}` : "Token transfer";

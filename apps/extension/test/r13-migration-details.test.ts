@@ -48,7 +48,8 @@ describe("migration activity details", () => {
   afterEach(reset);
   it("records the destination, amount and signing account", async () => {
     const { h, a, plan } = await migrationWallet();
-    const seed = plan.assets.find((x: any) => x.id === "seed");
+    const seed = (await h.core().planMigration(a.id)).assets.find((x: any) => x.id === "seed");
+    expect(BigInt(seed.amountWei)).toBeGreaterThan(0n);
     const r1 = await h.call({ type: "migrateStep", assetId: "seed", confirm: true });
     expect(r1.ok, r1.error).toBe(true);
     const first = (await h.ok<any[]>({ type: "getActivity" })).filter(x => x.method === "Move to v2.4");

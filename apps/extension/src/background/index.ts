@@ -62,9 +62,33 @@ function timeoutMessage(label: string): string {
   return label + " timed out. Check the wallet state before retrying.";
 }
 
-function timeoutError(label: string, work: Promise<unknown>): UserError {
+interface TimeoutContext {
+  id: string;
+  tracker?: ReturnType<typeof core.beginSubmissionTracking>;
+  accountId?: string;
+  address?: string | null;
+  deferredKey?: JsonWebKey | null;
+  recipient?: string | null;
+  item?: ActivityItem;
+  receiptBy?: number;
+  lastReason?: string;
+}
+const timeoutContexts = new WeakMap<object, TimeoutContext>();
+let timeoutContext: TimeoutContext | undefined;
+const runningLate = new Set<string>();
+async function inTimeoutContext<T>(ctx: TimeoutContext | undefined, fn: () => T | Promise<T>): Promise<T> {
+  const previous = timeoutContext;
+  timeoutContext = ctx;
+  try { return await fn(); } finally { timeoutContext = previous; }
+}
+
+function timeoutError(label: string, work: Promise<unknown>, tracker?: TimeoutContext["tracker"]): UserError {
   const err = new UserError("TIMEOUT", timeoutMessage(label));
   err.late = work;
+  const id = crypto.randomUUID();
+  timeoutContexts.set(work, { id, tracker });
+  runningLate.add(id);
+  void work.then(() => runningLate.delete(id), () => runningLate.delete(id));
   return err;
 }
 
@@ -178,6 +202,12 @@ const ready = (async () => {
 // Waiting and running are both bounded: a stalled send, watch, lock or RPC cannot pin restore forever.
 let queue: Promise<unknown> = Promise.resolve();
 let busyLabel: string | null = null;
+let unlockQueue: Promise<unknown> = Promise.resolve();
+function withUnlock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = unlockQueue.then(fn, fn);
+  unlockQueue = run.catch(() => undefined);
+  return run;
+}
 
 function busyMessage(): string {
   return "The wallet is busy with " + (busyLabel ?? "another wallet operation") + ". Nothing was changed. Try again when that finishes.";
@@ -197,11 +227,12 @@ function exclusive<T>(fn: () => Promise<T>, label = "another wallet operation", 
     }
     started = true;
     busyLabel = label;
-    const work = Promise.resolve().then(fn);
+    const tracker = core.beginSubmissionTracking();
+    const work = Promise.resolve().then(() => fn());
     try {
       return await withDeadline(work, runMs, label);
     } catch (e) {
-      if (e instanceof DeadlineError) throw timeoutError(label, work);
+      if (e instanceof DeadlineError) throw timeoutError(label, work, tracker);
       throw e;
     } finally {
       void work.then(() => { if (busyLabel === label) busyLabel = null; releaseHold(); }, () => { if (busyLabel === label) busyLabel = null; releaseHold(); });
@@ -213,11 +244,12 @@ function exclusive<T>(fn: () => Promise<T>, label = "another wallet operation", 
     }
     started = true;
     busyLabel = label;
-    const work = Promise.resolve().then(fn);
+    const tracker = core.beginSubmissionTracking();
+    const work = Promise.resolve().then(() => fn());
     try {
       return await withDeadline(work, runMs, label);
     } catch (e) {
-      if (e instanceof DeadlineError) throw timeoutError(label, work);
+      if (e instanceof DeadlineError) throw timeoutError(label, work, tracker);
       throw e;
     } finally {
       void work.then(() => { if (busyLabel === label) busyLabel = null; releaseHold(); }, () => { if (busyLabel === label) busyLabel = null; releaseHold(); });
@@ -540,16 +572,7 @@ async function flushDeferredActivity(): Promise<void> {
       if (core.isLocked()) { remaining.push(sealed); continue; }
       try {
         const d = await openDeferred<DeferredActivity>(keys.privateKey, sealed);
-        await withActivityWrites(async () => {
-          const list = await readSealed<ActivityItem[]>(activityKey(d.id), []);
-          const idx = d.item.userOpHash ? list.findIndex((a) => a.userOpHash === d.item.userOpHash) : -1;
-          if (idx < 0) await core.putAppData(activityKey(d.id), JSON.stringify([d.item, ...list].slice(0, ACTIVITY_LIMIT)));
-          else if (list[idx]!.status === "pending" && d.item.status && d.item.status !== "pending") {
-            const next = [...list];
-            next[idx] = { ...list[idx]!, status: d.item.status, txHash: d.item.txHash ?? list[idx]!.txHash };
-            await core.putAppData(activityKey(d.id), JSON.stringify(next));
-          }
-        });
+        await recordActivity(d.id, d.item);
         if (d.recipient) {
           const known = await knownRecipients();
           if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
@@ -573,22 +596,65 @@ async function deferActivity(publicKey: JsonWebKey, d: DeferredActivity): Promis
   if (!core.isLocked()) await flushDeferredActivity().catch(() => undefined);
 }
 
+function hashEq(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !!(a && b && a.toLowerCase() === b.toLowerCase());
+}
+
+function statusRank(status: ActivityItem["status"] | undefined): number {
+  if (status === "included") return 3;
+  if (status === "reverted") return 2;
+  return 1;
+}
+
+function mergeWrittenActivity(list: ActivityItem[], item: ActivityItem): ActivityItem[] | null {
+  const sameHash = (a: ActivityItem) => hashEq(item.userOpHash, a.userOpHash);
+  const matches = (a: ActivityItem) => sameHash(a) || !!(item.lateId && a.lateId === item.lateId);
+  const idx = list.findIndex(matches);
+  if (idx < 0) return [item, ...list].slice(0, ACTIVITY_LIMIT);
+  const existing = list.find((a) => sameHash(a) && statusRank(a.status) >= 2) ?? list.find(sameHash) ?? list[idx]!;
+  let merged = { ...existing };
+  if (!existing.userOpHash && item.userOpHash) {
+    merged = { ...existing, ...item, at: existing.at };
+  } else if (statusRank(item.status) > statusRank(existing.status)) {
+    merged = { ...existing, status: item.status, txHash: item.txHash ?? existing.txHash, reason: item.reason ?? existing.reason, leaf: item.leaf ?? existing.leaf, userOpHash: item.userOpHash ?? existing.userOpHash };
+  } else if (item.reason && !existing.reason) {
+    merged = { ...existing, reason: item.reason };
+  }
+  if (!merged.lateId && item.lateId) merged.lateId = item.lateId;
+  const next = list.flatMap((a, i) => i === idx ? [merged] : matches(a) ? [] : [a]);
+  return JSON.stringify(next) === JSON.stringify(list) ? null : next;
+}
+
 async function recordActivity(accountId: string, item: ActivityItem) {
   await withActivityWrites(async () => {
     const list = await readSealed<ActivityItem[]>(activityKey(accountId), []);
-    const idx = item.userOpHash ? list.findIndex((a) => a.userOpHash === item.userOpHash) : -1;
-    if (idx < 0) await core.putAppData(activityKey(accountId), JSON.stringify([item, ...list].slice(0, ACTIVITY_LIMIT)));
-    else if (list[idx]!.status === "pending" && item.status && item.status !== "pending") {
-      const next = [...list];
-      next[idx] = { ...list[idx]!, status: item.status, txHash: item.txHash ?? list[idx]!.txHash };
-      await core.putAppData(activityKey(accountId), JSON.stringify(next));
-    }
+    const next = mergeWrittenActivity(list, item);
+    if (next) await core.putAppData(activityKey(accountId), JSON.stringify(next));
   });
 }
 
-/** Timed-out signed ops: encrypted pending Activity that survives a service-worker restart. Same scheme as deferred Activity. */
+/** Timed-out ops: encrypted pending Activity that survives a service-worker restart. Same scheme as deferred Activity. */
 const LATE_STORAGE = "lateActivity";
-interface LateActivity { id: string; recipient: string | null; item: ActivityItem }
+interface LateActivity { id: string; recipient: string | null; item: ActivityItem; linkOnly?: boolean; receiptBy?: number }
+const LATE_RECONCILE_MS = 2_000;
+const NOT_SENT_REASON = "This operation was not sent.";
+const RECEIPT_TIMEOUT_REASON = "No receipt arrived before the timeout.";
+const REJECTED_REASON = "The bundler rejected this operation.";
+const FAILED_REASON = "This operation failed.";
+
+function receiptWaitMs(): number {
+  try { return core.receiptWaitMs; } catch { return 180_000; }
+}
+
+function failureReason(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (/refus|reject/i.test(msg)) return REJECTED_REASON + (msg ? " " + msg : "");
+  return msg ? FAILED_REASON + " " + msg : FAILED_REASON;
+}
+
+function pendingLooksRejected(warning: string | undefined): boolean {
+  return !!warning && /refus|reject/i.test(warning);
+}
 
 async function persistLateActivity(publicKey: JsonWebKey, d: LateActivity): Promise<void> {
   const sealed = await sealDeferred(publicKey, d);
@@ -598,7 +664,7 @@ async function persistLateActivity(publicKey: JsonWebKey, d: LateActivity): Prom
   });
 }
 
-async function dropLateActivity(accountId: string, userOpHash: string | null): Promise<void> {
+async function dropLateActivity(accountId: string, userOpHash: string | null, lateId?: string): Promise<void> {
   if (core.isLocked()) return;
   await withDeferred(async () => {
     if (core.isLocked()) return;
@@ -611,9 +677,9 @@ async function dropLateActivity(accountId: string, userOpHash: string | null): P
       try {
         const d = await openDeferred<LateActivity>(keys.privateKey, sealed);
         const sameAccount = d.id === accountId;
-        const sameHash = !!(userOpHash && d.item.userOpHash && d.item.userOpHash.toLowerCase() === userOpHash.toLowerCase());
-        const unmatchedStub = sameAccount && !d.item.userOpHash;
-        if (sameHash || unmatchedStub) continue;
+        const sameHash = sameAccount && hashEq(userOpHash, d.item.userOpHash);
+        const sameId = sameAccount && !!(lateId && d.item.lateId === lateId);
+        if (sameHash || sameId) continue;
         remaining.push(sealed);
       } catch {
         remaining.push(sealed);
@@ -624,40 +690,83 @@ async function dropLateActivity(accountId: string, userOpHash: string | null): P
   });
 }
 
-function leafOfNonce(nonce: bigint): number {
-  return Number((nonce >> 64n) & 0xffffffffn);
+/** Copy sealed timeout stubs into Activity without chain reads or the account lock. */
+async function publishLateStubs(): Promise<void> {
+  if (core.isLocked()) return;
+  const pending = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
+  if (pending.length === 0) return;
+  const keys = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
+  if (!keys) return;
+  for (const sealed of pending) {
+    if (core.isLocked()) return;
+    try {
+      const d = await openDeferred<LateActivity>(keys.privateKey, sealed);
+      if (d.linkOnly) {
+        await recordActivity(d.id, { ...d.item, status: d.item.status ?? "pending" });
+        continue;
+      }
+      await recordActivity(d.id, { ...d.item, status: d.item.status ?? "pending" });
+    } catch { /* skip a record this vault cannot open */ }
+  }
 }
 
-/** On unlock and worker start (when unlocked): match persisted late entries to pending sends and chain logs. */
+function scheduleLateReconcile(): void {
+  void withDeadline(reconcileLateActivity(), LATE_RECONCILE_MS, "reconciling activity").catch(() => undefined);
+}
+
+/** Match persisted late entries to the stored pending ledger and chain logs. Never takes the account lock. */
 async function reconcileLateActivity(): Promise<void> {
   if (core.isLocked()) return;
-  await withDeferred(async () => {
-    if (core.isLocked()) return;
+  const snapshot = await withDeferred(async () => {
+    if (core.isLocked()) return null;
     const pending = (await ext.get<SealedDeferred[]>(LATE_STORAGE)) ?? [];
-    if (pending.length === 0) return;
+    if (pending.length === 0) return null;
     const keys = await readSealed<DeferredKeys | null>(DEFERRED_KEY, null);
-    if (!keys) return;
-    const remaining: SealedDeferred[] = [];
+    if (!keys) return null;
+    const entries: { sealed: SealedDeferred; d?: LateActivity }[] = [];
     for (const sealed of pending) {
-      if (core.isLocked()) { remaining.push(sealed); continue; }
-      try {
-        const d = await openDeferred<LateActivity>(keys.privateKey, sealed);
-        const resolved = await resolveLateActivity(d);
-        if (!resolved) { remaining.push(sealed); continue; }
-        await recordActivity(d.id, resolved.item);
-        if (resolved.item.status && resolved.item.status !== "pending") {
-          if (d.recipient && resolved.item.status === "included") {
-            const known = await knownRecipients();
-            if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
-          }
-          continue;
-        }
-        const updated = await sealDeferred(keys.publicKey, { ...d, item: resolved.item });
-        remaining.push(updated);
-      } catch {
-        remaining.push(sealed);
-      }
+      try { entries.push({ sealed, d: await openDeferred<LateActivity>(keys.privateKey, sealed) }); }
+      catch { entries.push({ sealed }); }
     }
+    return { keys, entries };
+  });
+  if (!snapshot || core.isLocked()) return;
+  const { keys, entries } = snapshot;
+  const links = entries.flatMap((e) => e.d?.linkOnly ? [e.d] : []);
+  const remaining: SealedDeferred[] = [];
+  for (const entry of entries) {
+    const d = entry.d;
+    if (!d) { remaining.push(entry.sealed); continue; }
+    if (d.linkOnly) continue;
+    const link = links.filter((l) => l.id === d.id && l.item.lateId && l.item.lateId === d.item.lateId).at(-1);
+    const current: LateActivity = link ? { ...d, item: { ...d.item, userOpHash: link.item.userOpHash, leaf: link.item.leaf } } : d;
+    if (core.isLocked()) {
+      remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+      continue;
+    }
+    try {
+      const resolved = await resolveLateActivity(current);
+      if (!resolved) {
+        remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+        continue;
+      }
+      await recordActivity(d.id, resolved.item);
+      if (resolved.item.status === "included") {
+        if (d.recipient) {
+          const known = await knownRecipients();
+          if (!known.includes(d.recipient)) await core.putAppData("recipients", JSON.stringify([...known, d.recipient].slice(-500)));
+        }
+        continue;
+      }
+      remaining.push(await sealDeferred(keys.publicKey, { ...current, item: resolved.item }));
+    } catch {
+      remaining.push(link ? await sealDeferred(keys.publicKey, current) : entry.sealed);
+    }
+  }
+  if (entries.some((e) => !e.d)) {
+    for (const e of entries) if (e.d?.linkOnly) remaining.push(e.sealed);
+  }
+  await withDeferred(async () => {
     if (remaining.length) await ext.set(LATE_STORAGE, remaining);
     else await ext.remove(LATE_STORAGE);
   });
@@ -665,52 +774,43 @@ async function reconcileLateActivity(): Promise<void> {
 
 async function resolveLateActivity(d: LateActivity): Promise<{ item: ActivityItem } | null> {
   if (core.isLocked()) return null;
+  const item = { ...d.item };
+  if (!item.userOpHash) {
+    if (item.lateId && runningLate.has(item.lateId)) return { item: { ...item, status: "pending" } };
+    return { item: { ...item, status: "reverted", reason: NOT_SENT_REASON } };
+  }
   const address = core.getAddress(d.id);
   let sendsFailed = false;
-  const sends = await core.pendingSends(d.id).catch(() => { sendsFailed = true; return []; });
+  const sends = await core.storedPendingSends(d.id).catch(() => { sendsFailed = true; return []; });
   let landedFailed = false;
   const landed = await watchChain.readLandedUserOps(address).catch(() => { landedFailed = true; return [] as LandedUserOp[]; });
   const list = await readSealed<ActivityItem[]>(activityKey(d.id), []);
-  const knownHashes = new Set(list.map((a) => a.userOpHash?.toLowerCase()).filter((h): h is string => !!h));
-
-  let item = { ...d.item };
-  if (!item.userOpHash) {
-    const unmatchedSend = sends.find((p) => !knownHashes.has(p.userOpHash.toLowerCase()));
-    if (unmatchedSend) item = { ...item, userOpHash: unmatchedSend.userOpHash, leaf: unmatchedSend.leaf, status: "pending" };
-    else {
-      const unmatchedLanded = landed.find((l) => !knownHashes.has(l.userOpHash.toLowerCase()));
-      if (unmatchedLanded) item = { ...item, userOpHash: unmatchedLanded.userOpHash, leaf: leafOfNonce(unmatchedLanded.nonce), status: unmatchedLanded.success ? "included" : "reverted" };
-      else {
-        const already = list.find((a) => a.kind === item.kind && a.userOpHash && a.at >= item.at - 5_000 && (item.to == null || a.to === item.to) && a.valueWei === item.valueWei);
-        if (already) item = { ...item, ...already };
-      }
-    }
+  const hash = item.userOpHash.toLowerCase();
+  const hit = landed.find((l) => l.userOpHash.toLowerCase() === hash);
+  if (hit) return { item: { ...item, userOpHash: hit.userOpHash, leaf: item.leaf ?? Number((hit.nonce >> 64n) & 0xffffffffn), status: hit.success ? "included" : "reverted", reason: hit.success ? undefined : "The transaction failed on chain." } };
+  const still = sends.find((p) => p.userOpHash.toLowerCase() === hash);
+  const receiptBy = d.receiptBy ?? (item.at + receiptWaitMs());
+  if (still) {
+    if (Date.now() >= receiptBy) return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "reverted", reason: RECEIPT_TIMEOUT_REASON } };
+    return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "pending" } };
   }
-
-  const hash = item.userOpHash?.toLowerCase() ?? null;
-  if (hash) {
-    const still = sends.find((p) => p.userOpHash.toLowerCase() === hash);
-    if (still) return { item: { ...item, userOpHash: still.userOpHash, leaf: still.leaf, status: "pending" } };
-    const hit = landed.find((l) => l.userOpHash.toLowerCase() === hash);
-    if (hit) return { item: { ...item, userOpHash: hit.userOpHash, leaf: item.leaf ?? leafOfNonce(hit.nonce), status: hit.success ? "included" : "reverted" } };
-    if (item.leaf != null) {
-      const byLeaf = landed.find((l) => leafOfNonce(l.nonce) === item.leaf);
-      if (byLeaf) return { item: { ...item, userOpHash: byLeaf.userOpHash, leaf: item.leaf, status: byLeaf.success ? "included" : "reverted" } };
-    }
-    const existing = list.find((a) => a.userOpHash?.toLowerCase() === hash);
-    if (existing?.status && existing.status !== "pending") return { item: { ...item, ...existing } };
-    if (sendsFailed || landedFailed) return { item: { ...item, status: "pending" } };
-    return { item: { ...item, status: "reverted" } };
-  }
-  return { item: { ...item, status: item.status ?? "pending" } };
+  const existing = list.find((a) => hashEq(a.userOpHash, hash));
+  if (existing?.status && existing.status !== "pending") return { item: { ...item, ...existing } };
+  if (sendsFailed || landedFailed) return { item: { ...item, status: "pending" } };
+  if (item.lateId && runningLate.has(item.lateId) && Date.now() < receiptBy) return { item: { ...item, status: "pending" } };
+  return { item: { ...item, status: "reverted", reason: Date.now() >= receiptBy ? RECEIPT_TIMEOUT_REASON : FAILED_REASON } };
 }
 
 /** Write Activity now, or seal it for the next unlock if the wallet is locked. Never store transaction details in plaintext. */
 async function writeActivityOrDefer(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
+  const ctx = timeoutContext;
+  if (ctx && !item.lateId) item = { ...item, lateId: ctx.id };
+  if (ctx && item.status === "pending") item = { ...item, status: "reverted", reason: item.reason ?? ctx.lastReason ?? RECEIPT_TIMEOUT_REASON };
+  if (ctx && item.status === "reverted" && !item.reason) item = { ...item, reason: ctx.lastReason ?? FAILED_REASON };
   if (!core.isLocked()) {
     try {
       await recordActivity(accountId, item);
-      await dropLateActivity(accountId, item.userOpHash).catch(() => undefined);
+      if (item.status === "included") await dropLateActivity(accountId, item.userOpHash, item.lateId).catch(() => undefined);
       return;
     } catch { /* vault may have locked during the write */ }
   }
@@ -721,28 +821,112 @@ async function writeActivityOrDefer(accountId: string, item: ActivityItem, defer
 }
 
 async function persistTimeoutActivity(accountId: string, item: ActivityItem, deferredKey: JsonWebKey | null, recipient: string | null = null): Promise<void> {
+  const ctx = timeoutContext;
   let key = deferredKey;
   if (!key && !core.isLocked()) key = await deferredPublicKey().catch(() => null);
   if (!key) return;
-  const pendingItem: ActivityItem = { ...item, status: "pending", userOpHash: item.userOpHash ?? null, txHash: item.txHash ?? null };
-  await persistLateActivity(key, { id: accountId, recipient, item: pendingItem }).catch(() => undefined);
+  const address = core.activityAddress(accountId);
+  const sent = ctx?.tracker?.items.filter((s) => s.address === address).at(-1);
+  const pendingItem: ActivityItem = {
+    ...item, status: "pending", userOpHash: item.userOpHash ?? sent?.userOpHash ?? null,
+    txHash: item.txHash ?? null, leaf: item.leaf ?? sent?.leaf ?? null,
+    ...(ctx ? { lateId: ctx.id } : {})
+  };
+  const receiptBy = Date.now() + receiptWaitMs();
+  if (ctx) {
+    ctx.accountId = accountId;
+    ctx.address = address;
+    ctx.deferredKey = key;
+    ctx.recipient = recipient;
+    ctx.item = pendingItem;
+    ctx.receiptBy = receiptBy;
+  }
+  await persistLateActivity(key, { id: accountId, recipient, item: pendingItem, receiptBy });
+  if (!core.isLocked()) await recordActivity(accountId, pendingItem).catch(() => undefined);
+  if (ctx?.tracker && address) {
+    const publicKey = key;
+    const saveLink = async (s: { address: string; userOpHash: string; leaf: number }) => {
+      if (s.address !== address) return;
+      const linked = { ...pendingItem, userOpHash: s.userOpHash as Hex, leaf: s.leaf };
+      if (ctx) ctx.item = linked;
+      await persistLateActivity(publicKey, { id: accountId, recipient, item: linked, linkOnly: true, receiptBy });
+      if (!core.isLocked()) await recordActivity(accountId, linked).catch(() => undefined);
+    };
+    ctx.tracker.listeners.push(saveLink);
+    const latest = ctx.tracker.items.filter((s) => s.address === address).at(-1);
+    if (latest && latest.userOpHash !== pendingItem.userOpHash) await saveLink(latest);
+  }
+}
+
+function settleLateSend(send: any, warning?: string): any {
+  if (!send || typeof send !== "object") return send;
+  if (send.status === "included") return send;
+  if (send.status === "reverted") return { ...send, reason: send.reason ?? "The transaction failed on chain." };
+  if (send.status === "pending" || send.userOpHash) {
+    if (pendingLooksRejected(warning) || pendingLooksRejected(send.warning)) return { ...send, status: "reverted", reason: REJECTED_REASON };
+    return { ...send, status: "reverted", reason: RECEIPT_TIMEOUT_REASON };
+  }
+  return send;
+}
+
+function settleLateRes(lateRes: any): any {
+  if (!lateRes || typeof lateRes !== "object") return lateRes;
+  if (lateRes.lastSend) {
+    const lastSend = settleLateSend(lateRes.lastSend, lateRes.warning ?? lateRes.lastSend.warning);
+    return { ...lateRes, lastSend, status: lastSend.status, userOpHash: lateRes.userOpHash ?? lastSend.userOpHash, reason: lastSend.reason };
+  }
+  if (lateRes.send) {
+    const send = settleLateSend(lateRes.send, lateRes.warning ?? lateRes.send.warning);
+    return { ...lateRes, send, reason: send.reason };
+  }
+  return settleLateSend(lateRes, lateRes.warning);
+}
+
+async function writeLateFailure(ctx: TimeoutContext | undefined, err: unknown): Promise<void> {
+  if (!ctx?.accountId || !ctx.item) return;
+  const address = ctx.address ?? core.activityAddress(ctx.accountId);
+  const sent = ctx.tracker?.items.filter((s) => !address || s.address === address).at(-1);
+  const hash = (ctx.item.userOpHash ?? sent?.userOpHash ?? null) as ActivityItem["userOpHash"];
+  const reason = hash ? failureReason(err) : NOT_SENT_REASON;
+  ctx.lastReason = reason;
+  const item: ActivityItem = {
+    ...ctx.item,
+    userOpHash: hash,
+    leaf: ctx.item.leaf ?? sent?.leaf ?? null,
+    status: "reverted",
+    reason,
+    lateId: ctx.id,
+  };
+  await writeActivityOrDefer(ctx.accountId, item, ctx.deferredKey ?? null, ctx.recipient ?? null);
 }
 
 function watchLateResult(e: unknown, write: (lateRes: any) => Promise<void>): void {
   const late = lateWork(e);
   if (!late) return;
+  const ctx = timeoutContexts.get(late);
   void late.then(
-    (lateRes) => write(lateRes),
+    (lateRes) => {
+      const settled = settleLateRes(lateRes);
+      if (ctx && settled?.reason) ctx.lastReason = settled.reason;
+      return write(settled);
+    },
     (err) => {
       const lastSend = err !== null && typeof err === "object" ? (err as { lastSend?: unknown }).lastSend : undefined;
-      if (lastSend) return write({ lastSend });
+      if (lastSend) {
+        const settled = settleLateRes({ lastSend, warning: err instanceof Error ? err.message : undefined });
+        if (ctx && settled?.reason) ctx.lastReason = settled.reason;
+        return write(settled);
+      }
+      return writeLateFailure(ctx, err);
     },
   ).catch(() => undefined);
 }
 
 async function watchTimedOut(e: unknown, persist: () => Promise<void>, write: (lateRes: any) => Promise<void>): Promise<void> {
-  if (e instanceof UserError && e.code === "TIMEOUT") await persist().catch(() => undefined);
-  watchLateResult(e, write);
+  const late = lateWork(e);
+  const ctx = late ? timeoutContexts.get(late) : undefined;
+  if (e instanceof UserError && e.code === "TIMEOUT") await inTimeoutContext(ctx, persist).catch(() => undefined);
+  watchLateResult(e, (lateRes) => inTimeoutContext(ctx, () => write(lateRes)));
 }
 
 function rotationActivityItem(r: { phase: string; txHash?: string | null; userOpHash?: string | null; send?: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number } }): ActivityItem | null {
@@ -1081,7 +1265,9 @@ const handlers: Handlers = {
 
   async unlock({ password }) {
     if (!(await core.hasVault())) throw new UserError("NO_VAULT", "Create or restore a wallet first");
-    await exclusive(async () => {
+    // Unlock must not wait on the exclusive queue: a timed-out send can still hold that queue.
+    // Concurrent unlocks still serialize so the password-attempt guard stays accurate.
+    return withUnlock(async () => {
       const guard = (await ext.get<Guard>("unlockGuard")) ?? { fails: 0, retryAt: 0 };
       if (Date.now() < guard.retryAt) throw new UserError("RATE_LIMITED", `Too many attempts. Try again in ${Math.ceil((guard.retryAt - Date.now()) / 1000)}s`);
       try {
@@ -1098,13 +1284,14 @@ const handlers: Handlers = {
       }
       await ext.remove("unlockGuard");
       await flushDeferredActivity().catch(() => undefined);
-      await reconcileLateActivity().catch(() => undefined);
-    }, "unlocking the wallet");
-    touch();
-    lastReconcile = null;
-    prewarm();
-    void runWatch();
-    return stateView();
+      await publishLateStubs().catch(() => undefined);
+      scheduleLateReconcile();
+      touch();
+      lastReconcile = null;
+      prewarm();
+      void runWatch();
+      return stateView();
+    });
   },
 
   async lock() {
@@ -1152,7 +1339,7 @@ const handlers: Handlers = {
     const recordMigration = async (plan: { lastSend?: { status: ActivityItem["status"]; txHash?: string | null; userOpHash: string; leaf: number }; fromAddress?: string; toAddress?: string | null; toId?: string | null; assets?: { id: string; kind: string; amountWei: string; token?: string; symbol: string }[] }) => {
       const sent = plan?.lastSend;
       if (!sent) return;
-      const asset = plan.assets?.find((a) => a.id === assetId);
+      const asset = planHint?.assets.find((a) => a.id === assetId) ?? plan.assets?.find((a) => a.id === assetId);
       const deploy = asset?.kind === "deploy" && !!plan.toId;
       const token = asset?.kind === "token";
       await writeActivityOrDefer(deploy ? plan.toId! : id, {
@@ -1790,7 +1977,8 @@ const handlers: Handlers = {
 
   async getActivity() {
     const id = await activeAccountId();
-    await reconcileLateActivity().catch(() => undefined);
+    await publishLateStubs().catch(() => undefined);
+    scheduleLateReconcile();
     const own = await readSealed<ActivityItem[]>(activityKey(id), []);
     const incoming = await readSealed<IncomingState>(incomingKey(id), emptyIncoming());
     // Scan in the background; this reply returns what is already saved, so opening Activity never waits on the RPC.
@@ -2469,12 +2657,15 @@ async function onWake() {
   void wc.keepAlive();
   const snap = await readSnapshot().catch(() => null);
   if (snap) await showBadge(Object.values(snap.state).flatMap((w) => w.alerts), snap.untrusted);
-  if (!core.isLocked()) await reconcileLateActivity().catch(() => undefined);
+  if (!core.isLocked()) {
+    void publishLateStubs().catch(() => undefined);
+    scheduleLateReconcile();
+  }
 }
 void onWake();
 chrome.runtime.onInstalled.addListener(() => scheduleWatch());
 // Browser start: alarms may not survive a restart, so re-arm, and check right away from the restart copy (locked).
-chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); if (!core.isLocked()) void reconcileLateActivity(); });
+chrome.runtime.onStartup.addListener(() => { scheduleWatch(); void runWatch(); if (!core.isLocked()) { void publishLateStubs().catch(() => undefined); scheduleLateReconcile(); } });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === WATCH_ALARM) void runWatch();
   // Runs only while unlocked; never counts as activity for the auto-lock.
