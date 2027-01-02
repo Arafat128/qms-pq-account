@@ -81,7 +81,7 @@ export function Home({ view, cachedBalanceWei = null, viewLoading = false, viewR
   return (
     <div className="screen stack">
       {/* Critical security alerts always stay prominent */}
-      <SecurityAlerts locked={false} />
+      <SecurityAlerts locked={false} compact onOpenNotifications={() => nav({ name: "notifications" })} />
       {pausedOther && (
         <Notice tone="warn" title="Sends paused: key use not verified" icon="alert" action={<button type="button" className="link strong" onClick={() => nav({ name: "foreign" })} data-testid="unverified-cta-home">Open security review →</button>}>
           <span data-testid="unverified-home">The wallet couldn't confirm who used some of this key's one-time keys, or its network sources disagree. Ordinary sends are paused until that is resolved; key rotation still works.</span>

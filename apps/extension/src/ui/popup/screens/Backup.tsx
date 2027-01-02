@@ -55,7 +55,6 @@ export function Backup({ state, nav }: { state: StateView; nav: Nav }) {
           <Button variant="ghost" icon="eyeOff" onClick={() => setWords(null)} data-testid="hide-phrase">Hide recovery phrase</Button>
         </>
       )}
-      <Button variant="ghost" icon="upload" onClick={() => openFullPage("#restore")}>Restore from a backup file</Button>
       <p className="micro">Backups open in a full tab so nothing closes while the file saves. After a key rotation, make a fresh backup.</p>
     </div>
   );

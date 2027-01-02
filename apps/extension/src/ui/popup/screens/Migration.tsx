@@ -61,7 +61,10 @@ export function Migration({ nav }: { nav: Nav }) {
             {view.assets.map((a) => (
               <li key={a.id} className="card tight">
                 <strong>{a.symbol}</strong>
-                <span className="mono muted">{a.kind === "deploy" ? "deploy" : a.amountWei}</span>
+                <span className="mono muted">{a.kind === "deploy" ? "deploy" : a.kind === "seed" && !a.done && a.amountWei === "0" ? "Needs 0.04 QMS" : a.amountWei}</span>
+                {a.kind === "seed" && !a.done && a.amountWei === "0" && (
+                  <span className="micro" data-testid="migration-seed-needed">This account needs 0.04 QMS to start the move: 0.02 QMS to seed the v2.4 deploy, plus 0.02 QMS kept as the reserve.</span>
+                )}
                 {a.done ? <span className="micro">Done</span> : view.toId && view.factoryReady && (
                   confirm === a.id ? (
                     <div className="btn-row">

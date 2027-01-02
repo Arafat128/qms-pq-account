@@ -3002,7 +3002,25 @@ export class WalletCore {
     try {
       if (asset!.kind === "seed") {
         const amount = BigInt(asset!.amountWei);
-        if (amount === 0n) fail("INSUFFICIENT_FUNDS", "the v2.2 account needs QMS to fund the v2.4 deploy; nothing was signed");
+        const from = this.acct(fromId);
+        const to = this.acct(plan.toId!);
+        const deployed = (await this.chain.accountState(to.address)).deployed;
+        let toBal = 0n;
+        try { toBal = this.chain.accountFunds ? (await this.chain.accountFunds(to.address)).balance : 0n; } catch { toBal = 0n; }
+        let fromBal = 0n;
+        try { fromBal = this.chain.accountFunds ? (await this.chain.accountFunds(from.address)).balance : 0n; } catch { fromBal = 0n; }
+        const seedNeed = !deployed && toBal < MIGRATION_DEPLOY_SEED_WEI ? MIGRATION_DEPLOY_SEED_WEI - toBal : 0n;
+        const seedAvail = fromBal > MIGRATION_GAS_RESERVE_WEI ? fromBal - MIGRATION_GAS_RESERVE_WEI : 0n;
+        if (seedNeed > 0n && seedAvail < seedNeed) {
+          const need = seedNeed + MIGRATION_GAS_RESERVE_WEI;
+          const qms = (v: bigint) => {
+            const whole = v / 10n ** 18n;
+            const frac = (v % 10n ** 18n).toString().padStart(18, "0").replace(/0+$/, "");
+            return frac ? whole.toString() + "." + frac : whole.toString();
+          };
+          fail("INSUFFICIENT_FUNDS", "this account needs " + qms(need) + " QMS to start the move: " + qms(seedNeed) + " QMS to seed the v2.4 deploy, plus 0.02 QMS kept as the reserve. It has " + qms(fromBal) + " QMS. Nothing was signed");
+        }
+        if (amount === 0n) fail("INSUFFICIENT_FUNDS", "this account needs 0.04 QMS to start the move: 0.02 QMS to seed the v2.4 deploy, plus 0.02 QMS kept as the reserve. Nothing was signed");
         sent = await this.buildAndSend({ accountId: fromId, to: plan.toAddress!, valueWei: amount });
       } else if (asset!.kind === "deploy") {
         sent = await this.buildAndSend({ accountId: plan.toId!, to: plan.fromAddress, valueWei: 0n });
